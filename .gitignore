@@ -1,0 +1,22 @@
+.DS_Store
+Thumbs.db
+
+# C++ / CMake
+build/
+out/
+cmake-build-*/
+compile_commands.json
+
+# Go
+bin/
+dist/
+
+# NSH / Rust / JS
+target/
+node_modules/
+
+# Local env & IDE
+.env
+.env.*
+.vscode/
+.idea/
