@@ -397,7 +397,14 @@ function checkGoIsolation(root, modulePath, failures) {
     {
       label: 'Relay',
       targets: ['./cmd/lighthop-relay/...', './internal/relay/...'],
-      forbidden: [`${modulePath}/cmd/lighthop-server`, `${modulePath}/internal/server`],
+      forbidden: [
+        `${modulePath}/cmd/lighthop-server`,
+        `${modulePath}/internal/server`,
+        'database/sql',
+        'modernc.org/sqlite',
+        'github.com/jackc/pgx',
+        'golang.org/x/crypto/argon2',
+      ],
     },
     {
       label: 'Server',

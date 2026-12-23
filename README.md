@@ -17,7 +17,7 @@
 
 - **外层盲路由线协议（`protocol/`、`internal/wire`）**：固定 32 字节大端 `WireHeaderV1`、1200 字节整帧上限、同端口 STUN 分流及 Go / C++ 共享测试向量（[protocol/README.md](protocol/README.md)）。
 - **C++20 客户端核心（`core/`）**：静态库 `lighthop_core` 与守护进程 `lighthop_ipc_daemon`，静态集成 `libsodium` 与 `libopus`，暴露纯 C ABI v1（`core/include/lighthop_core.h`），内含代际会话回调排空栅栏、桌面 `127.0.0.1` 鉴权 WebSocket IPC 服务与 Wire v1 编解码（[core/README.md](core/README.md)）。
-- **控制服务端 & 独立中继节点（`cmd/lighthop-server`、`cmd/lighthop-relay`）**：两个双向依赖隔离的 Go 独立入口，提供 `--version` 与 `--validate-config` 配置校验命令行（见 [docs/development.md](docs/development.md)）。
+- **控制服务端 & 独立中继节点（`cmd/lighthop-server`、`cmd/lighthop-relay`）**：两个双向依赖隔离的 Go 独立入口；`lighthop-server` 提供 SQLite/PostgreSQL 双数据库持久化、本地账号密码鉴权 API、`serve`/`user` 管理 CLI 与本地即时吊销通道（[internal/server/README.md](internal/server/README.md)），`lighthop-relay` 保持与数据库及密码哈希栈完全隔离。
 - **纯 TSX NSH 桌面控制面（`app/`）**：基于 [NSH (Native Shell)](https://github.com/longbridge/nsh) 的纯 TSX 界面、`SessionBridge` 本机鉴权 IPC 客户端与跨进程端到端验证，零业务 Rust（[app/README.md](app/README.md)）。
 - **工程治理门禁（`scripts/governance/`）**：文档字数预算、决策笔记规范、Markdown 链接校验，以及模块隔离、零 Rust 与许可证台账门禁。
 
