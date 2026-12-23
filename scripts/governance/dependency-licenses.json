@@ -1,0 +1,14 @@
+{
+  "//": "Third-party dependency license ledger checked by scripts/governance/verify-boundaries.mjs. Register every external dependency (go, npm, cmake, third_party) by name, version, and an allowed permissive SPDX license.",
+  "allowed_spdx": [
+    "MIT",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Apache-2.0",
+    "0BSD",
+    "CC0-1.0",
+    "Unlicense"
+  ],
+  "dependencies": []
+}

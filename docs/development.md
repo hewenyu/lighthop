@@ -1,0 +1,83 @@
+# 开发环境与常用命令
+
+本文档列出 Lighthop 各语言组件的环境前置依赖与标准命令。组件边界见 [architecture.md](architecture.md)，模块契约见各模块 README。
+
+## 前置依赖
+
+| 组件 | 工具与版本 |
+|---|---|
+| Go 控制服务端与中继 | Go `1.27.3`（`go.mod` 声明 `go 1.27.0`；仅用标准库，零第三方依赖） |
+| C++20 客户端核心 | CMake `3.22+`、支持 C11 与 C++20 的 C/C++ 编译器；兼容 Unix Makefiles 与 Windows Visual Studio 多配置生成器，不依赖 `ninja` 或 `pkg-config` |
+| NSH 桌面控制面 | Node.js `20+`（运行治理脚本）；NSH CLI `v0.6.1` |
+
+NSH 安装命令：
+
+```sh
+# macOS / Linux
+curl -fsSL https://nsh.dev/install.sh | NSH_VERSION=v0.6.1 sh
+```
+
+```powershell
+# Windows PowerShell
+$env:NSH_VERSION = "v0.6.1"
+irm https://nsh.dev/install.ps1 | iex
+```
+
+安装后 `nsh` 位于 `$HOME/.local/bin`（Unix）或 `%LOCALAPPDATA%\nsh\bin`（Windows）。
+
+## 治理脚本
+
+```sh
+node scripts/governance/verify-doc-budgets.mjs --list
+node scripts/governance/verify-doc-budgets.mjs
+node scripts/governance/verify-agent-notes.mjs
+node scripts/governance/verify-md-links.mjs
+node scripts/governance/verify-boundaries.mjs
+node --test scripts/governance/verify-boundaries.test.mjs
+```
+
+- `verify-doc-budgets.mjs`：按 [doc-budgets.manifest.json](../scripts/governance/doc-budgets.manifest.json) 校验常驻文档字数上限；`--list` 打印各文档用量与占比，`--base origin/main` 阻止无理由抬高上限。
+- `verify-agent-notes.mjs`：校验 `.agents/notes/` 的路径与格式；`--base origin/main` 冻结 `archived/` 与 `rejected/` 笔记。
+- `verify-md-links.mjs`：校验仓内 Markdown 相对链接与锚点。
+- `verify-boundaries.mjs`：校验单一根 `go.mod`（模块路径与 Server / Relay / Wire 双向依赖隔离）、零业务 Rust（含全仓 `nsh.json`）、自有许可证一致性（`LicenseRef-MITNC-1.0`），以及第三方依赖许可证白名单台账 [dependency-licenses.json](../scripts/governance/dependency-licenses.json)。台账每条依赖登记 `ecosystem`（`go` / `npm` / `cmake` / `third_party`）、`name`、`version`、`license`，`allowed_spdx` 限定允许的宽松 SPDX 集合；含依赖的 `package.json`（含 `third_party/`）仅接受标准 JSON `package-lock.json`（拒绝 `pnpm-lock.yaml`、`pnpm-workspace.yaml`、`yarn.lock`、`bun.lock`、`bun.lockb`、`npm-shrinkwrap.json` 及指向禁用锁文件/受检清单/Rust/`third_party/` 的符号链接）。回归测试位于 `scripts/governance/verify-boundaries.test.mjs`，设计取舍见[门禁与多平台 CI 决策笔记](../.agents/notes/proposed/process/2026-12-23-mechanical-boundary-license-gates-and-multi-os-ci.md)。
+
+4 个脚本均支持 `--root <dir>`、`--help`、`--version`，退出码 `0` 通过、`1` 违规、`2` 用法或环境错误。
+
+## Go
+
+```sh
+go build ./...
+go test -race -v ./...
+go run ./cmd/lighthop-server --version
+go run ./cmd/lighthop-server --validate-config
+go run ./cmd/lighthop-relay --version
+go run ./cmd/lighthop-relay --validate-config
+```
+
+`--config <path>` 传入 JSON 配置文件，`--validate-config` 校验默认配置或指定文件后退出。`cmd/lighthop-server` 与 `cmd/lighthop-relay` 为独立入口，互不依赖。跨语言协议向量由 `internal/wire` 读取 [protocol/wire-v1-vectors.json](../protocol/wire-v1-vectors.json)。
+
+## C++20 核心
+
+```sh
+cmake -S core -B build/core -DCMAKE_BUILD_TYPE=Release
+cmake --build build/core --config Release
+ctest --test-dir build/core -C Release --output-on-failure --no-tests=error
+```
+
+Windows 多配置生成器下 `--config Release` 与 `-C Release` 选择 Release 配置。`wire_test` 经 CTest 参数读取 `protocol/wire-v1-vectors.json`。
+
+## 纯 TSX NSH 界面
+
+```sh
+cd app
+nsh --version
+nsh check
+nsh test
+nsh build
+```
+
+`nsh check` 执行 TypeScript 静态类型检查，`nsh test` 运行 `*.test.tsx` 无头交互测试，`nsh build` 将字节码产物输出到 `app/.nsh/out/`（`.nsh/` 被 `.gitignore` 忽略）。
+
+## CI
+
+[.github/workflows/ci.yml](../.github/workflows/ci.yml) 在 `ubuntu-latest`、`macos-latest`、`windows-latest` 上依次执行治理脚本、Go 构建与测试、C++20 CMake 构建与 CTest，以及 NSH 静态检查、无头测试与字节码构建；[.github/workflows/governance.yml](../.github/workflows/governance.yml) 执行基于变更基线的治理门禁。

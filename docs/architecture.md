@@ -6,10 +6,10 @@
 
 | 组件 | 职责 | 技术栈 | 部署位置 |
 |---|---|---|---|
-| 客户端核心 | 画面采集与编解码、音频同步、输入注入、端到端加密、P2P 打洞与中继隧道 | C++ | 各终端本地 |
-| 客户端界面 | 跨平台交互界面、设备列表管理、桌面与移动端操控模式切换 | [NSH (Native Shell)](https://github.com/longbridge/nsh) | 各终端本地 |
-| 控制服务端（`Server`） | 账号认证、设备注册、在线状态同步、节点信令与中继目录分发 | Go | 私有化自托管 |
-| 独立中继节点（`Relay`） | P2P 不可达时对端到端加密密文执行盲转发 | Go | 公共中继或私有化自建 |
+| 客户端核心 | 画面采集与编解码、音频同步、输入注入、端到端加密、P2P 打洞、中继隧道与原生渲染边界 | C++20，纯 C ABI v1（[core/README.md](../core/README.md)） | 各终端本地 |
+| 客户端界面 | 跨平台交互界面、设备列表管理、桌面与移动端操控模式切换、连接路径与画质模式控制 | [NSH (Native Shell)](https://github.com/longbridge/nsh) 纯 TSX 桌面控制面（[app/README.md](../app/README.md)），零业务 Rust | 各终端本地 |
+| 控制服务端（`Server`） | 账号认证、设备注册、在线状态同步、节点信令与中继目录分发 | Go（`internal/server`、`cmd/lighthop-server`） | 私有化自托管 |
+| 独立中继节点（`Relay`） | P2P 不可达时对端到端加密密文执行盲转发 | Go（`internal/relay`、`cmd/lighthop-relay`） | 公共中继或私有化自建 |
 
 ## 平台角色
 
@@ -45,6 +45,15 @@ flowchart LR
 - **体验双目标**：数据通道同时满足办公写代码场景的文字清晰度与游戏场景的高帧率低延迟音画同步，并支持系统音频与纯文本剪贴板同步。
 - **免设备码直连**：主控端通过自托管 `Server` 获取个人名下在线设备列表后直接发起连接，不依赖临时设备码配对。
 
+## 工程模块与协议边界
+
+- **外层盲路由帧**：`protocol/` 定义固定 32 字节大端头部 `WireHeaderV1`、整帧 1200 字节上限与同端口 RFC 5389 STUN 分流规则；Go `internal/wire` 与 C++ `lighthop::wire` 对称实现并共同读取 [protocol/wire-v1-vectors.json](../protocol/wire-v1-vectors.json)，契约见 [protocol/README.md](../protocol/README.md)。
+- **C++ 核心与前端**：`core/` 只通过 `core/include/lighthop_core.h` 暴露纯 C ABI v1，内部实现代际句柄表与线协议编解码；`app/` 以纯 TSX NSH 承载控制面，不包含业务 Rust。
+- **Go 独立部署单元**：`internal/server` 与 `internal/relay` 双向依赖隔离，`internal/wire` 不依赖二者；由 `scripts/governance/verify-boundaries.mjs` 强制校验。
+- **许可证与依赖**：仓库自有文件统一 `SPDX-License-Identifier: LicenseRef-MITNC-1.0`；第三方依赖登记于 [dependency-licenses.json](../scripts/governance/dependency-licenses.json) 允许宽松 SPDX 白名单。
+
 ## 相关决策记录
 
 - [控制面与盲转发中继解耦及 P2P 优先连接架构](../.agents/notes/proposed/architecture/2026-12-23-decoupled-control-plane-and-blind-e2ee-relay.md)
+- [纯 TSX NSH 控制面与 C++20 核心边界](../.agents/notes/proposed/architecture/2026-12-23-pure-tsx-nsh-and-cpp-core-boundary.md)
+- [固定 32 字节外层线协议头部与同端口 STUN 分流](../.agents/notes/proposed/architecture/2026-12-23-fixed-32b-outer-wire-header-and-stun-demux.md)
