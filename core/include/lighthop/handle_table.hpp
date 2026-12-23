@@ -1,0 +1,102 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <limits>
+#include <mutex>
+#include <optional>
+#include <stdexcept>
+#include <utility>
+#include <vector>
+
+namespace lighthop {
+
+template <typename T>
+class HandleTable {
+public:
+    using Handle = std::uint64_t;
+    static constexpr std::uint32_t kMaxGeneration = std::numeric_limits<std::uint32_t>::max();
+
+    explicit HandleTable(std::uint32_t initial_generation = 1u) : initial_generation_(initial_generation) {
+        if (initial_generation == 0u || initial_generation >= kMaxGeneration) {
+            throw std::invalid_argument("HandleTable initial generation must be in 1..UINT32_MAX-1");
+        }
+    }
+
+    HandleTable(const HandleTable&) = delete;
+    HandleTable& operator=(const HandleTable&) = delete;
+
+    Handle insert(T value) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!free_slots_.empty()) {
+            const std::uint32_t slot = free_slots_.back();
+            free_slots_.pop_back();
+            Slot& entry = slots_[slot - 1u];
+            entry.value = std::move(value);
+            entry.occupied = true;
+            ++occupied_;
+            return encode(entry.generation, slot);
+        }
+        slots_.push_back(Slot{std::move(value), initial_generation_, true});
+        ++occupied_;
+        return encode(initial_generation_, static_cast<std::uint32_t>(slots_.size()));
+    }
+
+    std::optional<T> get(Handle handle) const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const std::uint32_t slot = slot_of(handle);
+        const std::uint32_t generation = generation_of(handle);
+        if (slot == 0u || generation == 0u || slot > slots_.size()) return std::nullopt;
+        const Slot& entry = slots_[slot - 1u];
+        if (!entry.occupied || entry.generation != generation) return std::nullopt;
+        return entry.value;
+    }
+
+    bool erase(Handle handle) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const std::uint32_t slot = slot_of(handle);
+        const std::uint32_t generation = generation_of(handle);
+        if (slot == 0u || generation == 0u || slot > slots_.size()) return false;
+        Slot& entry = slots_[slot - 1u];
+        if (!entry.occupied || entry.generation != generation) return false;
+        entry.occupied = false;
+        entry.value = T{};
+        --occupied_;
+        if (entry.generation + 1u >= kMaxGeneration) return true;
+        entry.generation += 1u;
+        free_slots_.push_back(slot);
+        return true;
+    }
+
+    std::size_t size() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return occupied_;
+    }
+
+    static constexpr std::uint32_t slot_of(Handle handle) noexcept {
+        return static_cast<std::uint32_t>(handle & 0xffffffffu);
+    }
+
+    static constexpr std::uint32_t generation_of(Handle handle) noexcept {
+        return static_cast<std::uint32_t>(handle >> 32);
+    }
+
+private:
+    struct Slot {
+        T value;
+        std::uint32_t generation;
+        bool occupied;
+    };
+
+    static constexpr Handle encode(std::uint32_t generation, std::uint32_t slot) noexcept {
+        return (static_cast<Handle>(generation) << 32) | static_cast<Handle>(slot);
+    }
+
+    mutable std::mutex mutex_;
+    std::vector<Slot> slots_;
+    std::vector<std::uint32_t> free_slots_;
+    std::uint32_t initial_generation_;
+    std::size_t occupied_ = 0;
+};
+
+}
