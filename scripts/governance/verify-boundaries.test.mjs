@@ -935,6 +935,218 @@ test('git-tracked and untracked symlinks matching unsupported lockfiles, Rust, g
   }
 })
 
+test('package-lock.json validates workspace target entries, root license, lockfileVersion 2/3, and requires paired packages link for v2 dependencies', () => {
+  withSandbox((root) => {
+    writeFixture(root, 'shared/package.json', JSON.stringify({ name: 'shared', license: 'LicenseRef-MITNC-1.0' }))
+    writeFixture(root, 'package.json', JSON.stringify({
+      name: 'lighthop-root',
+      license: 'LicenseRef-MITNC-1.0',
+      dependencies: { shared: 'file:shared' },
+    }))
+    writeFixture(root, 'package-lock.json', JSON.stringify({
+      lockfileVersion: 2,
+      packages: {
+        '': { license: 'LicenseRef-MITNC-1.0' },
+        shared: { version: '1.0.0', license: 'LicenseRef-MITNC-1.0' },
+        'node_modules/shared': { link: true, resolved: 'shared' },
+      },
+      dependencies: {
+        shared: { version: 'file:shared' },
+      },
+    }))
+  }, (_root, res) => {
+    assert.equal(res.status, 0, res.stderr)
+  })
+
+  withSandbox((root) => {
+    writeFixture(root, 'shared/package.json', JSON.stringify({ name: 'shared', license: 'LicenseRef-MITNC-1.0' }))
+    writeFixture(root, 'package.json', JSON.stringify({
+      name: 'lighthop-root',
+      license: 'LicenseRef-MITNC-1.0',
+      dependencies: { shared: 'file:shared' },
+    }))
+    writeFixture(root, 'package-lock.json', JSON.stringify({
+      lockfileVersion: 2,
+      packages: {
+        '': { license: 'LicenseRef-MITNC-1.0' },
+        shared: { version: '1.0.0', license: 'GPL-3.0-only' },
+        'node_modules/shared': { link: true, resolved: 'shared' },
+      },
+      dependencies: {
+        shared: { version: 'file:shared' },
+      },
+    }))
+  }, (_root, res) => {
+    assert.equal(res.status, 1)
+    assert.match(res.stderr, /npm workspace target "shared".*GPL-3\.0-only.*rejected: must be "LicenseRef-MITNC-1\.0"/u)
+  })
+
+  withSandbox((root) => {
+    writeFixture(root, 'shared/package.json', JSON.stringify({ name: 'shared', license: 'LicenseRef-MITNC-1.0' }))
+    writeFixture(root, 'package-lock.json', JSON.stringify({
+      lockfileVersion: 2,
+      packages: {
+        '': { license: 'LicenseRef-MITNC-1.0' },
+        shared: { version: '1.0.0', licenses: ['GPL-3.0-only'] },
+        'node_modules/shared': { link: true, resolved: 'shared' },
+      },
+      dependencies: {
+        shared: { version: 'file:shared' },
+      },
+    }))
+  }, (_root, res) => {
+    assert.equal(res.status, 1)
+    assert.match(res.stderr, /npm workspace target "shared".*GPL-3\.0-only.*rejected: must be "LicenseRef-MITNC-1\.0"/u)
+  })
+
+  withSandbox((root) => {
+    writeFixture(root, 'shared/package.json', JSON.stringify({ name: 'shared', license: 'LicenseRef-MITNC-1.0' }))
+    writeFixture(root, 'package.json', JSON.stringify({
+      name: 'lighthop-root',
+      license: 'LicenseRef-MITNC-1.0',
+      dependencies: { shared: 'file:shared' },
+    }))
+    writeFixture(root, 'package-lock.json', JSON.stringify({
+      lockfileVersion: 2,
+      packages: {
+        '': { license: 'LicenseRef-MITNC-1.0' },
+        shared: { version: '1.0.0', license: 'LicenseRef-MITNC-1.0' },
+      },
+      dependencies: {
+        shared: { version: 'file:shared' },
+      },
+    }))
+  }, (_root, res) => {
+    assert.equal(res.status, 1)
+    assert.match(res.stderr, /shared@file:shared is not registered/u)
+  })
+
+  withSandbox((root) => {
+    writeFixture(root, 'shared/package.json', JSON.stringify({ name: 'shared', license: 'LicenseRef-MITNC-1.0' }))
+    writeFixture(root, 'package-lock.json', JSON.stringify({
+      lockfileVersion: 1,
+      dependencies: {
+        shared: { version: 'file:shared' },
+      },
+    }))
+  }, (_root, res) => {
+    assert.equal(res.status, 1)
+    assert.match(res.stderr, /unsupported lockfileVersion 1/u)
+    assert.match(res.stderr, /"packages" must be a JSON object/u)
+    assert.match(res.stderr, /shared@file:shared is not registered/u)
+  })
+
+  withSandbox((root) => {
+    writeFixture(root, 'app/package-lock.json', JSON.stringify({
+      lockfileVersion: 3,
+      packages: {
+        '': { license: 'MIT' },
+      },
+    }))
+  }, (_root, res) => {
+    assert.equal(res.status, 1)
+    assert.match(res.stderr, /npm root package \(""\).*MIT.*must be "LicenseRef-MITNC-1\.0"/u)
+  })
+
+  withSandbox((root) => {
+    writeFixture(root, 'third_party/demo/package-lock.json', JSON.stringify({
+      lockfileVersion: 3,
+      packages: {
+        '': { license: 'GPL-3.0-only' },
+      },
+    }))
+    writeFixture(root, 'scripts/governance/dependency-licenses.json', JSON.stringify({
+      ...DEFAULT_LEDGER,
+      dependencies: [{ ecosystem: 'third_party', name: 'demo', version: '1.0.0', license: 'MIT' }],
+    }))
+  }, (_root, res) => {
+    assert.equal(res.status, 1)
+    assert.match(res.stderr, /third_party\/demo\/package-lock\.json:.*GPL-3\.0-only.*rejected/u)
+  })
+
+  withSandbox((root) => {
+    writeFixture(root, 'third_party/demo/package-lock.json', JSON.stringify({
+      lockfileVersion: 3,
+      packages: {
+        '': { license: 'MIT' },
+      },
+    }))
+    writeFixture(root, 'scripts/governance/dependency-licenses.json', JSON.stringify({
+      ...DEFAULT_LEDGER,
+      dependencies: [{ ecosystem: 'third_party', name: 'demo', version: '1.0.0', license: 'MIT' }],
+    }))
+  }, (_root, res) => {
+    assert.equal(res.status, 0, res.stderr)
+  })
+
+  withSandbox((root) => {
+    writeFixture(root, 'third_party/demo/sub/package.json', JSON.stringify({ name: 'sub', license: 'MIT' }))
+    writeFixture(root, 'third_party/demo/package-lock.json', JSON.stringify({
+      lockfileVersion: 3,
+      packages: {
+        '': { license: 'MIT' },
+        sub: { version: '1.0.0', license: 'MIT' },
+      },
+    }))
+    writeFixture(root, 'scripts/governance/dependency-licenses.json', JSON.stringify({
+      ...DEFAULT_LEDGER,
+      dependencies: [{ ecosystem: 'third_party', name: 'demo', version: '1.0.0', license: 'MIT' }],
+    }))
+  }, (_root, res) => {
+    assert.equal(res.status, 1)
+    assert.match(res.stderr, /npm workspace target "sub" is not an allowed local workspace package/u)
+  })
+
+  withSandbox((root) => {
+    writeFixture(root, 'shared/package.json', JSON.stringify({ name: 'shared', license: 'LicenseRef-MITNC-1.0' }))
+    writeFixture(root, 'app/package-lock.json', JSON.stringify({
+      lockfileVersion: 2,
+      packages: {
+        '': { license: 'LicenseRef-MITNC-1.0' },
+        '../shared': {
+          version: '1.0.0',
+          license: 'LicenseRef-MITNC-1.0',
+          dependencies: { ghost_dep: '^1.0.0' },
+        },
+        'node_modules/shared': { link: true, resolved: '../shared' },
+      },
+      dependencies: {
+        shared: { version: 'file:../shared' },
+      },
+    }))
+  }, (_root, res) => {
+    assert.equal(res.status, 1)
+    assert.match(res.stderr, /npm workspace target "\.\.\/shared" declares npm dependency "ghost_dep" that is not tracked in lockfile/u)
+  })
+
+  withSandbox((root) => {
+    writeFixture(root, 'shared/package.json', JSON.stringify({ name: 'shared', license: 'LicenseRef-MITNC-1.0' }))
+    writeFixture(root, 'app/package-lock.json', JSON.stringify({
+      lockfileVersion: 2,
+      packages: {
+        '': { license: 'LicenseRef-MITNC-1.0' },
+        '../shared': {
+          version: '1.0.0',
+          license: 'LicenseRef-MITNC-1.0',
+          dependencies: { helper: '^1.0.0' },
+        },
+        'node_modules/shared': { link: true, resolved: '../shared' },
+        'node_modules/helper': { version: '1.0.0', license: 'MIT' },
+      },
+      dependencies: {
+        shared: { version: 'file:../shared' },
+        helper: { version: '1.0.0' },
+      },
+    }))
+    writeFixture(root, 'scripts/governance/dependency-licenses.json', JSON.stringify({
+      ...DEFAULT_LEDGER,
+      dependencies: [{ ecosystem: 'npm', name: 'helper', version: '1.0.0', license: 'MIT' }],
+    }))
+  }, (_root, res) => {
+    assert.equal(res.status, 0, res.stderr)
+  })
+})
+
 test('Go module path is validated and used dynamically for isolation checks', () => {
   withSandbox((root) => {
     writeFixture(root, 'go.mod', 'module example.com/tampered\n\ngo 1.21\n')
