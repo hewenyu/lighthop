@@ -99,6 +99,19 @@ public:
         return active;
     }
 
+    std::vector<std::pair<Handle, T>> snapshot() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        std::vector<std::pair<Handle, T>> active;
+        active.reserve(occupied_);
+        for (std::size_t i = 0; i < slots_.size(); ++i) {
+            const Slot& entry = slots_[i];
+            if (entry.occupied && entry.value.has_value()) {
+                active.emplace_back(encode(entry.generation, static_cast<std::uint32_t>(i + 1u)), *entry.value);
+            }
+        }
+        return active;
+    }
+
     static constexpr std::uint32_t slot_of(Handle handle) noexcept {
         return static_cast<std::uint32_t>(handle & 0xffffffffu);
     }

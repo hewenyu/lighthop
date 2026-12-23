@@ -25,20 +25,104 @@ namespace {
 
 constexpr char kCoreVersion[] = "0.1.0";
 
+class EngineCallGuard {
+public:
+    explicit EngineCallGuard(lh_engine_t* engine) noexcept : engine_(engine) {
+        std::lock_guard<std::mutex> lock(engine_->lifecycle_mu);
+        if (!engine_->shutting_down) {
+            ++engine_->active_api_calls;
+            acquired_ = true;
+        }
+    }
+
+    ~EngineCallGuard() noexcept {
+        if (!acquired_) return;
+        std::lock_guard<std::mutex> lock(engine_->lifecycle_mu);
+        --engine_->active_api_calls;
+        if (engine_->active_api_calls == 0u) {
+            engine_->lifecycle_cv.notify_all();
+        }
+    }
+
+    EngineCallGuard(const EngineCallGuard&) = delete;
+    EngineCallGuard& operator=(const EngineCallGuard&) = delete;
+
+    bool acquired() const noexcept { return acquired_; }
+
+private:
+    lh_engine_t* engine_;
+    bool acquired_ = false;
+};
+
+struct ScopedEventEpochGuard {
+    const std::shared_ptr<SessionControl>& ctrl;
+    std::uint64_t epoch;
+
+    ScopedEventEpochGuard(const std::shared_ptr<SessionControl>& control, std::uint64_t active_epoch) noexcept
+        : ctrl(control), epoch(active_epoch) {}
+
+    ~ScopedEventEpochGuard() noexcept {
+        std::lock_guard<std::mutex> lock(ctrl->mu);
+        for (auto it = ctrl->active_event_epochs.begin(); it != ctrl->active_event_epochs.end(); ++it) {
+            if (*it == epoch) {
+                ctrl->active_event_epochs.erase(it);
+                break;
+            }
+        }
+        ctrl->cv.notify_all();
+    }
+
+    ScopedEventEpochGuard(const ScopedEventEpochGuard&) = delete;
+    ScopedEventEpochGuard& operator=(const ScopedEventEpochGuard&) = delete;
+};
+
+struct ScopedWindowOpenGuard {
+    const std::shared_ptr<SessionControl>& ctrl;
+    bool completed = false;
+
+    explicit ScopedWindowOpenGuard(const std::shared_ptr<SessionControl>& control) noexcept
+        : ctrl(control) {}
+
+    ~ScopedWindowOpenGuard() noexcept {
+        if (completed) return;
+        std::lock_guard<std::mutex> lock(ctrl->mu);
+        --ctrl->window_in_flight;
+        if (ctrl->state == LH_SESSION_STARTING) {
+            ctrl->state = LH_SESSION_STOPPED;
+        }
+        ctrl->window_open = false;
+        ctrl->cv.notify_all();
+    }
+
+    ScopedWindowOpenGuard(const ScopedWindowOpenGuard&) = delete;
+    ScopedWindowOpenGuard& operator=(const ScopedWindowOpenGuard&) = delete;
+};
+
+struct ScopedWindowCloseGuard {
+    const std::shared_ptr<SessionControl>& ctrl;
+    bool has_in_flight = false;
+    bool completed = false;
+
+    ScopedWindowCloseGuard(const std::shared_ptr<SessionControl>& control, bool in_flight) noexcept
+        : ctrl(control), has_in_flight(in_flight) {}
+
+    ~ScopedWindowCloseGuard() noexcept {
+        if (completed) return;
+        std::lock_guard<std::mutex> lock(ctrl->mu);
+        if (has_in_flight) --ctrl->window_in_flight;
+        ctrl->state = LH_SESSION_STOPPED;
+        ctrl->cv.notify_all();
+    }
+
+    ScopedWindowCloseGuard(const ScopedWindowCloseGuard&) = delete;
+    ScopedWindowCloseGuard& operator=(const ScopedWindowCloseGuard&) = delete;
+};
+
 bool has_active_epoch_up_to(const std::vector<std::uint64_t>& epochs, std::uint64_t limit) noexcept {
     for (std::uint64_t epoch : epochs) {
         if (epoch <= limit) return true;
     }
     return false;
-}
-
-void remove_one_epoch(std::vector<std::uint64_t>& epochs, std::uint64_t target) noexcept {
-    for (auto it = epochs.begin(); it != epochs.end(); ++it) {
-        if (*it == target) {
-            epochs.erase(it);
-            return;
-        }
-    }
 }
 
 void invoke_session_event_callback(
@@ -61,16 +145,101 @@ void invoke_session_event_callback(
         ctrl->active_event_epochs.push_back(epoch);
     }
 
+    ScopedEventEpochGuard epoch_guard{ctrl, epoch};
+    ScopedCallbackFrame frame(engine);
+    cb(ud, session, event_type, event_value);
+}
+
+lh_error_t destroy_session_control(
+    lh_engine_t* engine,
+    lh_handle_t session,
+    const std::shared_ptr<SessionControl>& ctrl,
+    bool wait_if_already_closing
+) {
+    bool was_window_open = false;
+    lh_window_close_fn on_close = nullptr;
+    void* win_ud = nullptr;
+
     {
-        ScopedCallbackFrame frame(engine);
-        cb(ud, session, event_type, event_value);
+        std::unique_lock<std::mutex> lock(ctrl->mu);
+        if (ctrl->closing) {
+            if (wait_if_already_closing) {
+                ctrl->cv.wait(lock, [&ctrl]() { return ctrl->destroyed; });
+                return LH_OK;
+            }
+            return LH_ERR_INVALID_HANDLE;
+        }
+        ctrl->closing = true;
+        ctrl->event_cb = nullptr;
+        ctrl->event_user_data = nullptr;
+
+        ctrl->cv.wait(lock, [&ctrl]() { return ctrl->window_in_flight == 0u; });
+
+        if (ctrl->window_open) {
+            was_window_open = true;
+            ctrl->window_open = false;
+            ctrl->state = LH_SESSION_STOPPING;
+            if (ctrl->window_on_close != nullptr) {
+                on_close = ctrl->window_on_close;
+                win_ud = ctrl->window_user_data;
+                ++ctrl->window_in_flight;
+            }
+        }
+    }
+
+    bool on_close_threw = false;
+    if (on_close != nullptr) {
+        struct ScopedDestroyCloseGuard {
+            const std::shared_ptr<SessionControl>& ctrl;
+            ~ScopedDestroyCloseGuard() noexcept {
+                std::lock_guard<std::mutex> lock(ctrl->mu);
+                --ctrl->window_in_flight;
+                ctrl->state = LH_SESSION_STOPPED;
+                ctrl->cv.notify_all();
+            }
+        } close_guard{ctrl};
+        try {
+            ScopedCallbackFrame frame(engine);
+            on_close(win_ud, session);
+        } catch (...) {
+            on_close_threw = true;
+        }
     }
 
     {
+        std::unique_lock<std::mutex> lock(ctrl->mu);
+        ctrl->state = LH_SESSION_STOPPED;
+        ctrl->cv.wait(lock, [&ctrl]() {
+            return ctrl->active_event_epochs.empty() && ctrl->window_in_flight == 0u;
+        });
+        ctrl->window_on_open = nullptr;
+        ctrl->window_on_close = nullptr;
+        ctrl->window_user_data = nullptr;
+    }
+
+    engine->sessions.erase(session);
+
+    {
         std::lock_guard<std::mutex> lock(ctrl->mu);
-        remove_one_epoch(ctrl->active_event_epochs, epoch);
+        ctrl->destroyed = true;
         ctrl->cv.notify_all();
     }
+
+    if (was_window_open) {
+        engine->broadcast_ipc_state(session, LH_SESSION_STOPPED, false);
+    }
+    return on_close_threw ? LH_ERR_INTERNAL : LH_OK;
+}
+
+lh_error_t stop_ipc_serialized(lh_engine_t* engine) {
+    std::lock_guard<std::mutex> lifecycle_lock(engine->ipc_lifecycle_mu);
+    std::shared_ptr<IpcServer> server;
+    {
+        std::lock_guard<std::mutex> ptr_lock(engine->ipc_mu);
+        server = std::move(engine->ipc_server);
+    }
+    if (!server) return LH_OK;
+    return server->stop();
 }
 
 }
@@ -166,16 +335,31 @@ lh_error_t lh_engine_destroy(lh_engine_t* engine) {
     if (lighthop::is_in_engine_callback(engine)) return LH_ERR_WOULD_DEADLOCK;
 
     try {
-        engine->shutting_down.store(true, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> lock(engine->lifecycle_mu);
+            engine->shutting_down = true;
+        }
 
-        const lh_error_t ipc_rc = lh_ipc_stop(engine);
+        const lh_error_t ipc_rc = lighthop::stop_ipc_serialized(engine);
         if (ipc_rc == LH_ERR_WOULD_DEADLOCK) {
             return LH_ERR_WOULD_DEADLOCK;
         }
 
-        const auto active_handles = engine->sessions.handles();
-        for (lh_handle_t handle : active_handles) {
-            (void)lh_session_destroy(engine, handle);
+        const auto active_sessions = engine->sessions.snapshot();
+        for (const auto& [handle, ctrl] : active_sessions) {
+            (void)lighthop::destroy_session_control(engine, handle, ctrl, true);
+        }
+
+        {
+            std::unique_lock<std::mutex> lock(engine->lifecycle_mu);
+            engine->lifecycle_cv.wait(lock, [engine]() {
+                return engine->active_api_calls == 0u;
+            });
+        }
+
+        const auto stragglers = engine->sessions.snapshot();
+        for (const auto& [handle, ctrl] : stragglers) {
+            (void)lighthop::destroy_session_control(engine, handle, ctrl, true);
         }
 
         delete engine;
@@ -190,7 +374,8 @@ lh_error_t lh_session_create(lh_engine_t* engine, lh_handle_t* out_session) {
     if (engine == nullptr || out_session == nullptr) return LH_ERR_INVALID_ARG;
 
     try {
-        if (engine->shutting_down.load(std::memory_order_acquire)) return LH_ERR_INVALID_STATE;
+        lighthop::EngineCallGuard call_guard(engine);
+        if (!call_guard.acquired()) return LH_ERR_INVALID_STATE;
         auto ctrl = std::make_shared<lighthop::SessionControl>();
         const lh_handle_t handle = engine->sessions.insert(std::move(ctrl));
         *out_session = handle;
@@ -214,6 +399,9 @@ lh_error_t lh_session_set_event_callback(
     if (lighthop::is_in_engine_callback(engine)) return LH_ERR_WOULD_DEADLOCK;
 
     try {
+        lighthop::EngineCallGuard call_guard(engine);
+        if (!call_guard.acquired()) return LH_ERR_INVALID_STATE;
+
         auto found = engine->sessions.get(session);
         if (!found.has_value()) return LH_ERR_INVALID_HANDLE;
         const auto& ctrl = *found;
@@ -249,6 +437,9 @@ lh_error_t lh_session_set_window_callbacks(
     }
 
     try {
+        lighthop::EngineCallGuard call_guard(engine);
+        if (!call_guard.acquired()) return LH_ERR_INVALID_STATE;
+
         auto found = engine->sessions.get(session);
         if (!found.has_value()) return LH_ERR_INVALID_HANDLE;
         const auto& ctrl = *found;
@@ -279,7 +470,9 @@ lh_error_t lh_session_start(lh_engine_t* engine, lh_handle_t session) {
     if (lighthop::is_in_engine_callback(engine)) return LH_ERR_WOULD_DEADLOCK;
 
     try {
-        if (engine->shutting_down.load(std::memory_order_acquire)) return LH_ERR_INVALID_STATE;
+        lighthop::EngineCallGuard call_guard(engine);
+        if (!call_guard.acquired()) return LH_ERR_INVALID_STATE;
+
         auto found = engine->sessions.get(session);
         if (!found.has_value()) return LH_ERR_INVALID_HANDLE;
         const auto& ctrl = *found;
@@ -297,6 +490,8 @@ lh_error_t lh_session_start(lh_engine_t* engine, lh_handle_t session) {
             ++ctrl->window_in_flight;
         }
 
+        lighthop::ScopedWindowOpenGuard open_guard{ctrl};
+
         lh_error_t open_rc = LH_OK;
         if (on_open != nullptr) {
             lighthop::ScopedCallbackFrame frame(engine);
@@ -305,6 +500,7 @@ lh_error_t lh_session_start(lh_engine_t* engine, lh_handle_t session) {
 
         {
             std::lock_guard<std::mutex> lock(ctrl->mu);
+            open_guard.completed = true;
             --ctrl->window_in_flight;
             if (open_rc != LH_OK) {
                 ctrl->state = LH_SESSION_STOPPED;
@@ -340,6 +536,9 @@ lh_error_t lh_session_stop(lh_engine_t* engine, lh_handle_t session) {
     if (lighthop::is_in_engine_callback(engine)) return LH_ERR_WOULD_DEADLOCK;
 
     try {
+        lighthop::EngineCallGuard call_guard(engine);
+        if (!call_guard.acquired()) return LH_ERR_INVALID_STATE;
+
         auto found = engine->sessions.get(session);
         if (!found.has_value()) return LH_ERR_INVALID_HANDLE;
         const auto& ctrl = *found;
@@ -362,6 +561,8 @@ lh_error_t lh_session_stop(lh_engine_t* engine, lh_handle_t session) {
             }
         }
 
+        lighthop::ScopedWindowCloseGuard close_guard{ctrl, on_close != nullptr};
+
         if (on_close != nullptr) {
             lighthop::ScopedCallbackFrame frame(engine);
             on_close(win_ud, session);
@@ -369,6 +570,7 @@ lh_error_t lh_session_stop(lh_engine_t* engine, lh_handle_t session) {
 
         {
             std::lock_guard<std::mutex> lock(ctrl->mu);
+            close_guard.completed = true;
             if (on_close != nullptr) --ctrl->window_in_flight;
             ctrl->state = LH_SESSION_STOPPED;
             ctrl->cv.notify_all();
@@ -392,6 +594,9 @@ lh_error_t lh_session_get_state(lh_engine_t* engine, lh_handle_t session, uint32
     if (engine == nullptr || out_state == nullptr) return LH_ERR_INVALID_ARG;
 
     try {
+        lighthop::EngineCallGuard call_guard(engine);
+        if (!call_guard.acquired()) return LH_ERR_INVALID_STATE;
+
         auto found = engine->sessions.get(session);
         if (!found.has_value()) return LH_ERR_INVALID_HANDLE;
         const auto& ctrl = *found;
@@ -413,6 +618,9 @@ lh_error_t lh_session_emit_event(
     if (engine == nullptr) return LH_ERR_INVALID_ARG;
 
     try {
+        lighthop::EngineCallGuard call_guard(engine);
+        if (!call_guard.acquired()) return LH_ERR_INVALID_STATE;
+
         auto found = engine->sessions.get(session);
         if (!found.has_value()) return LH_ERR_INVALID_HANDLE;
         const auto& ctrl = *found;
@@ -442,58 +650,12 @@ lh_error_t lh_session_destroy(lh_engine_t* engine, lh_handle_t session) {
     if (lighthop::is_in_engine_callback(engine)) return LH_ERR_WOULD_DEADLOCK;
 
     try {
+        lighthop::EngineCallGuard call_guard(engine);
+        if (!call_guard.acquired()) return LH_ERR_INVALID_STATE;
+
         auto found = engine->sessions.get(session);
         if (!found.has_value()) return LH_ERR_INVALID_HANDLE;
-        const auto& ctrl = *found;
-
-        bool was_window_open = false;
-        lh_window_close_fn on_close = nullptr;
-        void* win_ud = nullptr;
-
-        {
-            std::unique_lock<std::mutex> lock(ctrl->mu);
-            if (ctrl->closing) return LH_ERR_INVALID_HANDLE;
-            ctrl->closing = true;
-            ctrl->event_cb = nullptr;
-            ctrl->event_user_data = nullptr;
-
-            ctrl->cv.wait(lock, [&ctrl]() { return ctrl->window_in_flight == 0u; });
-
-            if (ctrl->window_open) {
-                was_window_open = true;
-                ctrl->window_open = false;
-                ctrl->state = LH_SESSION_STOPPING;
-                if (ctrl->window_on_close != nullptr) {
-                    on_close = ctrl->window_on_close;
-                    win_ud = ctrl->window_user_data;
-                    ++ctrl->window_in_flight;
-                }
-            }
-        }
-
-        if (on_close != nullptr) {
-            lighthop::ScopedCallbackFrame frame(engine);
-            on_close(win_ud, session);
-        }
-
-        {
-            std::unique_lock<std::mutex> lock(ctrl->mu);
-            if (on_close != nullptr) --ctrl->window_in_flight;
-            ctrl->state = LH_SESSION_STOPPED;
-            ctrl->cv.wait(lock, [&ctrl]() {
-                return ctrl->active_event_epochs.empty() && ctrl->window_in_flight == 0u;
-            });
-            ctrl->window_on_open = nullptr;
-            ctrl->window_on_close = nullptr;
-            ctrl->window_user_data = nullptr;
-            ctrl->cv.notify_all();
-        }
-
-        engine->sessions.erase(session);
-        if (was_window_open) {
-            engine->broadcast_ipc_state(session, LH_SESSION_STOPPED, false);
-        }
-        return LH_OK;
+        return lighthop::destroy_session_control(engine, session, *found, false);
     } catch (...) {
         return LH_ERR_INTERNAL;
     }
@@ -505,17 +667,36 @@ lh_error_t lh_ipc_start(lh_engine_t* engine, const char* endpoint_file_utf8, uin
     if (lighthop::is_in_engine_callback(engine)) return LH_ERR_WOULD_DEADLOCK;
 
     try {
-        if (engine->shutting_down.load(std::memory_order_acquire)) return LH_ERR_INVALID_STATE;
+        lighthop::EngineCallGuard call_guard(engine);
+        if (!call_guard.acquired()) return LH_ERR_INVALID_STATE;
 
-        std::lock_guard<std::mutex> lock(engine->ipc_mu);
-        if (engine->ipc_server != nullptr) return LH_ERR_INVALID_STATE;
+        std::lock_guard<std::mutex> lifecycle_lock(engine->ipc_lifecycle_mu);
+        if (engine->is_shutting_down()) return LH_ERR_INVALID_STATE;
+
+        {
+            std::lock_guard<std::mutex> ptr_lock(engine->ipc_mu);
+            if (engine->ipc_server != nullptr) return LH_ERR_INVALID_STATE;
+        }
 
         auto server = std::make_shared<lighthop::IpcServer>(engine);
         std::uint16_t bound_port = 0;
         const lh_error_t rc = server->start(endpoint_file_utf8, &bound_port);
         if (rc != LH_OK) return rc;
 
-        engine->ipc_server = std::move(server);
+        bool publish_aborted = false;
+        {
+            std::lock_guard<std::mutex> ptr_lock(engine->ipc_mu);
+            if (engine->is_shutting_down()) {
+                publish_aborted = true;
+            } else {
+                engine->ipc_server = std::move(server);
+            }
+        }
+        if (publish_aborted) {
+            (void)server->stop();
+            return LH_ERR_INVALID_STATE;
+        }
+
         if (out_port != nullptr) *out_port = bound_port;
         return LH_OK;
     } catch (const std::bad_alloc&) {
@@ -530,13 +711,9 @@ lh_error_t lh_ipc_stop(lh_engine_t* engine) {
     if (lighthop::is_in_engine_callback(engine)) return LH_ERR_WOULD_DEADLOCK;
 
     try {
-        std::shared_ptr<lighthop::IpcServer> server;
-        {
-            std::lock_guard<std::mutex> lock(engine->ipc_mu);
-            server = std::move(engine->ipc_server);
-        }
-        if (!server) return LH_OK;
-        return server->stop();
+        lighthop::EngineCallGuard call_guard(engine);
+        if (!call_guard.acquired()) return LH_ERR_INVALID_STATE;
+        return lighthop::stop_ipc_serialized(engine);
     } catch (...) {
         return LH_ERR_INTERNAL;
     }

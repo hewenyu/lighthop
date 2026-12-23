@@ -116,7 +116,10 @@ bool last_error_would_block() noexcept {
 
 std::ptrdiff_t socket_recv(NativeSocket sock, char* buf, std::size_t len) noexcept {
 #ifdef _WIN32
-    const int n = ::recv(sock, buf, static_cast<int>(len), 0);
+    const int capped = static_cast<int>(
+        std::min<std::size_t>(len, static_cast<std::size_t>(std::numeric_limits<int>::max()))
+    );
+    const int n = ::recv(sock, buf, capped, 0);
     return static_cast<std::ptrdiff_t>(n);
 #else
     while (true) {
@@ -129,7 +132,10 @@ std::ptrdiff_t socket_recv(NativeSocket sock, char* buf, std::size_t len) noexce
 
 std::ptrdiff_t socket_send(NativeSocket sock, const char* buf, std::size_t len) noexcept {
 #ifdef _WIN32
-    const int n = ::send(sock, buf, static_cast<int>(len), 0);
+    const int capped = static_cast<int>(
+        std::min<std::size_t>(len, static_cast<std::size_t>(std::numeric_limits<int>::max()))
+    );
+    const int n = ::send(sock, buf, capped, 0);
     return static_cast<std::ptrdiff_t>(n);
 #else
     int flags = 0;
@@ -272,6 +278,93 @@ std::string_view trim_ascii_ows(std::string_view input) noexcept {
     return input;
 }
 
+bool is_rfc9110_tchar(unsigned char c) noexcept {
+    if ((c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) {
+        return true;
+    }
+    switch (c) {
+        case '!': case '#': case '$': case '%': case '&': case '\'': case '*':
+        case '+': case '-': case '.': case '^': case '_': case '`': case '|': case '~':
+            return true;
+        default:
+            return false;
+    }
+}
+
+bool is_valid_http_header_name(std::string_view name) noexcept {
+    if (name.empty()) return false;
+    for (char raw : name) {
+        if (!is_rfc9110_tchar(static_cast<unsigned char>(raw))) return false;
+    }
+    return true;
+}
+
+bool is_valid_utf8(std::string_view text) noexcept {
+    std::size_t i = 0;
+    const std::size_t n = text.size();
+    while (i < n) {
+        const auto b0 = static_cast<unsigned char>(text[i]);
+        if (b0 <= 0x7Fu) {
+            i += 1u;
+        } else if (b0 >= 0xC2u && b0 <= 0xDFu) {
+            if (i + 1u >= n) return false;
+            const auto b1 = static_cast<unsigned char>(text[i + 1u]);
+            if (b1 < 0x80u || b1 > 0xBFu) return false;
+            i += 2u;
+        } else if (b0 == 0xE0u) {
+            if (i + 2u >= n) return false;
+            const auto b1 = static_cast<unsigned char>(text[i + 1u]);
+            const auto b2 = static_cast<unsigned char>(text[i + 2u]);
+            if (b1 < 0xA0u || b1 > 0xBFu || b2 < 0x80u || b2 > 0xBFu) return false;
+            i += 3u;
+        } else if ((b0 >= 0xE1u && b0 <= 0xECu) || (b0 >= 0xEEu && b0 <= 0xEFu)) {
+            if (i + 2u >= n) return false;
+            const auto b1 = static_cast<unsigned char>(text[i + 1u]);
+            const auto b2 = static_cast<unsigned char>(text[i + 2u]);
+            if (b1 < 0x80u || b1 > 0xBFu || b2 < 0x80u || b2 > 0xBFu) return false;
+            i += 3u;
+        } else if (b0 == 0xEDu) {
+            if (i + 2u >= n) return false;
+            const auto b1 = static_cast<unsigned char>(text[i + 1u]);
+            const auto b2 = static_cast<unsigned char>(text[i + 2u]);
+            if (b1 < 0x80u || b1 > 0x9Fu || b2 < 0x80u || b2 > 0xBFu) return false;
+            i += 3u;
+        } else if (b0 == 0xF0u) {
+            if (i + 3u >= n) return false;
+            const auto b1 = static_cast<unsigned char>(text[i + 1u]);
+            const auto b2 = static_cast<unsigned char>(text[i + 2u]);
+            const auto b3 = static_cast<unsigned char>(text[i + 3u]);
+            if (b1 < 0x90u || b1 > 0xBFu || b2 < 0x80u || b2 > 0xBFu || b3 < 0x80u || b3 > 0xBFu) return false;
+            i += 4u;
+        } else if (b0 >= 0xF1u && b0 <= 0xF3u) {
+            if (i + 3u >= n) return false;
+            const auto b1 = static_cast<unsigned char>(text[i + 1u]);
+            const auto b2 = static_cast<unsigned char>(text[i + 2u]);
+            const auto b3 = static_cast<unsigned char>(text[i + 3u]);
+            if (b1 < 0x80u || b1 > 0xBFu || b2 < 0x80u || b2 > 0xBFu || b3 < 0x80u || b3 > 0xBFu) return false;
+            i += 4u;
+        } else if (b0 == 0xF4u) {
+            if (i + 3u >= n) return false;
+            const auto b1 = static_cast<unsigned char>(text[i + 1u]);
+            const auto b2 = static_cast<unsigned char>(text[i + 2u]);
+            const auto b3 = static_cast<unsigned char>(text[i + 3u]);
+            if (b1 < 0x80u || b1 > 0x8Fu || b2 < 0x80u || b2 > 0xBFu || b3 < 0x80u || b3 > 0xBFu) return false;
+            i += 4u;
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool is_valid_ws_close_code(std::uint16_t code) noexcept {
+    if (code < 1000u || code >= 5000u) return false;
+    if (code <= 1003u) return true;
+    if (code >= 1007u && code <= 1014u) return true;
+    if (code >= 3000u && code <= 4999u) return true;
+    return false;
+}
+
 bool header_has_token_ci(std::string_view header_value, std::string_view expected_lower) {
     std::size_t pos = 0;
     while (pos < header_value.size()) {
@@ -317,6 +410,7 @@ void append_ws_close_frame(std::string& out, std::uint16_t status_code) {
 
 std::optional<std::wstring> utf8_to_wide(std::string_view utf8) {
     if (utf8.empty()) return std::wstring{};
+    if (utf8.size() > static_cast<std::size_t>(std::numeric_limits<int>::max())) return std::nullopt;
     const int needed = ::MultiByteToWideChar(
         CP_UTF8,
         MB_ERR_INVALID_CHARS,
@@ -347,7 +441,17 @@ lh_error_t write_endpoint_file_atomic(const std::string& path_utf8, const std::s
     std::wstring parent = L".";
     const std::size_t slash = target.find_last_of(L"\\/");
     if (slash != std::wstring::npos) {
-        parent = (slash == 0) ? target.substr(0, 1) : target.substr(0, slash);
+        if (slash == 0u) {
+            parent = target.substr(0, 1);
+        } else if (slash == 2u && target[1] == L':') {
+            parent = target.substr(0, 3);
+        } else if (slash == 6u && target.rfind(L"\\\\?\\", 0) == 0 && target[5] == L':') {
+            parent = target.substr(0, 7);
+        } else {
+            parent = target.substr(0, slash);
+        }
+    } else if (target.size() >= 2u && target[1] == L':') {
+        parent = target.substr(0, 2);
     }
 
     const DWORD parent_attrs = ::GetFileAttributesW(parent.c_str());
@@ -455,7 +559,12 @@ lh_error_t write_endpoint_file_atomic(const std::string& path_utf8, const std::s
     std::size_t written_total = 0;
     while (written_total < content.size()) {
         DWORD chunk = 0;
-        const DWORD to_write = static_cast<DWORD>(content.size() - written_total);
+        const DWORD to_write = static_cast<DWORD>(
+            std::min<std::size_t>(
+                content.size() - written_total,
+                static_cast<std::size_t>(std::numeric_limits<DWORD>::max())
+            )
+        );
         if (!::WriteFile(file, content.data() + written_total, to_write, &chunk, nullptr) || chunk == 0) {
             ::CloseHandle(file);
             ::DeleteFileW(tmp_path.c_str());
@@ -693,7 +802,7 @@ struct IpcServer::Impl {
 #endif
     }
 
-    void signal_wakeup() noexcept {
+    void signal_wakeup_locked() noexcept {
         const char byte = 'w';
 #ifdef _WIN32
         if (wake_write != kInvalidSocket) {
@@ -706,11 +815,25 @@ struct IpcServer::Impl {
 #endif
     }
 
+    void close_wake_write_locked() noexcept {
+#ifdef _WIN32
+        if (wake_write != kInvalidSocket) {
+            close_socket(wake_write);
+            wake_write = kInvalidSocket;
+        }
+#else
+        if (wake_write >= 0) {
+            ::close(wake_write);
+            wake_write = -1;
+        }
+#endif
+    }
+
     void drain_wakeup() noexcept {
         char buf[64];
 #ifdef _WIN32
         if (wake_read == kInvalidSocket) return;
-        while (::recv(wake_read, buf, sizeof(buf), 0) > 0) {}
+        while (::recv(wake_read, buf, static_cast<int>(sizeof(buf)), 0) > 0) {}
 #else
         if (wake_read < 0) return;
         while (::read(wake_read, buf, sizeof(buf)) > 0) {}
@@ -789,14 +912,16 @@ struct IpcServer::Impl {
     }
 
     void handle_handshake(Connection& conn, std::uint16_t bound_port, const std::string& expected_token) {
-        const std::size_t header_end = conn.read_buf.find("\r\n\r\n");
-        if (header_end == std::string::npos) {
-            if (conn.read_buf.size() > kMaxHttpHeaderBytes) {
+        const std::size_t scan_limit = std::min<std::size_t>(conn.read_buf.size(), kMaxHttpHeaderBytes + 4u);
+        const std::string_view search_window(conn.read_buf.data(), scan_limit);
+        const std::size_t header_end = search_window.find("\r\n\r\n");
+        if (header_end == std::string_view::npos) {
+            if (conn.read_buf.size() >= kMaxHttpHeaderBytes + 4u) {
                 queue_http_reject(conn, "HTTP/1.1 431 Request Header Fields Too Large");
             }
             return;
         }
-        if (header_end + 4u > kMaxHttpHeaderBytes) {
+        if (header_end > kMaxHttpHeaderBytes) {
             queue_http_reject(conn, "HTTP/1.1 431 Request Header Fields Too Large");
             return;
         }
@@ -848,7 +973,7 @@ struct IpcServer::Impl {
                 return;
             }
             const std::size_t colon = line.find(':');
-            if (colon == std::string_view::npos || colon == 0 || line[0] == ' ' || line[0] == '\t') {
+            if (colon == std::string_view::npos || !is_valid_http_header_name(line.substr(0, colon))) {
                 queue_http_reject(conn, "HTTP/1.1 400 Bad Request");
                 return;
             }
@@ -1181,12 +1306,24 @@ struct IpcServer::Impl {
             conn.read_buf.erase(0, frame_bytes);
 
             if (opcode == 0x8u) {
+                if (payload.size() == 1u) {
+                    queue_ws_close(conn, 1002u);
+                    return;
+                }
                 std::uint16_t close_code = 1000u;
                 if (payload.size() >= 2u) {
                     close_code = static_cast<std::uint16_t>(
                         (static_cast<std::uint16_t>(static_cast<std::uint8_t>(payload[0])) << 8)
                         | static_cast<std::uint16_t>(static_cast<std::uint8_t>(payload[1]))
                     );
+                    if (!is_valid_ws_close_code(close_code)) {
+                        queue_ws_close(conn, 1002u);
+                        return;
+                    }
+                    if (!is_valid_utf8(std::string_view(payload.data() + 2u, payload.size() - 2u))) {
+                        queue_ws_close(conn, 1007u);
+                        return;
+                    }
                 }
                 queue_ws_close(conn, close_code);
                 return;
@@ -1210,6 +1347,10 @@ struct IpcServer::Impl {
                     return;
                 }
                 if (fin) {
+                    if (!is_valid_utf8(payload)) {
+                        queue_ws_close(conn, 1007u);
+                        return;
+                    }
                     handle_rpc_message(conn, payload, engine);
                 } else {
                     conn.fragment_active = true;
@@ -1228,6 +1369,10 @@ struct IpcServer::Impl {
                     conn.fragment_active = false;
                     std::string full = std::move(conn.fragment_buf);
                     conn.fragment_buf.clear();
+                    if (!is_valid_utf8(full)) {
+                        queue_ws_close(conn, 1007u);
+                        return;
+                    }
                     handle_rpc_message(conn, full, engine);
                 }
                 continue;
@@ -1247,7 +1392,10 @@ IpcServer::~IpcServer() {
 
 lh_error_t IpcServer::start(const char* endpoint_file_utf8, std::uint16_t* out_port) {
     if (out_port != nullptr) *out_port = 0;
-    if (running_.load(std::memory_order_acquire)) return LH_ERR_INVALID_STATE;
+    {
+        std::lock_guard<std::mutex> lock(outbound_mu_);
+        if (running_) return LH_ERR_INVALID_STATE;
+    }
     if (!crypto::ensure_initialized()) return LH_ERR_CRYPTO;
 
 #ifdef _WIN32
@@ -1344,14 +1492,18 @@ lh_error_t IpcServer::start(const char* endpoint_file_utf8, std::uint16_t* out_p
 
     impl_->listen_sock = listen_sock;
     port_ = bound_port;
-    stop_requested_.store(false, std::memory_order_release);
-    running_.store(true, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lock(outbound_mu_);
+        stop_requested_ = false;
+        running_ = true;
+    }
 
     io_thread_ = std::thread([this]() {
-        while (!stop_requested_.load(std::memory_order_acquire)) {
+        while (true) {
             std::vector<std::string> broadcasts;
             {
                 std::lock_guard<std::mutex> lock(outbound_mu_);
+                if (stop_requested_) break;
                 broadcasts.swap(pending_broadcasts_);
             }
             if (!broadcasts.empty()) {
@@ -1399,7 +1551,7 @@ lh_error_t IpcServer::start(const char* endpoint_file_utf8, std::uint16_t* out_p
             pfds.push_back(WSAPOLLFD{impl_->wake_read, POLLRDNORM, 0});
             pfds.push_back(WSAPOLLFD{impl_->listen_sock, POLLRDNORM, 0});
             for (const auto& conn : impl_->connections) {
-                SHORT events = POLLRDNORM;
+                SHORT events = conn.close_after_write ? 0 : POLLRDNORM;
                 if (!conn.write_buf.empty()) events |= POLLWRNORM;
                 pfds.push_back(WSAPOLLFD{conn.sock, events, 0});
             }
@@ -1413,7 +1565,7 @@ lh_error_t IpcServer::start(const char* endpoint_file_utf8, std::uint16_t* out_p
             pfds.push_back(pollfd{impl_->wake_read, POLLIN, 0});
             pfds.push_back(pollfd{impl_->listen_sock, POLLIN, 0});
             for (const auto& conn : impl_->connections) {
-                short events = POLLIN;
+                short events = conn.close_after_write ? 0 : POLLIN;
                 if (!conn.write_buf.empty()) events |= POLLOUT;
                 pfds.push_back(pollfd{conn.sock, events, 0});
             }
@@ -1465,20 +1617,22 @@ lh_error_t IpcServer::start(const char* endpoint_file_utf8, std::uint16_t* out_p
 
                 if ((revents & kReadMask) != 0 && !conn.closed && !conn.close_after_write) {
                     char chunk[4096];
-                    while (true) {
+                    bool peer_eof = false;
+                    while (!conn.closed && !conn.close_after_write) {
                         const std::ptrdiff_t n = socket_recv(conn.sock, chunk, sizeof(chunk));
                         if (n > 0) {
                             conn.read_buf.append(chunk, static_cast<std::size_t>(n));
-                            if (!conn.upgraded && conn.read_buf.size() > kMaxHttpHeaderBytes + 64u) {
-                                impl_->queue_http_reject(conn, "HTTP/1.1 431 Request Header Fields Too Large");
-                                break;
+                            if (!conn.upgraded) {
+                                impl_->handle_handshake(conn, port_, bearer_token_);
                             }
-                            if (conn.upgraded && conn.read_buf.size() > kMaxWsMessageBytes * 2u) {
-                                impl_->queue_ws_close(conn, 1009u);
-                                break;
+                            if (conn.upgraded && !conn.closed && !conn.close_after_write) {
+                                impl_->handle_ws_frames(conn, engine_);
+                            }
+                            if (!conn.closed && !conn.close_after_write && conn.write_buf.size() >= 65536u) {
+                                impl_->flush_connection(conn);
                             }
                         } else if (n == 0) {
-                            conn.closed = true;
+                            peer_eof = true;
                             break;
                         } else if (last_error_would_block()) {
                             break;
@@ -1488,12 +1642,19 @@ lh_error_t IpcServer::start(const char* endpoint_file_utf8, std::uint16_t* out_p
                         }
                     }
 
-                    if (!conn.closed && !conn.close_after_write) {
-                        if (!conn.upgraded) {
-                            impl_->handle_handshake(conn, port_, bearer_token_);
+                    if (peer_eof && !conn.closed) {
+                        if (!conn.close_after_write) {
+                            if (!conn.upgraded) {
+                                impl_->handle_handshake(conn, port_, bearer_token_);
+                            }
+                            if (conn.upgraded && !conn.closed && !conn.close_after_write) {
+                                impl_->handle_ws_frames(conn, engine_);
+                            }
                         }
-                        if (conn.upgraded && !conn.closed && !conn.close_after_write) {
-                            impl_->handle_ws_frames(conn, engine_);
+                        if (conn.write_buf.empty()) {
+                            conn.closed = true;
+                        } else {
+                            conn.close_after_write = true;
                         }
                     }
                 }
@@ -1510,45 +1671,43 @@ lh_error_t IpcServer::start(const char* endpoint_file_utf8, std::uint16_t* out_p
 }
 
 lh_error_t IpcServer::stop() {
-    if (!running_.load(std::memory_order_acquire)) {
-        crypto::secure_zero(bearer_token_);
-        remove_endpoint_file(endpoint_file_path_);
-        endpoint_file_path_.clear();
-        return LH_OK;
-    }
-
     if (io_thread_.joinable() && io_thread_.get_id() == std::this_thread::get_id()) {
         return LH_ERR_WOULD_DEADLOCK;
     }
 
-    stop_requested_.store(true, std::memory_order_release);
-    impl_->signal_wakeup();
+    {
+        std::lock_guard<std::mutex> lock(outbound_mu_);
+        stop_requested_ = true;
+        if (running_) {
+            impl_->signal_wakeup_locked();
+        }
+    }
 
     if (io_thread_.joinable()) {
         io_thread_.join();
     }
 
-    running_.store(false, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lock(outbound_mu_);
+        running_ = false;
+        stop_requested_ = true;
+        pending_broadcasts_.clear();
+        impl_->close_wake_write_locked();
+    }
+
     impl_->cleanup_handles();
     crypto::secure_zero(bearer_token_);
     remove_endpoint_file(endpoint_file_path_);
     endpoint_file_path_.clear();
     port_ = 0;
-
-    {
-        std::lock_guard<std::mutex> lock(outbound_mu_);
-        pending_broadcasts_.clear();
-    }
     return LH_OK;
 }
 
 void IpcServer::broadcast_json(std::string payload) {
-    if (!running_.load(std::memory_order_acquire)) return;
-    {
-        std::lock_guard<std::mutex> lock(outbound_mu_);
-        pending_broadcasts_.push_back(std::move(payload));
-    }
-    impl_->signal_wakeup();
+    std::lock_guard<std::mutex> lock(outbound_mu_);
+    if (!running_ || stop_requested_) return;
+    pending_broadcasts_.push_back(std::move(payload));
+    impl_->signal_wakeup_locked();
 }
 
 }

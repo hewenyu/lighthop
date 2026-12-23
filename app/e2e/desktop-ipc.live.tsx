@@ -95,6 +95,9 @@ test("SessionBridge completes live authenticated session lifecycle and receives 
 });
 
 test("App TSX UI drives live C++ Core session controls over authenticated IPC", async () => {
+  const endpoint = readEndpointFromEnv();
+  expect(endpoint).not.toBeNull();
+
   const app = await open("../App.tsx", { network: "live" });
   expect(app.texts()).toContain("核心就绪");
 
@@ -107,6 +110,20 @@ test("App TSX UI drives live C++ Core session controls over authenticated IPC", 
 
   await app.press("id:emit-frame-ack");
   await app.waitFor("帧回执 9001");
+
+  const peerBridge = await SessionBridge.connect(endpoint!);
+  const peerSession = await peerBridge.createSession();
+  await peerBridge.startSession(peerSession.handle);
+  await peerBridge.emitSessionEvent(peerSession.handle, 1001, "7777");
+  await peerBridge.stopSession(peerSession.handle);
+  await peerBridge.destroySession(peerSession.handle);
+  await peerBridge.close();
+
+  await app.wait(100);
+  expect(app.texts()).toContain("会话运行中");
+  expect(app.texts()).toContain("窗口已打开");
+  expect(app.texts()).toContain("帧回执 9001");
+  expect(app.texts()).not.toContain("帧回执 7777");
 
   await app.press("id:stop-session");
   await app.waitFor("会话已停止");

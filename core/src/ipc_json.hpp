@@ -4,6 +4,7 @@
 #include <charconv>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <limits>
 #include <optional>
 #include <stdexcept>
@@ -162,14 +163,19 @@ private:
         return value;
     }
 
-    static void append_utf8(std::string& out, unsigned code) {
+    static void append_utf8(std::string& out, std::uint32_t code) {
         if (code < 0x80u) {
             out.push_back(static_cast<char>(code));
         } else if (code < 0x800u) {
             out.push_back(static_cast<char>(0xC0u | (code >> 6)));
             out.push_back(static_cast<char>(0x80u | (code & 0x3Fu)));
-        } else {
+        } else if (code < 0x10000u) {
             out.push_back(static_cast<char>(0xE0u | (code >> 12)));
+            out.push_back(static_cast<char>(0x80u | ((code >> 6) & 0x3Fu)));
+            out.push_back(static_cast<char>(0x80u | (code & 0x3Fu)));
+        } else {
+            out.push_back(static_cast<char>(0xF0u | (code >> 18)));
+            out.push_back(static_cast<char>(0x80u | ((code >> 12) & 0x3Fu)));
             out.push_back(static_cast<char>(0x80u | ((code >> 6) & 0x3Fu)));
             out.push_back(static_cast<char>(0x80u | (code & 0x3Fu)));
         }
@@ -197,7 +203,27 @@ private:
                 case 'n': out.push_back('\n'); break;
                 case 'r': out.push_back('\r'); break;
                 case 't': out.push_back('\t'); break;
-                case 'u': append_utf8(out, parse_hex4()); break;
+                case 'u': {
+                    const std::uint32_t unit1 = parse_hex4();
+                    if (unit1 >= 0xD800u && unit1 <= 0xDBFFu) {
+                        if (pos_ + 2u > text_.size() || text_[pos_] != '\\' || text_[pos_ + 1u] != 'u') {
+                            fail();
+                        }
+                        pos_ += 2u;
+                        const std::uint32_t unit2 = parse_hex4();
+                        if (unit2 < 0xDC00u || unit2 > 0xDFFFu) {
+                            fail();
+                        }
+                        const std::uint32_t codepoint =
+                            0x10000u + (((unit1 - 0xD800u) << 10) | (unit2 - 0xDC00u));
+                        append_utf8(out, codepoint);
+                    } else if (unit1 >= 0xDC00u && unit1 <= 0xDFFFu) {
+                        fail();
+                    } else {
+                        append_utf8(out, unit1);
+                    }
+                    break;
+                }
                 default: fail();
             }
         }

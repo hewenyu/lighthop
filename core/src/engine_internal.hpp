@@ -49,6 +49,7 @@ struct SessionControl {
     std::condition_variable cv;
     std::uint32_t state = LH_SESSION_STOPPED;
     bool closing = false;
+    bool destroyed = false;
     bool window_open = false;
 
     lh_session_event_fn event_cb = nullptr;
@@ -68,13 +69,22 @@ const char* session_state_name(std::uint32_t state) noexcept;
 
 struct lh_engine {
     std::uint32_t abi_version = LH_ABI_VERSION;
-    std::atomic<bool> shutting_down{false};
+    mutable std::mutex lifecycle_mu;
+    std::condition_variable lifecycle_cv;
+    bool shutting_down = false;
+    std::uint32_t active_api_calls = 0;
     lighthop::HandleTable<std::shared_ptr<lighthop::SessionControl>> sessions;
+    std::mutex ipc_lifecycle_mu;
     std::mutex ipc_mu;
     std::shared_ptr<lighthop::IpcServer> ipc_server;
     std::atomic<std::uint64_t> event_seq{0};
     std::atomic<std::uint64_t> ipc_window_opens{0};
     std::atomic<std::uint64_t> ipc_window_closes{0};
+
+    bool is_shutting_down() const noexcept {
+        std::lock_guard<std::mutex> lock(lifecycle_mu);
+        return shutting_down;
+    }
 
     std::size_t active_session_count() const;
     bool query_session_info(lh_handle_t session, std::uint32_t& out_state, bool& out_window_open) const;

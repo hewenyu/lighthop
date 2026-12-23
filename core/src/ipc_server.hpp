@@ -2,7 +2,6 @@
 
 #include "lighthop_core.h"
 
-#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -33,9 +32,9 @@ private:
     std::uint16_t port_ = 0;
     std::string bearer_token_;
     std::string endpoint_file_path_;
-    std::atomic<bool> running_{false};
-    std::atomic<bool> stop_requested_{false};
     std::mutex outbound_mu_;
+    bool running_ = false;
+    bool stop_requested_ = false;
     std::vector<std::string> pending_broadcasts_;
     std::thread io_thread_;
 };

@@ -173,6 +173,18 @@ export class SessionBridge {
     };
   }
 
+  onSessionEvent(
+    getActiveHandle: () => string | null,
+    listener: (event: SessionEvent) => void,
+  ): () => void {
+    return this.onEvent((event) => {
+      const activeHandle = getActiveHandle();
+      if (activeHandle !== null && event.handle === activeHandle) {
+        listener(event);
+      }
+    });
+  }
+
   request<T>(
     method: string,
     params?: Record<string, unknown>,

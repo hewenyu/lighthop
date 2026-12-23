@@ -28,11 +28,15 @@ function App() {
   const sessionState = signal("无会话");
   const windowState = signal("窗口未打开");
   const lastEvent = signal("无事件");
+  const activeHandle = signal<string | null>(null);
 
   let bridge: SessionBridge | null = null;
-  let activeHandle: string | null = null;
 
   const handleEvent = (event: SessionEvent) => {
+    const currentHandle = activeHandle();
+    if (!currentHandle || event.handle !== currentHandle) {
+      return;
+    }
     if (event.event === "session.state") {
       sessionState.set(event.state === "running" ? "会话运行中" : "会话已停止");
       windowState.set(event.windowOpen ? "窗口已打开" : "窗口已关闭");
@@ -50,8 +54,9 @@ function App() {
       if (bridge && !bridge.isClosed) {
         await bridge.close();
       }
+      activeHandle.set(null);
       bridge = await SessionBridge.connect(endpoint);
-      bridge.onEvent(handleEvent);
+      bridge.onSessionEvent(() => activeHandle(), handleEvent);
       const status = await bridge.engineStatus();
       coreStatus.set(`核心已连接 v${status.coreVersion}`);
     } catch {
@@ -62,11 +67,13 @@ function App() {
   const startSession = async () => {
     if (!bridge || bridge.isClosed) return;
     try {
-      if (!activeHandle) {
+      let handle = activeHandle();
+      if (!handle) {
         const created = await bridge.createSession();
-        activeHandle = created.handle;
+        handle = created.handle;
+        activeHandle.set(handle);
       }
-      const started = await bridge.startSession(activeHandle);
+      const started = await bridge.startSession(handle);
       sessionState.set(started.state === "running" ? "会话运行中" : "会话已停止");
       windowState.set(started.windowOpen ? "窗口已打开" : "窗口已关闭");
     } catch {
@@ -75,18 +82,20 @@ function App() {
   };
 
   const emitFrameAck = async () => {
-    if (!bridge || bridge.isClosed || !activeHandle) return;
+    const handle = activeHandle();
+    if (!bridge || bridge.isClosed || !handle) return;
     try {
-      await bridge.emitSessionEvent(activeHandle, 1001, "9001");
+      await bridge.emitSessionEvent(handle, 1001, "9001");
     } catch {
       lastEvent.set("事件发送失败");
     }
   };
 
   const stopSession = async () => {
-    if (!bridge || bridge.isClosed || !activeHandle) return;
+    const handle = activeHandle();
+    if (!bridge || bridge.isClosed || !handle) return;
     try {
-      const stopped = await bridge.stopSession(activeHandle);
+      const stopped = await bridge.stopSession(handle);
       sessionState.set(stopped.state === "running" ? "会话运行中" : "会话已停止");
       windowState.set(stopped.windowOpen ? "窗口已打开" : "窗口已关闭");
     } catch {
@@ -95,10 +104,11 @@ function App() {
   };
 
   const destroySession = async () => {
-    if (!bridge || bridge.isClosed || !activeHandle) return;
+    const handle = activeHandle();
+    if (!bridge || bridge.isClosed || !handle) return;
     try {
-      await bridge.destroySession(activeHandle);
-      activeHandle = null;
+      await bridge.destroySession(handle);
+      activeHandle.set(null);
       sessionState.set("会话已销毁");
       windowState.set("窗口已关闭");
       await bridge.close();

@@ -19,7 +19,6 @@ FetchContent_Declare(
     opus
     URL "https://downloads.xiph.org/releases/opus/opus-1.6.1.tar.gz"
     URL_HASH SHA256=6ffcb593207be92584df15b32466ed64bbec99109f007c82205f0194572411a1
-    DOWNLOAD_EXTRACT_TIMESTAMP TRUE
 )
 FetchContent_MakeAvailable(opus)
 
@@ -34,7 +33,6 @@ FetchContent_Declare(
     libsodium
     URL "https://download.libsodium.org/libsodium/releases/libsodium-1.0.23.tar.gz"
     URL_HASH SHA256=7a43b97568d3a6b6dbfe1ccef8f13a7a0a04d8ec06499c0353014d5bfe47adf4
-    DOWNLOAD_EXTRACT_TIMESTAMP TRUE
     SOURCE_SUBDIR __no_cmake__
 )
 FetchContent_MakeAvailable(libsodium)

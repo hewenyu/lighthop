@@ -6,7 +6,7 @@
 
 - `libsodium`（`1.0.23`，`ISC`）：提供 ChaCha20-Poly1305-IETF AEAD、随机熵源、常量时间比较（`sodium_memcmp`）与敏感内存清零（`sodium_memzero`）；通过 `sodium_init() >= 0` 保证多次引擎创建幂等。
 - `opus`（`1.6.1`，`BSD-3-Clause`）：提供 48kHz 低延迟单/双声道 PCM 编解码。
-- 依赖源与 SHA-256 校验登记于 [dependency-licenses.json](../scripts/governance/dependency-licenses.json)，第三方头文件以 `SYSTEM` 隔离，不混入主工程告警选项。
+- 依赖源 URL 与 SHA-256 校验固定于 `cmake/dependencies.cmake` 的 `URL_HASH`，依赖 URL 与 SPDX 许可台账登记于 [dependency-licenses.json](../scripts/governance/dependency-licenses.json)，第三方头文件以 `SYSTEM` 隔离，不混入主工程告警选项。
 
 ## C ABI v1（`include/lighthop_core.h`）
 

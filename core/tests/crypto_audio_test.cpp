@@ -110,7 +110,6 @@ void test_opus_roundtrip_and_corrupt_packets() {
             CHECK(codec.decode(packet, frame_size, decoded) == LH_OK);
             CHECK(decoded.size() == pcm.size());
 
-            // Encode/decode a second frame to confirm steady-state non-silent output.
             CHECK(codec.encode(pcm, frame_size, packet) == LH_OK);
             CHECK(codec.decode(packet, frame_size, decoded) == LH_OK);
             std::int64_t energy = 0;
@@ -124,12 +123,10 @@ void test_opus_roundtrip_and_corrupt_packets() {
             CHECK(codec.decode(empty_packet, frame_size, bad_pcm) == LH_ERR_CODEC);
             CHECK(bad_pcm.empty());
 
-            // Code-3 Opus TOC without frame count byte must return OPUS_INVALID_PACKET -> LH_ERR_CODEC.
             const std::vector<std::uint8_t> truncated_code3 = {0x03u};
             CHECK(codec.decode(truncated_code3, frame_size, bad_pcm) == LH_ERR_CODEC);
             CHECK(bad_pcm.empty());
 
-            // Code-3 Opus TOC with zero frame count byte must return OPUS_INVALID_PACKET -> LH_ERR_CODEC.
             const std::vector<std::uint8_t> zero_count_code3 = {0xffu, 0x00u};
             CHECK(codec.decode(zero_count_code3, frame_size, bad_pcm) == LH_ERR_CODEC);
             CHECK(bad_pcm.empty());

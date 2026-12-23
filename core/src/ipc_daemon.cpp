@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -67,30 +68,41 @@ int main(int argc, char** argv) {
     std::printf("READY %u\n", static_cast<unsigned>(port));
     std::fflush(stdout);
 
-    std::mutex wait_mu;
-    std::condition_variable wait_cv;
-    std::atomic<bool> stdin_closed{false};
+    struct WatcherState {
+        std::mutex mu;
+        std::condition_variable cv;
+        bool stdin_closed = false;
+    };
+    auto watcher_state = std::make_shared<WatcherState>();
 
-    std::thread stdin_watcher([&]() {
+    std::thread stdin_watcher([watcher_state]() {
         while (std::fgetc(stdin) != EOF) {}
-        stdin_closed.store(true, std::memory_order_release);
-        wait_cv.notify_all();
+        {
+            std::lock_guard<std::mutex> lock(watcher_state->mu);
+            watcher_state->stdin_closed = true;
+        }
+        watcher_state->cv.notify_all();
     });
 
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(max_lifetime_ms);
     {
-        std::unique_lock<std::mutex> lock(wait_mu);
-        while (!stdin_closed.load(std::memory_order_acquire)
+        std::unique_lock<std::mutex> lock(watcher_state->mu);
+        while (!watcher_state->stdin_closed
             && !g_signal_stop.load(std::memory_order_acquire)
             && std::chrono::steady_clock::now() < deadline) {
-            wait_cv.wait_for(lock, std::chrono::milliseconds(50));
+            watcher_state->cv.wait_for(lock, std::chrono::milliseconds(50));
         }
     }
 
     (void)lh_ipc_stop(engine);
     (void)lh_engine_destroy(engine);
 
-    if (stdin_closed.load(std::memory_order_acquire)) {
+    bool should_join = false;
+    {
+        std::lock_guard<std::mutex> lock(watcher_state->mu);
+        should_join = watcher_state->stdin_closed;
+    }
+    if (should_join) {
         stdin_watcher.join();
     } else {
         stdin_watcher.detach();

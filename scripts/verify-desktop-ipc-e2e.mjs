@@ -195,9 +195,13 @@ async function main() {
         cwd: appDir,
         env: { ...process.env, LH_ENDPOINT: raw },
         stdio: 'inherit',
+        timeout: 30000,
       })
       if (nshResult.error) {
-        throw new Error(`Failed to execute ${nshBin}: ${nshResult.error.message}`)
+        throw new Error(`Failed to execute ${nshBin}: ${nshResult.error.message}\n${daemonStderr}`)
+      }
+      if (nshResult.signal) {
+        throw new Error(`NSH live E2E tests terminated by signal ${nshResult.signal}\n${daemonStderr}`)
       }
       if (nshResult.status !== 0) {
         throw new Error(`NSH live E2E tests failed with exit code ${nshResult.status}\n${daemonStderr}`)

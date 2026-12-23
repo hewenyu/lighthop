@@ -5,8 +5,11 @@
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
+#include <filesystem>
 #include <memory>
 #include <mutex>
+#include <stdexcept>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -34,6 +37,11 @@ lh_engine_t* create_engine() {
     CHECK(rc == LH_OK);
     CHECK(engine != nullptr);
     return engine;
+}
+
+std::string path_to_utf8(const std::filesystem::path& path) {
+    const std::u8string u8 = path.u8string();
+    return std::string(reinterpret_cast<const char*>(u8.data()), u8.size());
 }
 
 void test_window_hooks_and_rollback() {
@@ -90,13 +98,11 @@ void test_window_hooks_and_rollback() {
     CHECK(win.closes == 1);
     CHECK(lh_session_stop(engine, session) == LH_ERR_INVALID_STATE);
 
-    // Destroying a running session invokes paired on_close automatically.
     CHECK(lh_session_start(engine, session) == LH_OK);
     CHECK(win.opens == 2);
     CHECK(lh_session_destroy(engine, session) == LH_OK);
     CHECK(win.closes == 2);
 
-    // Stale generation handle must be rejected cleanly.
     CHECK(lh_session_emit_event(engine, session, 1001u, 7u) == LH_ERR_INVALID_HANDLE);
     CHECK(lh_session_get_state(engine, session, &state) == LH_ERR_INVALID_HANDLE);
 
@@ -106,7 +112,6 @@ void test_window_hooks_and_rollback() {
 void test_in_flight_callback_drain_barrier() {
     lh_engine_t* engine = create_engine();
 
-    // Part 1: lh_session_destroy blocks until in-flight callback exits, then user_data is deleted immediately.
     {
         lh_handle_t session = LH_INVALID_HANDLE;
         CHECK(lh_session_create(engine, &session) == LH_OK);
@@ -154,7 +159,6 @@ void test_in_flight_callback_drain_barrier() {
         emitter.join();
     }
 
-    // Part 2: lh_session_set_event_callback(NULL) also drains old user_data before returning.
     {
         lh_handle_t session = LH_INVALID_HANDLE;
         CHECK(lh_session_create(engine, &session) == LH_OK);
@@ -306,6 +310,182 @@ void test_concurrent_double_destroy_and_growth() {
     CHECK(lh_engine_destroy(engine) == LH_OK);
 }
 
+void test_callback_exception_rollback_and_drain() {
+    lh_engine_t* engine = create_engine();
+    lh_handle_t session = LH_INVALID_HANDLE;
+    CHECK(lh_session_create(engine, &session) == LH_OK);
+
+    struct ThrowState {
+        bool throw_open = true;
+        bool throw_close = false;
+        bool throw_event = false;
+    } st;
+
+    lh_window_callbacks_t win_cbs{};
+    win_cbs.struct_size = static_cast<std::uint32_t>(sizeof(win_cbs));
+    win_cbs.abi_version = LH_ABI_VERSION;
+    win_cbs.user_data = &st;
+    win_cbs.on_open = [](void* ud, lh_handle_t) -> lh_error_t {
+        if (static_cast<ThrowState*>(ud)->throw_open) {
+            throw std::runtime_error("open failed");
+        }
+        return LH_OK;
+    };
+    win_cbs.on_close = [](void* ud, lh_handle_t) {
+        if (static_cast<ThrowState*>(ud)->throw_close) {
+            throw std::runtime_error("close failed");
+        }
+    };
+
+    CHECK(lh_session_set_window_callbacks(engine, session, &win_cbs) == LH_OK);
+    CHECK(lh_session_start(engine, session) == LH_ERR_INTERNAL);
+
+    std::uint32_t state = 99u;
+    CHECK(lh_session_get_state(engine, session, &state) == LH_OK);
+    CHECK(state == LH_SESSION_STOPPED);
+
+    st.throw_open = false;
+    st.throw_close = true;
+    CHECK(lh_session_start(engine, session) == LH_OK);
+    CHECK(lh_session_stop(engine, session) == LH_ERR_INTERNAL);
+    CHECK(lh_session_get_state(engine, session, &state) == LH_OK);
+    CHECK(state == LH_SESSION_STOPPED);
+
+    st.throw_event = true;
+    CHECK(lh_session_set_event_callback(
+        engine,
+        session,
+        [](void* ud, lh_handle_t, std::uint32_t, std::uint64_t) {
+            if (static_cast<ThrowState*>(ud)->throw_event) {
+                throw std::runtime_error("event failed");
+            }
+        },
+        &st
+    ) == LH_OK);
+    CHECK(lh_session_emit_event(engine, session, 5001u, 1u) == LH_ERR_INTERNAL);
+    CHECK(lh_session_set_event_callback(engine, session, nullptr, nullptr) == LH_OK);
+
+    CHECK(lh_session_start(engine, session) == LH_OK);
+    CHECK(lh_session_destroy(engine, session) == LH_ERR_INTERNAL);
+    CHECK(lh_session_get_state(engine, session, &state) == LH_ERR_INVALID_HANDLE);
+
+    CHECK(lh_engine_destroy(engine) == LH_OK);
+}
+
+void test_engine_destroy_waits_for_concurrent_session_destroy() {
+    for (int round = 0; round < 10; ++round) {
+        lh_engine_t* engine = create_engine();
+        lh_handle_t session = LH_INVALID_HANDLE;
+        CHECK(lh_session_create(engine, &session) == LH_OK);
+        CHECK(lh_session_start(engine, session) == LH_OK);
+
+        struct SharedState {
+            std::mutex mu;
+            std::condition_variable cv;
+            bool cb_entered = false;
+            bool destroy_started = false;
+            std::atomic<bool> cb_finished{false};
+            std::atomic<lh_error_t> destroy_rc{LH_ERR_INTERNAL};
+        };
+        auto* state = new SharedState();
+
+        CHECK(lh_session_set_event_callback(
+            engine,
+            session,
+            [](void* ud, lh_handle_t, std::uint32_t, std::uint64_t) {
+                auto* s = static_cast<SharedState*>(ud);
+                {
+                    std::lock_guard<std::mutex> lock(s->mu);
+                    s->cb_entered = true;
+                }
+                s->cv.notify_all();
+                std::this_thread::sleep_for(std::chrono::milliseconds(40));
+                s->cb_finished.store(true, std::memory_order_release);
+            },
+            state
+        ) == LH_OK);
+
+        std::thread t1([engine, session]() {
+            (void)lh_session_emit_event(engine, session, 6001u, 99u);
+        });
+
+        {
+            std::unique_lock<std::mutex> lock(state->mu);
+            state->cv.wait(lock, [state]() { return state->cb_entered; });
+        }
+
+        std::thread t2([engine, session, state]() {
+            {
+                std::lock_guard<std::mutex> lock(state->mu);
+                state->destroy_started = true;
+            }
+            state->cv.notify_all();
+            state->destroy_rc.store(lh_session_destroy(engine, session), std::memory_order_release);
+        });
+
+        {
+            std::unique_lock<std::mutex> lock(state->mu);
+            state->cv.wait(lock, [state]() { return state->destroy_started; });
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+
+        CHECK(lh_engine_destroy(engine) == LH_OK);
+        CHECK(state->cb_finished.load(std::memory_order_acquire));
+
+        t1.join();
+        t2.join();
+        const lh_error_t rc = state->destroy_rc.load(std::memory_order_acquire);
+        CHECK(rc == LH_OK || rc == LH_ERR_INVALID_HANDLE || rc == LH_ERR_INVALID_STATE);
+        delete state;
+    }
+}
+
+void test_concurrent_emit_and_ipc_start_stop_race() {
+    const auto temp_dir = std::filesystem::temp_directory_path()
+        / ("lighthop-race-test-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    std::filesystem::create_directories(temp_dir);
+    const std::string endpoint_path = path_to_utf8(temp_dir / "endpoint.json");
+
+    lh_engine_t* engine = create_engine();
+    lh_handle_t session = LH_INVALID_HANDLE;
+    CHECK(lh_session_create(engine, &session) == LH_OK);
+    CHECK(lh_session_start(engine, session) == LH_OK);
+
+    std::atomic<bool> stop_flag{false};
+    std::vector<std::thread> emitters;
+    for (int i = 0; i < 2; ++i) {
+        emitters.emplace_back([engine, session, &stop_flag, i]() {
+            std::uint64_t seq = 0;
+            while (!stop_flag.load(std::memory_order_acquire)) {
+                (void)lh_session_emit_event(engine, session, 7001u + static_cast<std::uint32_t>(i), ++seq);
+            }
+        });
+    }
+
+    for (int cycle = 0; cycle < 30; ++cycle) {
+        std::uint16_t port = 0;
+        const char* ep = (cycle % 2 == 0) ? endpoint_path.c_str() : nullptr;
+        CHECK(lh_ipc_start(engine, ep, &port) == LH_OK);
+        CHECK(port > 0u);
+        if (ep != nullptr) {
+            CHECK(std::filesystem::exists(temp_dir / "endpoint.json"));
+        }
+        std::this_thread::yield();
+        CHECK(lh_ipc_stop(engine) == LH_OK);
+        if (ep != nullptr) {
+            CHECK(!std::filesystem::exists(temp_dir / "endpoint.json"));
+        }
+    }
+
+    stop_flag.store(true, std::memory_order_release);
+    for (auto& emitter : emitters) emitter.join();
+
+    CHECK(lh_engine_destroy(engine) == LH_OK);
+
+    std::error_code ec;
+    std::filesystem::remove_all(temp_dir, ec);
+}
+
 }
 
 int main() {
@@ -313,6 +493,9 @@ int main() {
     test_in_flight_callback_drain_barrier();
     test_reentrant_deadlock_prevention();
     test_concurrent_double_destroy_and_growth();
+    test_callback_exception_rollback_and_drain();
+    test_engine_destroy_waits_for_concurrent_session_destroy();
+    test_concurrent_emit_and_ipc_start_stop_race();
 
     if (failures != 0) {
         std::fprintf(stderr, "session_lifecycle_test: %d failure(s) across %d checks\n", failures, checks);
