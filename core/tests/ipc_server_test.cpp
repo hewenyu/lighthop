@@ -1,0 +1,622 @@
+#include "json_lite.hpp"
+#include "lighthop/crypto.hpp"
+#include "lighthop_core.h"
+
+#include <array>
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <sstream>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <vector>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+#else
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+
+namespace {
+
+int failures = 0;
+int checks = 0;
+
+void check(bool condition, const char* expr, const char* file, int line) {
+    ++checks;
+    if (!condition) {
+        ++failures;
+        std::fprintf(stderr, "FAIL %s:%d: %s\n", file, line, expr);
+    }
+}
+
+#define CHECK(expr) check((expr), #expr, __FILE__, __LINE__)
+
+#ifdef _WIN32
+using TestSocket = SOCKET;
+constexpr TestSocket kInvalidSock = INVALID_SOCKET;
+void close_sock(TestSocket s) { if (s != kInvalidSock) ::closesocket(s); }
+void shutdown_write(TestSocket s) { (void)::shutdown(s, SD_SEND); }
+#else
+using TestSocket = int;
+constexpr TestSocket kInvalidSock = -1;
+void close_sock(TestSocket s) { if (s != kInvalidSock) ::close(s); }
+void shutdown_write(TestSocket s) { (void)::shutdown(s, SHUT_WR); }
+#endif
+
+std::string path_to_utf8(const std::filesystem::path& path) {
+    const std::u8string u8 = path.u8string();
+    return std::string(reinterpret_cast<const char*>(u8.data()), u8.size());
+}
+
+void set_recv_timeout_ms(TestSocket sock, int ms) {
+#ifdef _WIN32
+    DWORD tv = static_cast<DWORD>(ms);
+    (void)::setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&tv), sizeof(tv));
+#else
+    timeval tv{};
+    tv.tv_sec = ms / 1000;
+    tv.tv_usec = (ms % 1000) * 1000;
+    (void)::setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+#endif
+}
+
+TestSocket connect_loopback(std::uint16_t port, int timeout_ms = 3000) {
+    TestSocket sock = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (sock == kInvalidSock) return kInvalidSock;
+    set_recv_timeout_ms(sock, timeout_ms);
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = htons(port);
+    if (::connect(sock, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0) {
+        close_sock(sock);
+        return kInvalidSock;
+    }
+    return sock;
+}
+
+bool send_all(TestSocket sock, std::string_view data) {
+    std::size_t off = 0;
+    while (off < data.size()) {
+#ifdef _WIN32
+        const int n = ::send(sock, data.data() + off, static_cast<int>(data.size() - off), 0);
+#else
+        const ssize_t n = ::send(sock, data.data() + off, data.size() - off, 0);
+#endif
+        if (n <= 0) return false;
+        off += static_cast<std::size_t>(n);
+    }
+    return true;
+}
+
+std::string recv_until_header_end(TestSocket sock) {
+    std::string buf;
+    char tmp[1024];
+    while (buf.find("\r\n\r\n") == std::string::npos) {
+#ifdef _WIN32
+        const int n = ::recv(sock, tmp, static_cast<int>(sizeof(tmp)), 0);
+#else
+        const ssize_t n = ::recv(sock, tmp, sizeof(tmp), 0);
+#endif
+        if (n <= 0) break;
+        buf.append(tmp, static_cast<std::size_t>(n));
+    }
+    return buf;
+}
+
+std::string make_client_ws_frame(std::uint8_t opcode, std::string_view payload, bool masked = true, bool fin = true) {
+    std::string out;
+    out.push_back(static_cast<char>((fin ? 0x80u : 0x00u) | (opcode & 0x0fu)));
+    const std::uint8_t mask_bit = masked ? 0x80u : 0x00u;
+    if (payload.size() <= 125u) {
+        out.push_back(static_cast<char>(mask_bit | payload.size()));
+    } else if (payload.size() <= 65535u) {
+        out.push_back(static_cast<char>(mask_bit | 126u));
+        out.push_back(static_cast<char>((payload.size() >> 8) & 0xffu));
+        out.push_back(static_cast<char>(payload.size() & 0xffu));
+    } else {
+        out.push_back(static_cast<char>(mask_bit | 127u));
+        const std::uint64_t len64 = static_cast<std::uint64_t>(payload.size());
+        for (int shift = 56; shift >= 0; shift -= 8) {
+            out.push_back(static_cast<char>((len64 >> static_cast<unsigned>(shift)) & 0xffu));
+        }
+    }
+    const std::array<std::uint8_t, 4> mask{0x37u, 0xfau, 0x21u, 0x3du};
+    if (masked) {
+        for (std::uint8_t m : mask) out.push_back(static_cast<char>(m));
+        for (std::size_t i = 0; i < payload.size(); ++i) {
+            out.push_back(static_cast<char>(static_cast<std::uint8_t>(payload[i]) ^ mask[i % 4u]));
+        }
+    } else {
+        out.append(payload);
+    }
+    return out;
+}
+
+struct WsFrame {
+    bool ok = false;
+    std::uint8_t opcode = 0;
+    std::string payload;
+};
+
+bool recv_exact(TestSocket sock, std::string& carry, std::size_t needed) {
+    char tmp[1024];
+    while (carry.size() < needed) {
+#ifdef _WIN32
+        const int n = ::recv(sock, tmp, static_cast<int>(sizeof(tmp)), 0);
+#else
+        const ssize_t n = ::recv(sock, tmp, sizeof(tmp), 0);
+#endif
+        if (n <= 0) return false;
+        carry.append(tmp, static_cast<std::size_t>(n));
+    }
+    return true;
+}
+
+WsFrame read_server_ws_frame(TestSocket sock, std::string& carry) {
+    WsFrame frame;
+    if (!recv_exact(sock, carry, 2u)) return frame;
+    const std::uint8_t b0 = static_cast<std::uint8_t>(carry[0]);
+    const std::uint8_t b1 = static_cast<std::uint8_t>(carry[1]);
+    frame.opcode = static_cast<std::uint8_t>(b0 & 0x0fu);
+    std::size_t header_len = 2u;
+    std::uint64_t payload_len = static_cast<std::uint64_t>(b1 & 0x7fu);
+    if (payload_len == 126u) {
+        if (!recv_exact(sock, carry, 4u)) return frame;
+        payload_len = (static_cast<std::uint64_t>(static_cast<std::uint8_t>(carry[2])) << 8)
+            | static_cast<std::uint64_t>(static_cast<std::uint8_t>(carry[3]));
+        header_len = 4u;
+    } else if (payload_len == 127u) {
+        if (!recv_exact(sock, carry, 10u)) return frame;
+        payload_len = 0;
+        for (std::size_t i = 0; i < 8u; ++i) {
+            payload_len = (payload_len << 8) | static_cast<std::uint64_t>(static_cast<std::uint8_t>(carry[2u + i]));
+        }
+        header_len = 10u;
+    }
+    if (!recv_exact(sock, carry, header_len + static_cast<std::size_t>(payload_len))) return frame;
+    frame.payload = carry.substr(header_len, static_cast<std::size_t>(payload_len));
+    carry.erase(0, header_len + static_cast<std::size_t>(payload_len));
+    frame.ok = true;
+    return frame;
+}
+
+std::uint16_t extract_close_code(const WsFrame& frame) {
+    if (!frame.ok || frame.opcode != 0x8u || frame.payload.size() < 2u) return 0u;
+    return static_cast<std::uint16_t>(
+        (static_cast<std::uint16_t>(static_cast<std::uint8_t>(frame.payload[0])) << 8)
+        | static_cast<std::uint16_t>(static_cast<std::uint8_t>(frame.payload[1]))
+    );
+}
+
+std::string read_file_text(const std::filesystem::path& path) {
+    std::ifstream in(path, std::ios::binary);
+    std::ostringstream ss;
+    ss << in.rdbuf();
+    return ss.str();
+}
+
+std::string send_raw_http(std::uint16_t port, std::string_view req) {
+    TestSocket sock = connect_loopback(port);
+    if (sock == kInvalidSock) return "";
+    if (!send_all(sock, req)) {
+        close_sock(sock);
+        return "";
+    }
+    std::string resp = recv_until_header_end(sock);
+    close_sock(sock);
+    return resp;
+}
+
+std::string make_upgrade_request(std::uint16_t port, const std::string& token) {
+    return "GET /ipc HTTP/1.1\r\n"
+        "Host: 127.0.0.1:" + std::to_string(port) + "\r\n"
+        "Upgrade: websocket\r\n"
+        "Connection: Upgrade\r\n"
+        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+        "Sec-WebSocket-Version: 13\r\n"
+        "Authorization: Bearer " + token + "\r\n\r\n";
+}
+
+bool open_authenticated_ws(std::uint16_t port, const std::string& token, TestSocket& out_sock, std::string& out_carry) {
+    TestSocket sock = connect_loopback(port);
+    if (sock == kInvalidSock) return false;
+    if (!send_all(sock, make_upgrade_request(port, token))) {
+        close_sock(sock);
+        return false;
+    }
+    const std::string raw = recv_until_header_end(sock);
+    const std::size_t end = raw.find("\r\n\r\n");
+    if (end == std::string::npos) {
+        close_sock(sock);
+        return false;
+    }
+    const std::string headers = raw.substr(0, end);
+    if (headers.find("HTTP/1.1 101 Switching Protocols") != 0
+        || headers.find("Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=") == std::string::npos) {
+        close_sock(sock);
+        return false;
+    }
+    out_carry = raw.substr(end + 4u);
+    out_sock = sock;
+    return true;
+}
+
+void test_ipc_positive_and_security_matrix() {
+    const auto temp_dir = std::filesystem::temp_directory_path()
+        / ("lighthop-ipc-test-" + lighthop::crypto::random_hex(8));
+    std::filesystem::create_directories(temp_dir);
+    const auto endpoint_file = temp_dir / "endpoint.json";
+
+    lh_engine_config_t cfg{};
+    cfg.struct_size = static_cast<std::uint32_t>(sizeof(cfg));
+    cfg.abi_version = LH_ABI_VERSION;
+    lh_engine_t* engine = nullptr;
+    CHECK(lh_engine_create(&cfg, &engine) == LH_OK);
+
+#ifndef _WIN32
+    {
+        const auto decoy = temp_dir / "decoy.txt";
+        {
+            std::ofstream out(decoy);
+            out << "keep-me";
+        }
+        const auto symlink_target = temp_dir / "symlink-endpoint.json";
+        std::filesystem::create_symlink(decoy, symlink_target);
+        std::uint16_t bad_port = 0;
+        CHECK(lh_ipc_start(engine, path_to_utf8(symlink_target).c_str(), &bad_port) == LH_ERR_IO);
+        CHECK(bad_port == 0u);
+        CHECK(read_file_text(decoy) == "keep-me");
+        std::filesystem::remove(symlink_target);
+        std::filesystem::remove(decoy);
+    }
+#endif
+
+    std::uint16_t port = 0;
+    CHECK(lh_ipc_start(engine, path_to_utf8(endpoint_file).c_str(), &port) == LH_OK);
+    CHECK(port > 0u);
+    CHECK(std::filesystem::exists(endpoint_file));
+
+#ifndef _WIN32
+    {
+        struct stat st{};
+        CHECK(::lstat(path_to_utf8(endpoint_file).c_str(), &st) == 0);
+        CHECK((st.st_mode & 0777) == 0600);
+    }
+#endif
+
+    const auto ep_doc = json_lite::parse(read_file_text(endpoint_file));
+    const std::string token = ep_doc.at("token").as_string();
+    CHECK(token.size() == 64u);
+    CHECK(static_cast<std::uint16_t>(ep_doc.at("port").as_number()) == port);
+    CHECK(ep_doc.at("url").as_string() == "ws://127.0.0.1:" + std::to_string(port) + "/ipc");
+
+    {
+        TestSocket ws = kInvalidSock;
+        std::string carry;
+        CHECK(open_authenticated_ws(port, token, ws, carry));
+
+        CHECK(send_all(ws, make_client_ws_frame(0x9u, "ping-body")));
+        const auto pong = read_server_ws_frame(ws, carry);
+        CHECK(pong.ok && pong.opcode == 0xAu && pong.payload == "ping-body");
+
+        CHECK(send_all(ws, make_client_ws_frame(0x1u, R"({"v":1,"id":1,"method":"engine.status"})")));
+        const auto status_frame = read_server_ws_frame(ws, carry);
+        CHECK(status_frame.ok && status_frame.opcode == 0x1u);
+        const auto status_json = json_lite::parse(status_frame.payload);
+        CHECK(static_cast<int>(status_json.at("result").at("abiVersion").as_number()) == 1);
+        CHECK(static_cast<int>(status_json.at("result").at("activeSessions").as_number()) == 0);
+
+        CHECK(send_all(ws, make_client_ws_frame(0x1u, R"({"v":1,"id":2,"method":"session.create"})")));
+        const auto create_frame = read_server_ws_frame(ws, carry);
+        CHECK(create_frame.ok);
+        const auto create_json = json_lite::parse(create_frame.payload);
+        const std::string handle_str = create_json.at("result").at("handle").as_string();
+        CHECK(!handle_str.empty());
+
+        const std::string start_req = R"({"v":1,"id":3,"method":"session.start","params":{"handle":")" + handle_str + R"("}})";
+        CHECK(send_all(ws, make_client_ws_frame(0x1u, start_req)));
+
+        bool saw_start_rpc = false;
+        bool saw_running_event = false;
+        for (int i = 0; i < 2; ++i) {
+            const auto f = read_server_ws_frame(ws, carry);
+            CHECK(f.ok && f.opcode == 0x1u);
+            const auto j = json_lite::parse(f.payload);
+            if (j.find("id") != nullptr) {
+                CHECK(j.at("result").at("state").as_string() == "running");
+                saw_start_rpc = true;
+            } else if (j.find("event") != nullptr) {
+                CHECK(j.at("event").as_string() == "session.state");
+                CHECK(j.at("handle").as_string() == handle_str);
+                CHECK(j.at("state").as_string() == "running");
+                saw_running_event = true;
+            }
+        }
+        CHECK(saw_start_rpc && saw_running_event);
+
+        const lh_handle_t numeric_handle = std::stoull(handle_str);
+        CHECK(lh_session_emit_event(engine, numeric_handle, 1001u, 424242u) == LH_OK);
+        const auto custom_frame = read_server_ws_frame(ws, carry);
+        CHECK(custom_frame.ok && custom_frame.opcode == 0x1u);
+        const auto custom_json = json_lite::parse(custom_frame.payload);
+        CHECK(custom_json.at("event").as_string() == "session.custom");
+        CHECK(static_cast<int>(custom_json.at("eventType").as_number()) == 1001);
+        CHECK(custom_json.at("eventValue").as_string() == "424242");
+
+        const std::string stop_req = R"({"v":1,"id":4,"method":"session.stop","params":{"handle":")" + handle_str + R"("}})";
+        CHECK(send_all(ws, make_client_ws_frame(0x1u, stop_req)));
+        bool saw_stop_rpc = false;
+        bool saw_stopped_event = false;
+        for (int i = 0; i < 2; ++i) {
+            const auto f = read_server_ws_frame(ws, carry);
+            CHECK(f.ok && f.opcode == 0x1u);
+            const auto j = json_lite::parse(f.payload);
+            if (j.find("id") != nullptr) {
+                CHECK(j.at("result").at("state").as_string() == "stopped");
+                saw_stop_rpc = true;
+            } else if (j.find("event") != nullptr) {
+                CHECK(j.at("event").as_string() == "session.state");
+                CHECK(j.at("state").as_string() == "stopped");
+                saw_stopped_event = true;
+            }
+        }
+        CHECK(saw_stop_rpc && saw_stopped_event);
+
+        const std::string destroy_req = R"({"v":1,"id":5,"method":"session.destroy","params":{"handle":")" + handle_str + R"("}})";
+        CHECK(send_all(ws, make_client_ws_frame(0x1u, destroy_req)));
+        const auto destroy_frame = read_server_ws_frame(ws, carry);
+        CHECK(destroy_frame.ok);
+        CHECK(json_lite::parse(destroy_frame.payload).find("result") != nullptr);
+
+        close_sock(ws);
+    }
+
+    const std::string base_ws_headers =
+        "Upgrade: websocket\r\n"
+        "Connection: Upgrade\r\n"
+        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+        "Sec-WebSocket-Version: 13\r\n";
+    const std::string valid_host = "Host: 127.0.0.1:" + std::to_string(port) + "\r\n";
+
+    CHECK(send_raw_http(port, "GET /ipc HTTP/1.1\r\n" + valid_host + base_ws_headers + "\r\n")
+        .find("HTTP/1.1 401") == 0);
+
+    CHECK(send_raw_http(port, "GET /ipc HTTP/1.1\r\n" + valid_host + base_ws_headers + "Authorization: Bearer deadbeef\r\n\r\n")
+        .find("HTTP/1.1 401") == 0);
+
+    CHECK(send_raw_http(port, "GET /ipc?token=" + token + " HTTP/1.1\r\n" + valid_host + base_ws_headers + "\r\n")
+        .find("HTTP/1.1 401") == 0);
+
+    CHECK(send_raw_http(port, "GET /ipc HTTP/1.1\r\n" + valid_host + base_ws_headers
+        + "Authorization: Bearer " + token + "\r\nAuthorization: Bearer " + token + "\r\n\r\n")
+        .find("HTTP/1.1 401") == 0);
+
+    CHECK(send_raw_http(port, "GET /ipc HTTP/1.1\r\n" + valid_host + base_ws_headers
+        + "Origin: https://attacker.invalid\r\nAuthorization: Bearer " + token + "\r\n\r\n")
+        .find("HTTP/1.1 403") == 0);
+
+    CHECK(send_raw_http(port, "GET /ipc HTTP/1.1\r\n" + valid_host + base_ws_headers
+        + "Origin : https://evil.example\r\nAuthorization: Bearer " + token + "\r\n\r\n")
+        .find("HTTP/1.1 400") == 0);
+
+    CHECK(send_raw_http(port, "GET /ipc HTTP/1.1\r\n" + valid_host + base_ws_headers
+        + "Sec-Fetch-Mode: websocket\r\nAuthorization: Bearer " + token + "\r\n\r\n")
+        .find("HTTP/1.1 403") == 0);
+
+    CHECK(send_raw_http(port, "GET /ipc HTTP/1.1\r\nHost: evil.local:" + std::to_string(port) + "\r\n" + base_ws_headers
+        + "Authorization: Bearer " + token + "\r\n\r\n")
+        .find("HTTP/1.1 403") == 0);
+    CHECK(send_raw_http(port, "GET /ipc HTTP/1.1\r\nHost: localhost:" + std::to_string(port) + "\r\n" + base_ws_headers
+        + "Authorization: Bearer " + token + "\r\n\r\n")
+        .find("HTTP/1.1 403") == 0);
+
+    {
+        TestSocket ws = connect_loopback(port);
+        CHECK(ws != kInvalidSock);
+        const std::string pad(10240u, 'x');
+        const std::string rpc = R"({"v":1,"id":41,"method":"engine.status","params":{"pad":")" + pad + R"("}})";
+        const std::string combined = make_upgrade_request(port, token) + make_client_ws_frame(0x1u, rpc);
+        CHECK(send_all(ws, combined));
+
+        const std::string raw = recv_until_header_end(ws);
+        const std::size_t end = raw.find("\r\n\r\n");
+        CHECK(end != std::string::npos);
+        CHECK(raw.find("HTTP/1.1 101 Switching Protocols") == 0);
+        std::string carry = raw.substr(end + 4u);
+        const auto resp = read_server_ws_frame(ws, carry);
+        CHECK(resp.ok && resp.opcode == 0x1u);
+        const auto j = json_lite::parse(resp.payload);
+        CHECK(static_cast<int>(j.at("id").as_number()) == 41);
+        CHECK(static_cast<int>(j.at("result").at("abiVersion").as_number()) == 1);
+        close_sock(ws);
+    }
+
+    {
+        TestSocket ws = connect_loopback(port);
+        CHECK(ws != kInvalidSock);
+        const std::string combined = make_upgrade_request(port, token)
+            + make_client_ws_frame(0x1u, R"({"v":1,"id":42,"method":"engine.status"})");
+        CHECK(send_all(ws, combined));
+        shutdown_write(ws);
+
+        const std::string raw = recv_until_header_end(ws);
+        const std::size_t end = raw.find("\r\n\r\n");
+        CHECK(end != std::string::npos);
+        CHECK(raw.find("HTTP/1.1 101 Switching Protocols") == 0);
+        std::string carry = raw.substr(end + 4u);
+        const auto resp = read_server_ws_frame(ws, carry);
+        CHECK(resp.ok && resp.opcode == 0x1u);
+        CHECK(static_cast<int>(json_lite::parse(resp.payload).at("id").as_number()) == 42);
+        close_sock(ws);
+    }
+
+    {
+        TestSocket ws = kInvalidSock;
+        std::string carry;
+        CHECK(open_authenticated_ws(port, token, ws, carry));
+        const std::string pad(50000u, 'p');
+        std::string burst;
+        for (int id = 101; id <= 103; ++id) {
+            const std::string rpc = R"({"v":1,"id":)" + std::to_string(id)
+                + R"(,"method":"engine.status","params":{"pad":")" + pad + R"("}})";
+            burst += make_client_ws_frame(0x1u, rpc);
+        }
+        CHECK(send_all(ws, burst));
+        for (int id = 101; id <= 103; ++id) {
+            const auto resp = read_server_ws_frame(ws, carry);
+            CHECK(resp.ok && resp.opcode == 0x1u);
+            const auto j = json_lite::parse(resp.payload);
+            CHECK(static_cast<int>(j.at("id").as_number()) == id);
+            CHECK(static_cast<int>(j.at("result").at("abiVersion").as_number()) == 1);
+        }
+        close_sock(ws);
+    }
+
+    {
+        TestSocket ws = kInvalidSock;
+        std::string carry;
+        CHECK(open_authenticated_ws(port, token, ws, carry));
+        CHECK(send_all(ws, make_client_ws_frame(0x1u, R"({"v":1,"id":"\uD83D\uDE00","method":"engine.status"})")));
+        const auto ok_resp = read_server_ws_frame(ws, carry);
+        CHECK(ok_resp.ok && ok_resp.opcode == 0x1u);
+        CHECK(ok_resp.payload.find("\xF0\x9F\x98\x80") != std::string::npos);
+
+        CHECK(send_all(ws, make_client_ws_frame(0x1u, R"({"v":1,"id":"\uD83D","method":"engine.status"})")));
+        const auto bad_hi = read_server_ws_frame(ws, carry);
+        CHECK(bad_hi.ok && bad_hi.opcode == 0x1u);
+        CHECK(static_cast<int>(json_lite::parse(bad_hi.payload).at("error").at("code").as_number()) == LH_ERR_INVALID_ARG);
+
+        CHECK(send_all(ws, make_client_ws_frame(0x1u, R"({"v":1,"id":"\uDE00","method":"engine.status"})")));
+        const auto bad_lo = read_server_ws_frame(ws, carry);
+        CHECK(bad_lo.ok && bad_lo.opcode == 0x1u);
+        CHECK(static_cast<int>(json_lite::parse(bad_lo.payload).at("error").at("code").as_number()) == LH_ERR_INVALID_ARG);
+        close_sock(ws);
+    }
+
+    {
+        TestSocket ws = kInvalidSock;
+        std::string carry;
+        CHECK(open_authenticated_ws(port, token, ws, carry));
+        const std::string invalid_utf8 = "{\"v\":1,\"id\":\"\xED\xA0\x80\",\"method\":\"engine.status\"}";
+        CHECK(send_all(ws, make_client_ws_frame(0x1u, invalid_utf8)));
+        const auto close_frame = read_server_ws_frame(ws, carry);
+        CHECK(extract_close_code(close_frame) == 1007u);
+        close_sock(ws);
+    }
+
+    {
+        TestSocket ws = kInvalidSock;
+        std::string carry;
+        CHECK(open_authenticated_ws(port, token, ws, carry));
+        CHECK(send_all(ws, make_client_ws_frame(0x8u, std::string_view("\x03", 1u))));
+        const auto close_frame = read_server_ws_frame(ws, carry);
+        CHECK(extract_close_code(close_frame) == 1002u);
+        close_sock(ws);
+    }
+
+    {
+        TestSocket ws = kInvalidSock;
+        std::string carry;
+        CHECK(open_authenticated_ws(port, token, ws, carry));
+        const char bad_code_1005[2] = {static_cast<char>(0x03), static_cast<char>(0xED)};
+        CHECK(send_all(ws, make_client_ws_frame(0x8u, std::string_view(bad_code_1005, 2u))));
+        const auto close_frame = read_server_ws_frame(ws, carry);
+        CHECK(extract_close_code(close_frame) == 1002u);
+        close_sock(ws);
+    }
+
+    {
+        TestSocket ws = kInvalidSock;
+        std::string carry;
+        CHECK(open_authenticated_ws(port, token, ws, carry));
+        CHECK(send_all(ws, make_client_ws_frame(0x1u, R"({"v":1,"id":1,"method":"engine.status"})", false)));
+        const auto close_frame = read_server_ws_frame(ws, carry);
+        CHECK(extract_close_code(close_frame) == 1002u);
+        close_sock(ws);
+    }
+
+    {
+        TestSocket ws = kInvalidSock;
+        std::string carry;
+        CHECK(open_authenticated_ws(port, token, ws, carry));
+        std::string huge(70000u, 'a');
+        (void)send_all(ws, make_client_ws_frame(0x1u, huge, true));
+        const auto close_frame = read_server_ws_frame(ws, carry);
+        CHECK(extract_close_code(close_frame) == 1009u);
+        close_sock(ws);
+    }
+
+    {
+        TestSocket slow = connect_loopback(port, 4000);
+        CHECK(slow != kInvalidSock);
+        CHECK(send_all(slow, "GET /ipc HTTP/1.1\r\nHost: 127.0.0.1:"));
+
+        TestSocket fast = kInvalidSock;
+        std::string carry;
+        const auto t0 = std::chrono::steady_clock::now();
+        CHECK(open_authenticated_ws(port, token, fast, carry));
+        CHECK(send_all(fast, make_client_ws_frame(0x1u, R"({"v":1,"id":9,"method":"engine.status"})")));
+        const auto resp = read_server_ws_frame(fast, carry);
+        const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0);
+        CHECK(resp.ok && elapsed.count() < 1000);
+        close_sock(fast);
+
+        char buf[32];
+#ifdef _WIN32
+        const int slow_n = ::recv(slow, buf, static_cast<int>(sizeof(buf)), 0);
+#else
+        const ssize_t slow_n = ::recv(slow, buf, sizeof(buf), 0);
+#endif
+        CHECK(slow_n == 0);
+        close_sock(slow);
+    }
+
+    CHECK(lh_ipc_stop(engine) == LH_OK);
+    CHECK(!std::filesystem::exists(endpoint_file));
+    CHECK(lh_engine_destroy(engine) == LH_OK);
+
+    std::error_code ec;
+    std::filesystem::remove_all(temp_dir, ec);
+}
+
+}
+
+int main() {
+#ifdef _WIN32
+    WSADATA wsa{};
+    if (::WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
+        std::fprintf(stderr, "WSAStartup failed\n");
+        return 1;
+    }
+#endif
+
+    test_ipc_positive_and_security_matrix();
+
+#ifdef _WIN32
+    ::WSACleanup();
+#endif
+
+    if (failures != 0) {
+        std::fprintf(stderr, "ipc_server_test: %d failure(s) across %d checks\n", failures, checks);
+        return 1;
+    }
+    std::printf("ipc_server_test: %d checks passed\n", checks);
+    return 0;
+}

@@ -19,11 +19,43 @@ typedef int32_t lh_error_t;
 #define LH_ERR_ABI_MISMATCH ((lh_error_t)-2)
 #define LH_ERR_OUT_OF_MEMORY ((lh_error_t)-3)
 #define LH_ERR_INTERNAL ((lh_error_t)-4)
+#define LH_ERR_INVALID_HANDLE ((lh_error_t)-5)
+#define LH_ERR_WOULD_DEADLOCK ((lh_error_t)-6)
+#define LH_ERR_INVALID_STATE ((lh_error_t)-7)
+#define LH_ERR_AUTH_FAILED ((lh_error_t)-8)
+#define LH_ERR_IO ((lh_error_t)-9)
+#define LH_ERR_CRYPTO ((lh_error_t)-10)
+#define LH_ERR_CODEC ((lh_error_t)-11)
+
+#define LH_SESSION_STOPPED 0u
+#define LH_SESSION_STARTING 1u
+#define LH_SESSION_RUNNING 2u
+#define LH_SESSION_STOPPING 3u
+
+#define LH_EVENT_SESSION_STATE 1u
 
 typedef struct lh_engine_config {
     uint32_t struct_size;
     uint32_t abi_version;
 } lh_engine_config_t;
+
+typedef void (*lh_session_event_fn)(
+    void* user_data,
+    lh_handle_t session,
+    uint32_t event_type,
+    uint64_t event_value
+);
+
+typedef lh_error_t (*lh_window_open_fn)(void* user_data, lh_handle_t session);
+typedef void (*lh_window_close_fn)(void* user_data, lh_handle_t session);
+
+typedef struct lh_window_callbacks {
+    uint32_t struct_size;
+    uint32_t abi_version;
+    void* user_data;
+    lh_window_open_fn on_open;
+    lh_window_close_fn on_close;
+} lh_window_callbacks_t;
 
 /** Returns the C ABI version implemented by the loaded core (LH_ABI_VERSION). */
 uint32_t lh_abi_version(void);
@@ -38,8 +70,82 @@ const char* lh_core_version(void);
  */
 lh_error_t lh_engine_create(const lh_engine_config_t* config, lh_engine_t** out_engine);
 
-/** Destroys an engine returned by lh_engine_create. NULL returns LH_ERR_INVALID_ARG. */
+/**
+ * Destroys an engine returned by lh_engine_create after stopping IPC and draining all
+ * remaining sessions. NULL returns LH_ERR_INVALID_ARG. Calling from any callback thread
+ * belonging to this engine returns LH_ERR_WOULD_DEADLOCK.
+ */
 lh_error_t lh_engine_destroy(lh_engine_t* engine);
+
+/** Creates a stopped session owned by `engine`. On failure `*out_session` is LH_INVALID_HANDLE. */
+lh_error_t lh_session_create(lh_engine_t* engine, lh_handle_t* out_session);
+
+/**
+ * Replaces or clears the session event callback. Blocks until all in-flight invocations of
+ * the previous callback return so the caller can safely free the previous `user_data`.
+ * Passing NULL detaches the callback. Calling from any callback thread of `engine` returns
+ * LH_ERR_WOULD_DEADLOCK.
+ */
+lh_error_t lh_session_set_event_callback(
+    lh_engine_t* engine,
+    lh_handle_t session,
+    lh_session_event_fn callback,
+    void* user_data
+);
+
+/**
+ * Sets or clears native session window lifecycle hooks. Only allowed while the session is in
+ * LH_SESSION_STOPPED. Passing NULL detaches hooks.
+ */
+lh_error_t lh_session_set_window_callbacks(
+    lh_engine_t* engine,
+    lh_handle_t session,
+    const lh_window_callbacks_t* callbacks
+);
+
+/**
+ * Starts a stopped session and invokes `on_open` if configured. If `on_open` returns an error,
+ * state rolls back to LH_SESSION_STOPPED and that error is returned.
+ */
+lh_error_t lh_session_start(lh_engine_t* engine, lh_handle_t session);
+
+/** Stops a running session and invokes the paired `on_close` hook if configured. */
+lh_error_t lh_session_stop(lh_engine_t* engine, lh_handle_t session);
+
+/** Writes the current LH_SESSION_* state of `session` into `*out_state`. */
+lh_error_t lh_session_get_state(lh_engine_t* engine, lh_handle_t session, uint32_t* out_state);
+
+/**
+ * Emits an event for `session` to its event callback (if bound) and connected IPC clients.
+ * Unknown, stale-generation, or closing handles return LH_ERR_INVALID_HANDLE.
+ */
+lh_error_t lh_session_emit_event(
+    lh_engine_t* engine,
+    lh_handle_t session,
+    uint32_t event_type,
+    uint64_t event_value
+);
+
+/**
+ * Destroys `session`. Closes the window hook if running, drains all in-flight callbacks, and
+ * advances the handle generation only after draining completes. Calling from any callback
+ * thread of `engine` returns LH_ERR_WOULD_DEADLOCK.
+ */
+lh_error_t lh_session_destroy(lh_engine_t* engine, lh_handle_t session);
+
+/**
+ * Starts the authenticated loopback 127.0.0.1 WebSocket IPC server on an ephemeral port.
+ * When `endpoint_file_utf8` is non-null, writes endpoint metadata atomically with owner-only
+ * permissions. Writes the bound port into `*out_port` when non-null.
+ */
+lh_error_t lh_ipc_start(lh_engine_t* engine, const char* endpoint_file_utf8, uint16_t* out_port);
+
+/**
+ * Stops the loopback IPC server, zeroes its bearer token in memory, and removes any endpoint
+ * file written by lh_ipc_start. Calling from any callback thread of `engine` returns
+ * LH_ERR_WOULD_DEADLOCK.
+ */
+lh_error_t lh_ipc_stop(lh_engine_t* engine);
 
 #ifdef __cplusplus
 }

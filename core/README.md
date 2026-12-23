@@ -1,20 +1,28 @@
 # core — C++20 客户端核心与纯 C ABI v1
 
-`core` 以静态库 `lighthop_core` 提供客户端底层能力。外部调用方只依赖 `include/lighthop_core.h` 的纯 C ABI；线协议实现位于 `include/lighthop/wire.hpp` 与 `src/wire.cpp`，与 Go `internal/wire` 对称并共同读取 [protocol/wire-v1-vectors.json](../protocol/wire-v1-vectors.json)。
+`core` 以静态库 `lighthop_core` 与守护进程 `lighthop_ipc_daemon` 提供客户端底层能力。外部调用方只依赖 `include/lighthop_core.h` 的纯 C ABI；线协议实现位于 `include/lighthop/wire.hpp` 与 `src/wire.cpp`，与 Go `internal/wire` 对称并共同读取 [protocol/wire-v1-vectors.json](../protocol/wire-v1-vectors.json)。
+
+## 静态依赖（`cmake/dependencies.cmake`）
+
+- `libsodium`（`1.0.23`，`ISC`）：提供 ChaCha20-Poly1305-IETF AEAD、随机熵源、常量时间比较（`sodium_memcmp`）与敏感内存清零（`sodium_memzero`）；通过 `sodium_init() >= 0` 保证多次引擎创建幂等。
+- `opus`（`1.6.1`，`BSD-3-Clause`）：提供 48kHz 低延迟单/双声道 PCM 编解码。
+- 依赖源 URL 与 SHA-256 校验固定于 `cmake/dependencies.cmake` 的 `URL_HASH`，依赖 URL 与 SPDX 许可台账登记于 [dependency-licenses.json](../scripts/governance/dependency-licenses.json)，第三方头文件以 `SYSTEM` 隔离，不混入主工程告警选项。
 
 ## C ABI v1（`include/lighthop_core.h`）
 
-- 头文件仅依赖 `<stdint.h>`，可由 C11 翻译单元直接包含并链接；所有符号使用 `extern "C"`。
-- `LH_ABI_VERSION` 为 `1u`，`LH_INVALID_HANDLE` 为 `(lh_handle_t)0`。
-- `lh_handle_t` 编码 `(generation << 32) | slot`，`generation` 与 `slot` 均从 `1` 起算。
-- 错误码：`LH_OK = 0`、`LH_ERR_INVALID_ARG = -1`、`LH_ERR_ABI_MISMATCH = -2`、`LH_ERR_OUT_OF_MEMORY = -3`、`LH_ERR_INTERNAL = -4`。
-- `lh_engine_create` 要求 `config` 与 `out_engine` 非空、`config->struct_size >= 8`（尾部字段保留给兼容扩展）、`config->abi_version == LH_ABI_VERSION`；失败时将 `*out_engine` 置为 `NULL`。
-- C++ 异常在 ABI 边界内捕获并转换为错误码，不跨越 `extern "C"` 边界；`lh_engine_destroy(NULL)` 返回 `LH_ERR_INVALID_ARG`。
+- 头文件仅依赖 `<stdint.h>`，可由 C11 翻译单元直接包含并链接；所有符号使用 `extern "C"`，异常在 ABI 边界内转换为错误码。
+- `LH_ABI_VERSION` 为 `1u`，`LH_INVALID_HANDLE` 为 `(lh_handle_t)0`；`lh_handle_t` 编码 `(generation << 32) | slot`。
+- 错误码覆盖 `LH_OK (0)`、`LH_ERR_INVALID_ARG (-1)`、`LH_ERR_ABI_MISMATCH (-2)`、`LH_ERR_OUT_OF_MEMORY (-3)`、`LH_ERR_INTERNAL (-4)`、`LH_ERR_INVALID_HANDLE (-5)`、`LH_ERR_WOULD_DEADLOCK (-6)`、`LH_ERR_INVALID_STATE (-7)`、`LH_ERR_AUTH_FAILED (-8)`、`LH_ERR_IO (-9)`、`LH_ERR_CRYPTO (-10)`、`LH_ERR_CODEC (-11)`。
+- 会话生命周期接口（`lh_session_*`）提供状态机（`STOPPED` / `STARTING` / `RUNNING` / `STOPPING`）、桌面原生窗口钩子（`lh_window_callbacks_t`，含 `struct_size` 与 `abi_version` 校验、`on_open` 失败回滚与配对 `on_close`）与回调排空栅栏：所有用户回调均在不持有引擎锁和会话锁时执行；`lh_session_destroy` 与 `lh_session_set_event_callback` 同步排空在途回调后才释放槽位或返回；在同引擎回调线程内重入销毁、解绑或停止接口立即返回 `LH_ERR_WOULD_DEADLOCK`。
+- 本机 IPC 接口（`lh_ipc_start` / `lh_ipc_stop`）仅监听 `127.0.0.1:0`（Windows 启用 `SO_EXCLUSIVEADDRUSE`），端点文件原子落盘（POSIX `0600` 且拒绝符号链接，Windows 受保护用户专属 DACL）。仅接受路径 `GET /ipc HTTP/1.1`、精确 `Host: 127.0.0.1:<port>` 与单行常量时间校验的 `Authorization: Bearer <64-hex>`；无条件拒绝携带 `Origin` 或 `Sec-Fetch-*` 的请求、未掩码客户端帧及超 `64 KiB` 消息，并在 `2000ms` 内踢出未完成握手的连接。
 
 ## 内部组件
 
-- `include/lighthop/handle_table.hpp`：线程安全代际句柄表模板 `HandleTable<T>`。`insert`、`get`、`erase`、`size` 均在互斥锁内执行；释放后复用 `slot` 时 `generation` 递增，旧代句柄查找失败；`generation` 达到 `UINT32_MAX` 时退役该槽位，永不回绕。
-- `include/lighthop/wire.hpp`、`src/wire.cpp`：Wire v1 头部编解码、整帧校验与 `classify_datagram` 同端口 STUN 分流，字段逐字节大端读写；错误码与 Go 侧校验规则一一对应。
+- `include/lighthop/handle_table.hpp`：线程安全代际句柄表 `HandleTable<T>`；会话槽位存放堆分配 `std::shared_ptr<SessionControl>`，避免扩容悬垂。
+- `include/lighthop/crypto.hpp`、`src/crypto.cpp`：`libsodium` AEAD、随机熵与常量时间工具封装。
+- `include/lighthop/audio_codec.hpp`、`src/audio_codec.cpp`：`libopus` 48kHz 低延迟编解码封装。
+- `src/ipc_server.cpp`、`src/ipc_daemon.cpp`：跨平台非阻塞 `poll`/`WSAPoll` RFC 6455 WebSocket 鉴权 IPC 服务与独立守护进程。
+- `include/lighthop/wire.hpp`、`src/wire.cpp`：Wire v1 头部编解码、整帧校验与同端口 STUN 分流。
 
 ## 构建与测试
 
@@ -24,11 +32,4 @@ cmake --build build/core --config Release
 ctest --test-dir build/core -C Release --output-on-failure --no-tests=error
 ```
 
-测试通过返回码报告结果，不依赖 `assert()`，在 Release 构建下保持完整校验：
-
-- `tests/c_abi_smoke_test.c`：以纯 `.c` 翻译单元编译链接 `lighthop_core.h`，验证 C11 兼容性。
-- `tests/engine_abi_test.cpp`：校验 ABI 版本、参数与扩展 `struct_size`、生命周期，以及创建失败时置空输出指针。
-- `tests/handle_table_test.cpp`：校验句柄编码、槽位复用代数递增、非法句柄、代际退役与多线程并发。
-- `tests/wire_test.cpp`：经 CTest 传入 [protocol/wire-v1-vectors.json](../protocol/wire-v1-vectors.json) 路径并逐条校验。
-
-工程命令与环境依赖见 [docs/development.md](../docs/development.md)。
+测试包括 `c_abi_smoke_test`、`engine_abi_test`、`handle_table_test`、`wire_test`、`crypto_audio_test`、`session_lifecycle_test` 与 `ipc_server_test`，全部通过返回码报告结果，在 Release 与 ASan/UBSan 构建下保持完整校验。工程命令见 [docs/development.md](../docs/development.md)。

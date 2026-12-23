@@ -64,9 +64,9 @@ cmake --build build/core --config Release
 ctest --test-dir build/core -C Release --output-on-failure --no-tests=error
 ```
 
-Windows 多配置生成器下 `--config Release` 与 `-C Release` 选择 Release 配置。`wire_test` 经 CTest 参数读取 `protocol/wire-v1-vectors.json`。
+Windows 多配置生成器下 `--config Release` 与 `-C Release` 选择 Release 配置。CMake 经 `core/cmake/dependencies.cmake` 通过 `FetchContent` 拉取并校验 `libsodium-1.0.23` 与 `opus-1.6.1` 静态依赖；`wire_test` 经 CTest 参数读取 `protocol/wire-v1-vectors.json`。
 
-## 纯 TSX NSH 界面
+## 纯 TSX NSH 界面与桌面 IPC 端到端验证
 
 ```sh
 cd app
@@ -76,8 +76,14 @@ nsh test
 nsh build
 ```
 
-`nsh check` 执行 TypeScript 静态类型检查，`nsh test` 运行 `*.test.tsx` 无头交互测试，`nsh build` 将字节码产物输出到 `app/.nsh/out/`（`.nsh/` 被 `.gitignore` 忽略）。
+`nsh check` 执行 TypeScript 静态类型检查，`nsh test` 运行 `*.test.tsx` 无头测试，`nsh build` 将字节码产物输出到 `app/.nsh/out/`（`.nsh/` 被 `.gitignore` 忽略）。
+
+跨进程桌面 IPC 端到端验证（拉起编译出的 `lighthop_ipc_daemon`、校验端点文件权限与负向鉴权探测，再驱动纯 TSX NSH 连接真实本机核心）：
+
+```sh
+node scripts/verify-desktop-ipc-e2e.mjs
+```
 
 ## CI
 
-[.github/workflows/ci.yml](../.github/workflows/ci.yml) 在 `ubuntu-latest`、`macos-latest`、`windows-latest` 上依次执行治理脚本、Go 构建与测试、C++20 CMake 构建与 CTest，以及 NSH 静态检查、无头测试与字节码构建；[.github/workflows/governance.yml](../.github/workflows/governance.yml) 执行基于变更基线的治理门禁。
+[.github/workflows/ci.yml](../.github/workflows/ci.yml) 在 `ubuntu-latest`、`macos-latest`、`windows-latest` 上依次执行治理脚本、Go 构建与测试、C++20 CMake 构建与 CTest、NSH 静态检查/无头测试/字节码构建，以及 `verify-desktop-ipc-e2e.mjs` 跨进程端到端验证；[.github/workflows/governance.yml](../.github/workflows/governance.yml) 执行基于变更基线的治理门禁。

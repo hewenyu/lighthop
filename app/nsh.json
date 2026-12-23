@@ -2,5 +2,21 @@
   "name": "Lighthop",
   "id": "io.github.hewenyu.lighthop",
   "version": "1.0.0",
-  "build": 1
+  "build": 1,
+  "capabilities": {
+    "statusBar": true,
+    "network": {
+      "http": [
+        {
+          "host": "127.0.0.1",
+          "schemes": ["ws"],
+          "methods": ["GET"],
+          "paths": ["/ipc"]
+        }
+      ]
+    },
+    "process": {
+      "env": ["LH_ENDPOINT"]
+    }
+  }
 }

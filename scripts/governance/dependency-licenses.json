@@ -10,5 +10,18 @@
     "CC0-1.0",
     "Unlicense"
   ],
-  "dependencies": []
+  "dependencies": [
+    {
+      "ecosystem": "cmake",
+      "name": "libsodium",
+      "version": "https://download.libsodium.org/libsodium/releases/libsodium-1.0.23.tar.gz",
+      "license": "ISC"
+    },
+    {
+      "ecosystem": "cmake",
+      "name": "opus",
+      "version": "https://downloads.xiph.org/releases/opus/opus-1.6.1.tar.gz",
+      "license": "BSD-3-Clause"
+    }
+  ]
 }
