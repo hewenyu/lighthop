@@ -160,7 +160,7 @@ test('npm package.json requires package-lock.json, forbids pnpm/yarn/bun locks, 
     assert.match(res.stderr, /without a companion package-lock\.json/u)
   })
 
-  for (const lockName of ['pnpm-lock.yaml', 'PNPM-LOCK.YAML', 'pnpm-workspace.yaml', 'yarn.lock', 'bun.lock', 'bun.lockb']) {
+  for (const lockName of ['pnpm-lock.yaml', 'PNPM-LOCK.YAML', 'pnpm-workspace.yaml', 'yarn.lock', 'bun.lock', 'bun.lockb', 'npm-shrinkwrap.json', 'NPM-SHRINKWRAP.JSON']) {
     withSandbox((root) => {
       writeFixture(root, `app/${lockName}`, '')
     }, (_root, res) => {
@@ -719,6 +719,220 @@ test('CMake scanner strips line and bracket comments without stripping # inside 
   }, (_root, res) => {
     assert.equal(res.status, 0, res.stderr)
   })
+})
+
+test('package-lock.json v2 hybrid lockfile exempts verified local workspace links in dependencies while enforcing licenses, path consistency, and nested deps', () => {
+  withSandbox((root) => {
+    writeFixture(root, 'shared/package.json', JSON.stringify({ name: 'shared', license: 'LicenseRef-MITNC-1.0' }))
+    writeFixture(root, 'app/package.json', JSON.stringify({
+      name: 'lighthop-app',
+      license: 'LicenseRef-MITNC-1.0',
+      dependencies: { helper: '^1.0.0', shared: 'file:../shared' },
+    }))
+    writeFixture(root, 'app/package-lock.json', JSON.stringify({
+      lockfileVersion: 2,
+      packages: {
+        '': {},
+        'node_modules/helper': { version: '1.0.0', license: 'MIT' },
+        'node_modules/shared': { link: true, resolved: '../shared' },
+      },
+      dependencies: {
+        helper: { version: '1.0.0' },
+        shared: { version: 'file:../shared' },
+      },
+    }))
+    writeFixture(root, 'scripts/governance/dependency-licenses.json', JSON.stringify({
+      ...DEFAULT_LEDGER,
+      dependencies: [{ ecosystem: 'npm', name: 'helper', version: '1.0.0', license: 'MIT' }],
+    }))
+  }, (_root, res) => {
+    assert.equal(res.status, 0, res.stderr)
+  })
+
+  withSandbox((root) => {
+    writeFixture(root, 'shared/package.json', JSON.stringify({ name: 'shared', license: 'LicenseRef-MITNC-1.0' }))
+    writeFixture(root, 'app/package.json', JSON.stringify({
+      name: 'lighthop-app',
+      license: 'LicenseRef-MITNC-1.0',
+      dependencies: { shared: 'link:../shared' },
+    }))
+    writeFixture(root, 'app/package-lock.json', JSON.stringify({
+      lockfileVersion: 2,
+      packages: {
+        '': {},
+        'node_modules/shared': { link: true, resolved: '../shared' },
+      },
+      dependencies: {
+        shared: { version: 'link:../shared' },
+      },
+    }))
+  }, (_root, res) => {
+    assert.equal(res.status, 0, res.stderr)
+  })
+
+  withSandbox((root) => {
+    writeFixture(root, 'shared/package.json', JSON.stringify({ name: 'shared', license: 'LicenseRef-MITNC-1.0' }))
+    writeFixture(root, 'app/package-lock.json', JSON.stringify({
+      lockfileVersion: 2,
+      packages: {
+        '': {},
+        'node_modules/helper': { version: '1.0.0', license: 'MIT' },
+        'node_modules/shared': { link: true, resolved: '../shared' },
+      },
+      dependencies: {
+        helper: { version: '1.0.0' },
+        shared: { version: 'file:../shared', licenses: ['GPL-3.0-only'] },
+      },
+    }))
+    writeFixture(root, 'scripts/governance/dependency-licenses.json', JSON.stringify({
+      ...DEFAULT_LEDGER,
+      dependencies: [{ ecosystem: 'npm', name: 'helper', version: '1.0.0', license: 'MIT' }],
+    }))
+  }, (_root, res) => {
+    assert.equal(res.status, 1)
+    assert.match(res.stderr, /GPL-3\.0-only.*rejected/u)
+  })
+
+  withSandbox((root) => {
+    writeFixture(root, 'Third_Party/demo/package.json', JSON.stringify({ name: 'demo', license: 'MIT' }))
+    writeFixture(root, 'app/package-lock.json', JSON.stringify({
+      lockfileVersion: 2,
+      packages: {
+        '': {},
+        'node_modules/helper': { version: '1.0.0', license: 'MIT' },
+      },
+      dependencies: {
+        helper: { version: '1.0.0' },
+        shared: { version: 'file:../Third_Party/demo' },
+      },
+    }))
+    writeFixture(root, 'scripts/governance/dependency-licenses.json', JSON.stringify({
+      ...DEFAULT_LEDGER,
+      dependencies: [
+        { ecosystem: 'npm', name: 'helper', version: '1.0.0', license: 'MIT' },
+        { ecosystem: 'third_party', name: 'demo', version: '1.0.0', license: 'MIT' },
+      ],
+    }))
+  }, (_root, res) => {
+    assert.equal(res.status, 1)
+    assert.match(res.stderr, /shared@file:\.\.\/Third_Party\/demo is not registered/u)
+  })
+
+  withSandbox((root) => {
+    writeFixture(root, 'shared/package.json', JSON.stringify({ name: 'shared', license: 'LicenseRef-MITNC-1.0' }))
+    writeFixture(root, 'other_shared/package.json', JSON.stringify({ name: 'other_shared', license: 'LicenseRef-MITNC-1.0' }))
+    writeFixture(root, 'app/package-lock.json', JSON.stringify({
+      lockfileVersion: 2,
+      packages: {
+        '': {},
+        'node_modules/shared': { link: true, resolved: '../other_shared' },
+      },
+      dependencies: {
+        shared: { version: 'file:../shared' },
+      },
+    }))
+  }, (_root, res) => {
+    assert.equal(res.status, 1)
+    assert.match(res.stderr, /shared@file:\.\.\/shared is not registered/u)
+  })
+
+  withSandbox((root) => {
+    writeFixture(root, 'shared/package.json', JSON.stringify({ name: 'shared', license: 'LicenseRef-MITNC-1.0' }))
+    writeFixture(root, 'app/package-lock.json', JSON.stringify({
+      lockfileVersion: 2,
+      packages: {
+        '': {},
+        'node_modules/shared': { link: true, resolved: '../shared' },
+      },
+      dependencies: {
+        shared: {
+          version: 'file:../shared',
+          dependencies: {
+            nested_evil: { version: '2.0.0', license: 'GPL-3.0-only' },
+          },
+        },
+      },
+    }))
+  }, (_root, res) => {
+    assert.equal(res.status, 1)
+    assert.match(res.stderr, /nested_evil@2\.0\.0 is not registered/u)
+    assert.match(res.stderr, /GPL-3\.0-only.*rejected/u)
+  })
+})
+
+test('git-tracked and untracked symlinks matching unsupported lockfiles, Rust, governed manifests, or third_party are rejected', (t) => {
+  const tryFileSymlink = (target, linkPath) => {
+    try {
+      symlinkSync(target, linkPath, 'file')
+      return true
+    } catch (error) {
+      if (process.platform === 'win32' && error.code === 'EPERM') return false
+      throw error
+    }
+  }
+
+  withSandbox((root) => {
+    writeFixture(root, 'shared/package.json', JSON.stringify({ name: 'shared', license: 'LicenseRef-MITNC-1.0' }))
+    mkdirSync(join(root, 'third_party'), { recursive: true })
+    symlinkSync(
+      join(root, 'shared'),
+      join(root, 'third_party/linked'),
+      process.platform === 'win32' ? 'junction' : 'dir',
+    )
+  }, (_root, res) => {
+    assert.equal(res.status, 1)
+    assert.match(res.stderr, /third_party\/linked: symlink under third_party\/ is not allowed/u)
+  })
+
+  let canCreateFileSymlink = true
+  withSandbox((root) => {
+    writeFixture(root, 'app/package-lock.json', JSON.stringify({ lockfileVersion: 3, packages: { '': {} } }))
+    const init = spawnSync('git', ['init'], { cwd: root, encoding: 'utf8' })
+    assert.equal(init.status, 0, init.stderr)
+    const config = spawnSync('git', ['config', 'core.symlinks', 'true'], { cwd: root, encoding: 'utf8' })
+    assert.equal(config.status, 0, config.stderr)
+    if (!tryFileSymlink('package-lock.json', join(root, 'app/PnPm-LoCk.YaMl'))) {
+      canCreateFileSymlink = false
+      return
+    }
+    tryFileSymlink('package-lock.json', join(root, 'app/npm-shrinkwrap.json'))
+    const add = spawnSync('git', ['add', '-A'], { cwd: root, encoding: 'utf8' })
+    assert.equal(add.status, 0, add.stderr)
+    const stage = spawnSync('git', ['ls-files', '--stage', '--', 'app/PnPm-LoCk.YaMl', 'app/npm-shrinkwrap.json'], { cwd: root, encoding: 'utf8' })
+    assert.equal(stage.status, 0, stage.stderr)
+    assert.match(stage.stdout, /^120000 .*app\/PnPm-LoCk\.YaMl$/mu)
+    assert.match(stage.stdout, /^120000 .*app\/npm-shrinkwrap\.json$/mu)
+  }, (_root, res) => {
+    if (!canCreateFileSymlink) {
+      t.diagnostic('skipping file symlink assertions on Windows without SeCreateSymbolicLinkPrivilege')
+      return
+    }
+    assert.equal(res.status, 1)
+    assert.match(res.stderr, /app\/PnPm-LoCk\.YaMl: symlink for unsupported lockfile "pnpm-lock\.yaml" is not allowed/u)
+    assert.match(res.stderr, /app\/npm-shrinkwrap\.json: symlink for unsupported lockfile "npm-shrinkwrap\.json" is not allowed/u)
+  })
+
+  if (!canCreateFileSymlink) return
+
+  const forbiddenSymlinks = [
+    { link: 'core/lib.rs', pattern: /symlink for Rust source or manifest is not allowed/u },
+    { link: 'Cargo.toml', pattern: /symlink for Rust source or manifest is not allowed/u },
+    { link: 'app/package.json', pattern: /symlink for governed manifest or config/u },
+    { link: 'core/CMakeLists.txt', pattern: /symlink for governed manifest or config/u },
+    { link: 'core/helper.cmake', pattern: /symlink for governed manifest or config/u },
+    { link: 'tools/NSH.json', pattern: /symlink for governed manifest or config/u },
+    { link: 'sub/go.mod', pattern: /symlink for governed manifest or config/u },
+  ]
+  for (const { link, pattern } of forbiddenSymlinks) {
+    withSandbox((root) => {
+      writeFixture(root, 'README.md', '# fixture\n')
+      mkdirSync(dirname(join(root, link)), { recursive: true })
+      symlinkSync(join(root, 'README.md'), join(root, link), 'file')
+    }, (_root, res) => {
+      assert.equal(res.status, 1, `expected symlink ${link} to fail`)
+      assert.match(res.stderr, pattern)
+    })
+  }
 })
 
 test('Go module path is validated and used dynamically for isolation checks', () => {

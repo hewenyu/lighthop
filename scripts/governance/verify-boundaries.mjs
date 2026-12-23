@@ -25,6 +25,15 @@ const UNSUPPORTED_LOCKFILES = new Set([
   'yarn.lock',
   'bun.lock',
   'bun.lockb',
+  'npm-shrinkwrap.json',
+])
+const GOVERNED_SYMLINK_MANIFESTS = new Set([
+  'package.json',
+  'package-lock.json',
+  'nsh.json',
+  'go.mod',
+  'go.work',
+  'cmakelists.txt',
 ])
 const ALLOWED_THIRD_PARTY_ROOT_FILES = new Set(['README.md', '.gitkeep'])
 const HELP = `Usage: node verify-boundaries.mjs [--root <dir>]
@@ -95,24 +104,57 @@ function listRepositoryFiles(root) {
       throw new UsageError(`git ls-files failed: ${String(error.stderr || error.message).trim()}`)
     }
     const files = []
+    const symlinks = []
     for (const path of output.split('\0')) {
       if (!path) continue
       const stat = lstatSync(join(root, path), { throwIfNoEntry: false })
-      if (stat?.isFile()) files.push(path)
+      if (stat?.isSymbolicLink()) symlinks.push(path)
+      else if (stat?.isFile()) files.push(path)
     }
-    return files.sort()
+    return { files: files.sort(), symlinks: symlinks.sort() }
   }
   const files = []
+  const symlinks = []
   const walk = (dir) => {
     for (const entry of readdirSync(dir, { withFileTypes: true })) {
       if (entry.name === '.git' || entry.name === 'node_modules') continue
       const full = join(dir, entry.name)
-      if (entry.isDirectory()) walk(full)
-      else if (entry.isFile()) files.push(relative(root, full).split(sep).join('/'))
+      const rel = relative(root, full).split(sep).join('/')
+      if (entry.isSymbolicLink()) symlinks.push(rel)
+      else if (entry.isDirectory()) walk(full)
+      else if (entry.isFile()) files.push(rel)
     }
   }
   walk(root)
-  return files.sort()
+  return { files: files.sort(), symlinks: symlinks.sort() }
+}
+
+function checkSymlinks(symlinks, failures) {
+  const ledgerLower = LEDGER_PATH.toLowerCase()
+  for (const path of symlinks) {
+    const lower = path.toLowerCase()
+    const name = basename(lower)
+    if (UNSUPPORTED_LOCKFILES.has(name)) {
+      failures.push(`${path}: symlink for unsupported lockfile "${name}" is not allowed`)
+      continue
+    }
+    if (lower.endsWith('.rs') || name === 'cargo.toml' || name === 'cargo.lock') {
+      failures.push(`${path}: symlink for Rust source or manifest is not allowed`)
+      continue
+    }
+    if (
+      GOVERNED_SYMLINK_MANIFESTS.has(name)
+      || lower.endsWith('.cmake')
+      || lower === 'license'
+      || lower === ledgerLower
+    ) {
+      failures.push(`${path}: symlink for governed manifest or config "${basename(path)}" is not allowed`)
+      continue
+    }
+    if (isInThirdParty(path)) {
+      failures.push(`${path}: symlink under third_party/ is not allowed`)
+    }
+  }
 }
 
 function runGo(root, args) {
@@ -564,15 +606,15 @@ function extractLockfileLicenses(entry) {
   return result
 }
 
-function validateLockfilePackage(path, label, pkg, ledger, failures) {
-  const ledgerEntry = findLedgerEntry(ledger, 'npm', pkg.name, pkg.version)
-  if (ledgerEntry === undefined) {
-    failures.push(`${path}: ${label} dependency ${pkg.name}@${pkg.version} is not registered in ${LEDGER_PATH}`)
-  }
+function validateLockfileLicenses(path, label, pkg, ledger, ledgerEntry, failures, options = {}) {
+  const { allowSelfLicense = false } = options
   for (const invalid of pkg.lockLicenses.invalids) {
     failures.push(`${path}: ${label} dependency ${pkg.name}@${pkg.version} has invalid license metadata: ${invalid}`)
   }
   for (const decl of pkg.lockLicenses.declarations) {
+    if (allowSelfLicense && decl.expr.trim() === SELF_LICENSE && (!decl.parts || decl.parts.length === 1)) {
+      continue
+    }
     let partFailed = false
     if (decl.parts && decl.parts.length > 1) {
       for (const part of decl.parts) {
@@ -595,27 +637,74 @@ function validateLockfilePackage(path, label, pkg, ledger, failures) {
   }
 }
 
-function isLocalWorkspaceLink(root, lockPath, entry, repoFilesLower) {
-  if (isInThirdParty(lockPath)) return false
-  if (entry.link !== true || typeof entry.resolved !== 'string') return false
-  const target = entry.resolved.trim()
-  if (!target) return false
-  let localTarget = target
-  if (/^file:/iu.test(target)) {
-    localTarget = target.slice('file:'.length)
-    if (!localTarget || localTarget.startsWith('//')) return false
-  } else if (/^[A-Za-z][A-Za-z0-9+.-]*:/u.test(target)) {
-    return false
+function validateLockfilePackage(path, label, pkg, ledger, failures) {
+  const ledgerEntry = findLedgerEntry(ledger, 'npm', pkg.name, pkg.version)
+  if (ledgerEntry === undefined) {
+    failures.push(`${path}: ${label} dependency ${pkg.name}@${pkg.version} is not registered in ${LEDGER_PATH}`)
   }
-  if (isAbsolute(localTarget) || /^[A-Za-z]:/u.test(localTarget) || localTarget.includes('\\')) return false
+  validateLockfileLicenses(path, label, pkg, ledger, ledgerEntry, failures)
+}
+
+function resolveLocalWorkspaceTarget(root, lockPath, rawTarget, repoFilesLower, requireScheme = false) {
+  if (isInThirdParty(lockPath)) return null
+  if (typeof rawTarget !== 'string') return null
+  const target = rawTarget.trim()
+  if (!target) return null
+  let localTarget = target
+  if (/^(?:file|link):/iu.test(target)) {
+    localTarget = target.replace(/^(?:file|link):/iu, '')
+    if (!localTarget || localTarget.startsWith('//')) return null
+  } else if (requireScheme || /^[A-Za-z][A-Za-z0-9+.-]*:/u.test(target)) {
+    return null
+  }
+  if (isAbsolute(localTarget) || /^[A-Za-z]:/u.test(localTarget) || localTarget.includes('\\')) return null
   const lockDir = dirname(join(root, lockPath))
   const full = resolve(lockDir, localTarget)
   const rel = relative(root, full).split(sep).join('/').replace(/\/+$/u, '')
-  if (!rel || rel === '..' || rel.startsWith('../') || isAbsolute(rel)) return false
+  if (!rel || rel === '..' || rel.startsWith('../') || isAbsolute(rel)) return null
   if (isInThirdParty(rel) || rel.toLowerCase().split('/').includes('node_modules')) {
-    return false
+    return null
   }
-  return repoFilesLower.has(`${rel.toLowerCase()}/package.json`)
+  const normalized = rel.toLowerCase()
+  return repoFilesLower.has(`${normalized}/package.json`) ? normalized : null
+}
+
+function isLocalWorkspaceLink(root, lockPath, entry, repoFilesLower) {
+  if (entry.link !== true || typeof entry.resolved !== 'string') return null
+  return resolveLocalWorkspaceTarget(root, lockPath, entry.resolved, repoFilesLower, false)
+}
+
+function resolveDependencyWorkspaceLink(root, lockPath, entry, repoFilesLower) {
+  if (typeof entry.version !== 'string') return null
+  const target = resolveLocalWorkspaceTarget(root, lockPath, entry.version, repoFilesLower, true)
+  if (target === null) return null
+  if (Object.prototype.hasOwnProperty.call(entry, 'resolved') && entry.resolved !== undefined) {
+    if (typeof entry.resolved !== 'string') return null
+    const resolvedTarget = resolveLocalWorkspaceTarget(root, lockPath, entry.resolved, repoFilesLower, false)
+    if (resolvedTarget !== target) return null
+  }
+  return target
+}
+
+function recordPackageEntry(packagesByKey, packagesByName, key, name, linkTarget) {
+  packagesByKey.set(key.toLowerCase(), linkTarget)
+  let info = packagesByName.get(name)
+  if (!info) {
+    info = { hasNonLink: false, linkTargets: new Set() }
+    packagesByName.set(name, info)
+  }
+  if (linkTarget === null) info.hasNonLink = true
+  else info.linkTargets.add(linkTarget)
+}
+
+function matchesPackagesWorkspaceLink(packagesByKey, packagesByName, expectedKey, name, target) {
+  const keyLower = expectedKey.toLowerCase()
+  if (packagesByKey.has(keyLower)) {
+    return packagesByKey.get(keyLower) === target
+  }
+  const info = packagesByName.get(name)
+  if (!info) return true
+  return !info.hasNonLink && info.linkTargets.size === 1 && info.linkTargets.has(target)
 }
 
 function scanPackageLock(root, path, repoFilesLower, ledger, failures) {
@@ -632,6 +721,8 @@ function scanPackageLock(root, path, repoFilesLower, ledger, failures) {
     return names
   }
   const entries = []
+  const packagesByKey = new Map()
+  const packagesByName = new Map()
   if (Object.prototype.hasOwnProperty.call(lock, 'packages') && lock.packages !== undefined) {
     if (typeof lock.packages !== 'object' || lock.packages === null || Array.isArray(lock.packages)) {
       failures.push(`${path}: "packages" must be a JSON object`)
@@ -644,13 +735,26 @@ function scanPackageLock(root, path, repoFilesLower, ledger, failures) {
         const name = key.slice(index + marker.length)
         if (!name) continue
         if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+          recordPackageEntry(packagesByKey, packagesByName, key, name, null)
           failures.push(`${path}: npm dependency "${name}" (${key}) entry must be an object`)
           continue
         }
-        if (isLocalWorkspaceLink(root, path, entry, repoFilesLower)) {
+        const workspaceTarget = isLocalWorkspaceLink(root, path, entry, repoFilesLower)
+        if (workspaceTarget !== null) {
+          recordPackageEntry(packagesByKey, packagesByName, key, name, workspaceTarget)
           names.add(name)
+          validateLockfileLicenses(
+            path,
+            'npm',
+            { name, version: entry.resolved.trim(), lockLicenses: extractLockfileLicenses(entry) },
+            ledger,
+            undefined,
+            failures,
+            { allowSelfLicense: true },
+          )
           continue
         }
+        recordPackageEntry(packagesByKey, packagesByName, key, name, null)
         const rawVersion = typeof entry.version === 'string' ? entry.version.trim() : ''
         const rawResolved = typeof entry.resolved === 'string' ? entry.resolved.trim() : ''
         const version = rawVersion || rawResolved
@@ -667,16 +771,32 @@ function scanPackageLock(root, path, repoFilesLower, ledger, failures) {
     if (typeof lock.dependencies !== 'object' || lock.dependencies === null || Array.isArray(lock.dependencies)) {
       failures.push(`${path}: "dependencies" must be a JSON object`)
     } else {
-      const walk = (dependencies) => {
+      const walk = (dependencies, prefix = '') => {
         for (const [name, entry] of Object.entries(dependencies)) {
           if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
             failures.push(`${path}: npm dependency "${name}" entry must be an object`)
             continue
           }
+          const expectedKey = `${prefix}node_modules/${name}`
           const rawVersion = typeof entry.version === 'string' ? entry.version.trim() : ''
           const rawResolved = typeof entry.resolved === 'string' ? entry.resolved.trim() : ''
           const version = rawVersion || rawResolved
-          if (!version) {
+          const workspaceTarget = resolveDependencyWorkspaceLink(root, path, entry, repoFilesLower)
+          if (
+            workspaceTarget !== null
+            && matchesPackagesWorkspaceLink(packagesByKey, packagesByName, expectedKey, name, workspaceTarget)
+          ) {
+            names.add(name)
+            validateLockfileLicenses(
+              path,
+              'npm',
+              { name, version: rawVersion, lockLicenses: extractLockfileLicenses(entry) },
+              ledger,
+              undefined,
+              failures,
+              { allowSelfLicense: true },
+            )
+          } else if (!version) {
             failures.push(`${path}: npm dependency "${name}" is missing both version and resolved`)
           } else {
             names.add(name)
@@ -686,7 +806,7 @@ function scanPackageLock(root, path, repoFilesLower, ledger, failures) {
             if (typeof entry.dependencies !== 'object' || entry.dependencies === null || Array.isArray(entry.dependencies)) {
               failures.push(`${path}: npm dependency "${name}" nested "dependencies" must be a JSON object`)
             } else {
-              walk(entry.dependencies)
+              walk(entry.dependencies, `${expectedKey}/`)
             }
           }
         }
@@ -895,8 +1015,9 @@ function main() {
   if (!existsSync(root) || !statSync(root).isDirectory()) {
     throw new UsageError(`root is not a directory: ${options.root}`)
   }
-  const files = listRepositoryFiles(root)
+  const { files, symlinks } = listRepositoryFiles(root)
   const failures = []
+  checkSymlinks(symlinks, failures)
   const ledger = loadLedger(root, failures)
   checkGoModuleUniqueness(files, failures)
   const modulePath = parseGoModulePath(root, failures)
