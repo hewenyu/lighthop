@@ -6,7 +6,7 @@
 
 网络层采用**控制面与数据中继面解耦**的设计（类 Headscale + DERP）：优先 **P2P 打洞直连**，复杂网络下自动回退至**全程端到端加密（E2EE）的盲转发中继节点**（支持接入公共中继或私有化自建）。
 
-## 核心目标（V1 MVP）
+## 核心能力
 
 - **P2P 优先 + 盲中继兜底**：打洞直连优先；中继节点（Relay）与控制服务端（Server）独立部署，公共与私有中继仅盲转发端到端加密密文。
 - **私有化控制面**：自托管 Server 管理个人登录与在线设备列表，免设备码一键直连。
@@ -18,9 +18,14 @@
 
 ## 技术栈
 
-- **客户端底层核心**：C++
-- **控制服务端 & 独立中继节点**：Go
-- **跨平台前端界面**：[NSH (Native Shell)](https://github.com/longbridge/nsh)
+- **客户端底层核心**：C++20，纯 C ABI v1（[core/README.md](core/README.md)）
+- **控制服务端 & 独立中继节点**：Go（`cmd/lighthop-server`、`cmd/lighthop-relay`）
+- **跨平台前端界面**：[NSH (Native Shell)](https://github.com/longbridge/nsh) 纯 TSX 桌面控制面（[app/README.md](app/README.md)），零业务 Rust
+- **外层盲路由线协议**：固定 32 字节大端 `WireHeaderV1` 与同端口 STUN 分流（[protocol/README.md](protocol/README.md)）
+
+## 开发
+
+环境依赖与 Go / C++ CMake / NSH / 治理脚本命令见 [docs/development.md](docs/development.md)；组件边界见 [docs/architecture.md](docs/architecture.md)。
 
 ## 许可证 (License)
 

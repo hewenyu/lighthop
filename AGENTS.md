@@ -1,24 +1,23 @@
 # AGENTS.md
 
-**Lighthop** 是兼顾高画质与超低延迟的跨平台远程桌面与串流工具（客户端底层核心 C++、控制服务端与独立中继节点 Go、跨平台前端界面 NSH）。改动系统边界或新增模块前先读 [docs/architecture.md](docs/architecture.md)；编写文档遵循 [docs/AGENTS.md](docs/AGENTS.md)。
+**Lighthop** 是兼顾高画质与超低延迟的跨平台远程桌面与串流工具（客户端底层核心 C++、控制服务端与独立中继节点 Go、跨平台前端界面纯 TSX NSH）。改动系统边界或新增模块前先读 [docs/architecture.md](docs/architecture.md)；编写文档遵循 [docs/AGENTS.md](docs/AGENTS.md)。
 
 ## Repository layout
 
 ```text
-docs/                 当前状态文档与文档分层规范（见 docs/AGENTS.md）
-.agents/notes/        架构与工程决策记录：为什么这么做与放弃了什么（见 .agents/notes/README.md）
-scripts/governance/   文档字数预算、决策笔记与 Markdown 链接检查脚本
-.github/workflows/    CI 治理门禁
+docs/                 当前状态文档与规范（见 docs/AGENTS.md）
+.agents/notes/        架构决策记录与原因（见 .agents/notes/README.md）
+scripts/governance/   文档、笔记、链接、边界与许可证治理脚本
+protocol/             外层线协议契约与共享测试向量
+core/                 C++20 核心与纯 C ABI v1
+app/                  纯 TSX NSH 桌面控制面
+internal/ cmd/        Go 控制服务端与中继源码及入口
+.github/workflows/    治理与三端 CI 门禁
 ```
 
 ## Commands
 
-```sh
-node scripts/governance/verify-doc-budgets.mjs --list
-node scripts/governance/verify-doc-budgets.mjs
-node scripts/governance/verify-agent-notes.mjs
-node scripts/governance/verify-md-links.mjs
-```
+开发环境与命令见 [docs/development.md](docs/development.md)。
 
 ## Before designing a change
 
@@ -41,7 +40,7 @@ node scripts/governance/verify-md-links.mjs
 
 ## Before finishing a change
 
-- 运行覆盖本次改动回归的最窄检查，以及治理脚本（字数预算、决策笔记、链接校验）。
+- 运行覆盖本次改动回归的最窄检查，以及治理脚本（见 [docs/development.md](docs/development.md)）。
 - 每条新增或修改的门禁或测试都做反向验证：先构造违规确认报错，再恢复通过。
 - 行为、目录结构或架构变更时，在同一改动中同步更新 [README.md](README.md)、`docs/` 和对应 Agent Note。
 
