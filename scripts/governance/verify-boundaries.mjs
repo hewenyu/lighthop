@@ -654,11 +654,13 @@ function validateLockfileLicenses(path, label, pkg, ledger, ledgerEntry, failure
 }
 
 function validateLockfilePackage(path, label, pkg, ledger, failures) {
+  const before = failures.length
   const ledgerEntry = findLedgerEntry(ledger, 'npm', pkg.name, pkg.version)
   if (ledgerEntry === undefined) {
     failures.push(`${path}: ${label} dependency ${pkg.name}@${pkg.version} is not registered in ${LEDGER_PATH}`)
   }
   validateLockfileLicenses(path, label, pkg, ledger, ledgerEntry, failures)
+  return failures.length === before
 }
 
 function resolveLocalWorkspaceTarget(root, lockPath, rawTarget, repoFilesLower, requireScheme = false) {
@@ -708,7 +710,7 @@ function resolveWorkspacePackageKey(root, lockPath, key, repoFilesLower) {
   return isLocalWorkspaceLink(root, lockPath, { link: true, resolved: key }, repoFilesLower)
 }
 
-function collectEntryDeclaredDeps(path, ownerLabel, entry, declaredDeps, failures) {
+function collectEntryDeclaredDeps(path, ownerLabel, declDir, entry, declaredDeps, failures) {
   let ok = true
   for (const field of NPM_DEP_FIELDS) {
     if (!Object.prototype.hasOwnProperty.call(entry, field) || entry[field] === undefined) continue
@@ -719,15 +721,49 @@ function collectEntryDeclaredDeps(path, ownerLabel, entry, declaredDeps, failure
       continue
     }
     for (const depName of Object.keys(section)) {
-      declaredDeps.push({ ownerLabel, depName })
+      declaredDeps.push({ ownerLabel, declDir, depName })
     }
   }
   return ok
 }
 
+function findNodeModulesMarkerIndex(key) {
+  const marker = 'node_modules/'
+  const index = key.lastIndexOf(marker)
+  if (index === -1) return -1
+  if (index > 0 && key[index - 1] !== '/') return -1
+  const prefixSegments = index === 0 ? [] : key.slice(0, index - 1).split('/')
+  if (prefixSegments.some(segment => segment !== 'node_modules' && segment.toLowerCase() === 'node_modules')) {
+    return -1
+  }
+  return index
+}
+
+function isOnlyParentSegments(relDir) {
+  return relDir.split('/').every(segment => segment === '..')
+}
+
+function canResolveLockedDep(validPackageKeys, declRelDir, depName) {
+  let cur = declRelDir
+  while (true) {
+    const candidateKey = cur ? `${cur}/node_modules/${depName}` : `node_modules/${depName}`
+    if (validPackageKeys.has(candidateKey)) return true
+    if (cur === '') return false
+    cur = isOnlyParentSegments(cur) ? '' : posixDirname(cur)
+  }
+}
+
+function resolveRelDeclDir(root, lockPath, pkgPath) {
+  const lockDirRel = posixDirname(lockPath)
+  const pkgDirRel = posixDirname(pkgPath)
+  if (lockDirRel.toLowerCase() === pkgDirRel.toLowerCase()) return ''
+  if (lockDirRel === '') return pkgDirRel
+  return relative(dirname(join(root, lockPath)), dirname(join(root, pkgPath))).split(sep).join('/')
+}
+
 function matchesPackagesWorkspaceLink(packagesByKey, prefixes, name, target) {
   for (let i = prefixes.length - 1; i >= 0; i--) {
-    const candidateKey = `${prefixes[i]}node_modules/${name}`.toLowerCase()
+    const candidateKey = `${prefixes[i]}node_modules/${name}`
     if (packagesByKey.has(candidateKey)) {
       return packagesByKey.get(candidateKey) === target
     }
@@ -736,21 +772,22 @@ function matchesPackagesWorkspaceLink(packagesByKey, prefixes, name, target) {
 }
 
 function scanPackageLock(root, path, repoFilesLower, ledger, failures) {
-  const names = new Set()
+  const validPackageKeys = new Set()
   let lock
   try {
     lock = JSON.parse(readFileSync(join(root, path), 'utf8'))
   } catch (error) {
     failures.push(`${path}: invalid JSON: ${error.message}`)
-    return names
+    return validPackageKeys
   }
   if (typeof lock !== 'object' || lock === null || Array.isArray(lock)) {
     failures.push(`${path}: must be a JSON object`)
-    return names
+    return validPackageKeys
   }
   if (!SUPPORTED_NPM_LOCKFILE_VERSIONS.has(lock.lockfileVersion)) {
     failures.push(`${path}: unsupported lockfileVersion ${JSON.stringify(lock.lockfileVersion)}; only lockfileVersion 2 or 3 is allowed`)
   }
+  const lockDir = dirname(join(root, path))
   const entries = []
   const packagesByKey = new Map()
   const invalidWorkspaceTargets = new Set()
@@ -783,10 +820,10 @@ function scanPackageLock(root, path, repoFilesLower, ledger, failures) {
         } else {
           validateStrictSelfLicenses(path, 'npm root package ("")', rootLicenses, failures)
         }
-        collectEntryDeclaredDeps(path, 'npm root package ("")', entry, declaredLockfileDeps, failures)
+        collectEntryDeclaredDeps(path, 'npm root package ("")', '', entry, declaredLockfileDeps, failures)
         continue
       }
-      const index = key.toLowerCase().lastIndexOf(marker)
+      const index = findNodeModulesMarkerIndex(key)
       if (index !== -1) {
         nodeModulesEntries.push([key, entry, index])
         continue
@@ -814,7 +851,8 @@ function scanPackageLock(root, path, repoFilesLower, ledger, failures) {
         }
       }
       const licenseOk = validateStrictSelfLicenses(path, ownerLabel, extractLockfileLicenses(entry), failures)
-      const depsOk = collectEntryDeclaredDeps(path, ownerLabel, entry, declaredLockfileDeps, failures)
+      const declDir = relative(lockDir, resolve(lockDir, key)).split(sep).join('/')
+      const depsOk = collectEntryDeclaredDeps(path, ownerLabel, declDir, entry, declaredLockfileDeps, failures)
       if (!licenseOk || !depsOk) {
         invalidWorkspaceTargets.add(workspaceTarget)
       }
@@ -826,9 +864,8 @@ function scanPackageLock(root, path, repoFilesLower, ledger, failures) {
         failures.push(`${path}: npm package key ${JSON.stringify(key)} has an empty package name`)
         continue
       }
-      const keyLower = key.toLowerCase()
       if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
-        packagesByKey.set(keyLower, null)
+        packagesByKey.set(key, null)
         failures.push(`${path}: npm dependency "${name}" (${key}) entry must be an object`)
         continue
       }
@@ -840,11 +877,13 @@ function scanPackageLock(root, path, repoFilesLower, ledger, failures) {
           extractLockfileLicenses(entry),
           failures,
         )
-        packagesByKey.set(keyLower, linkLicensesOk ? workspaceTarget : null)
-        names.add(name)
+        packagesByKey.set(key, linkLicensesOk ? workspaceTarget : null)
+        if (linkLicensesOk) {
+          validPackageKeys.add(key)
+        }
         continue
       }
-      packagesByKey.set(keyLower, null)
+      packagesByKey.set(key, null)
       const rawVersion = typeof entry.version === 'string' ? entry.version.trim() : ''
       const rawResolved = typeof entry.resolved === 'string' ? entry.resolved.trim() : ''
       const version = rawVersion || rawResolved
@@ -852,8 +891,7 @@ function scanPackageLock(root, path, repoFilesLower, ledger, failures) {
         failures.push(`${path}: npm dependency "${name}" (${key}) is missing both version and resolved`)
         continue
       }
-      names.add(name)
-      entries.push({ name, version, lockLicenses: extractLockfileLicenses(entry) })
+      entries.push({ key, name, version, lockLicenses: extractLockfileLicenses(entry) })
     }
   }
   if (Object.prototype.hasOwnProperty.call(lock, 'dependencies') && lock.dependencies !== undefined) {
@@ -877,7 +915,6 @@ function scanPackageLock(root, path, repoFilesLower, ledger, failures) {
             && !invalidWorkspaceTargets.has(workspaceTarget)
             && matchesPackagesWorkspaceLink(packagesByKey, prefixes, name, workspaceTarget)
           ) {
-            names.add(name)
             validateStrictSelfLicenses(
               path,
               `npm dependency ${name}@${rawVersion}`,
@@ -887,8 +924,7 @@ function scanPackageLock(root, path, repoFilesLower, ledger, failures) {
           } else if (!version) {
             failures.push(`${path}: npm dependency "${name}" is missing both version and resolved`)
           } else {
-            names.add(name)
-            entries.push({ name, version, lockLicenses: extractLockfileLicenses(entry) })
+            entries.push({ key: null, name, version, lockLicenses: extractLockfileLicenses(entry) })
           }
           if (Object.prototype.hasOwnProperty.call(entry, 'dependencies') && entry.dependencies !== undefined) {
             if (typeof entry.dependencies !== 'object' || entry.dependencies === null || Array.isArray(entry.dependencies)) {
@@ -902,15 +938,18 @@ function scanPackageLock(root, path, repoFilesLower, ledger, failures) {
       walk(lock.dependencies)
     }
   }
-  for (const { ownerLabel, depName } of declaredLockfileDeps) {
-    if (!names.has(depName)) {
+  for (const pkg of entries) {
+    const ok = validateLockfilePackage(path, 'npm', pkg, ledger, failures)
+    if (ok && pkg.key !== null) {
+      validPackageKeys.add(pkg.key)
+    }
+  }
+  for (const { ownerLabel, declDir, depName } of declaredLockfileDeps) {
+    if (!canResolveLockedDep(validPackageKeys, declDir, depName)) {
       failures.push(`${path}: ${ownerLabel} declares npm dependency "${depName}" that is not tracked in lockfile`)
     }
   }
-  for (const pkg of entries) {
-    validateLockfilePackage(path, 'npm', pkg, ledger, failures)
-  }
-  return names
+  return validPackageKeys
 }
 
 function checkNpmDependencies(root, files, ledger, failures) {
@@ -975,12 +1014,12 @@ function checkNpmDependencies(root, files, ledger, failures) {
       continue
     }
 
-    const lockedNames = new Set()
-    for (const lockPath of companionLocks) {
-      for (const name of lockPackagesByFile.get(lockPath)) lockedNames.add(name)
-    }
     for (const depName of [...declared].sort()) {
-      if (!lockedNames.has(depName)) {
+      const resolved = companionLocks.some((lockPath) => {
+        const relDeclDir = resolveRelDeclDir(root, lockPath, path)
+        return canResolveLockedDep(lockPackagesByFile.get(lockPath), relDeclDir, depName)
+      })
+      if (!resolved) {
         failures.push(`${path}: declared npm dependency "${depName}" is not tracked in companion lockfile (${companionLocks.join(', ')})`)
       }
     }
