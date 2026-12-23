@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <cstdint>
 #include <cstdio>
 #include <fstream>
@@ -80,10 +81,17 @@ std::string to_hex(const std::vector<std::uint8_t>& bytes) {
 }
 
 std::uint64_t parse_tx_seq(const std::string& text) {
-    std::size_t consumed = 0;
-    const unsigned long long value = std::stoull(text, &consumed, 10);
-    if (consumed != text.size()) throw std::runtime_error("invalid tx_seq: " + text);
-    return static_cast<std::uint64_t>(value);
+    if (text.empty() || text.front() < '0' || text.front() > '9') {
+        throw std::runtime_error("invalid tx_seq: " + text);
+    }
+    std::uint64_t value = 0;
+    const char* begin = text.data();
+    const char* end = begin + text.size();
+    const auto [ptr, ec] = std::from_chars(begin, end, value, 10);
+    if (ec != std::errc{} || ptr != end) {
+        throw std::runtime_error("invalid tx_seq: " + text);
+    }
+    return value;
 }
 
 std::string string_field(const json_lite::Value& object, const char* key) {
@@ -134,6 +142,7 @@ void test_frame_vector(const Vector& vector) {
     const std::string name = vector.name;
     const auto tag_bytes = from_hex(vector.session_tag);
     VECTOR_CHECK(tag_bytes.size() == 16);
+    if (tag_bytes.size() != 16) return;
 
     Header header;
     header.type = static_cast<MessageType>(vector.type);
@@ -266,8 +275,26 @@ void test_message_types() {
         CHECK(lighthop::wire::is_valid_message_type(entry.raw));
         CHECK(std::string_view(lighthop::wire::message_type_name(static_cast<MessageType>(entry.raw))) == entry.name);
     }
-    for (const std::uint8_t raw : {0x00, 0x05, 0x0f, 0x12, 0x21, 0xff}) {
+    constexpr std::array<std::uint8_t, 6> invalid_types{0x00u, 0x05u, 0x0fu, 0x12u, 0x21u, 0xffu};
+    for (const std::uint8_t raw : invalid_types) {
         CHECK(!lighthop::wire::is_valid_message_type(raw));
+    }
+}
+
+void test_parse_tx_seq() {
+    CHECK(parse_tx_seq("0") == 0ull);
+    CHECK(parse_tx_seq("1") == 1ull);
+    CHECK(parse_tx_seq("9007199254740993") == 9007199254740993ull);
+    CHECK(parse_tx_seq("18446744073709551615") == 18446744073709551615ull);
+    const std::array<const char*, 6> invalid{"", "-1", "+1", " 1", "12a", "18446744073709551616"};
+    for (const char* input : invalid) {
+        bool threw = false;
+        try {
+            (void)parse_tx_seq(input);
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        CHECK(threw);
     }
 }
 
@@ -320,6 +347,7 @@ int main(int argc, char** argv) {
         test_constants();
         test_header_layout();
         test_message_types();
+        test_parse_tx_seq();
     } catch (const std::exception& error) {
         std::fprintf(stderr, "wire_test: %s\n", error.what());
         return 1;

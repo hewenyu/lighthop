@@ -51,6 +51,7 @@ jobs:
           node scripts/governance/verify-agent-notes.mjs
           node scripts/governance/verify-md-links.mjs
           node scripts/governance/verify-boundaries.mjs
+          node --test scripts/governance/verify-boundaries.test.mjs
 
       - name: Go build and test
         shell: bash

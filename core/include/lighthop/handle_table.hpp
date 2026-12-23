@@ -30,14 +30,17 @@ public:
         std::lock_guard<std::mutex> lock(mutex_);
         if (!free_slots_.empty()) {
             const std::uint32_t slot = free_slots_.back();
-            free_slots_.pop_back();
             Slot& entry = slots_[slot - 1u];
-            entry.value = std::move(value);
+            entry.value.emplace(std::move(value));
+            free_slots_.pop_back();
             entry.occupied = true;
             ++occupied_;
             return encode(entry.generation, slot);
         }
-        slots_.push_back(Slot{std::move(value), initial_generation_, true});
+        if (slots_.size() >= static_cast<std::size_t>(std::numeric_limits<std::uint32_t>::max())) {
+            throw std::length_error("handle table slot limit reached");
+        }
+        slots_.emplace_back(std::move(value), initial_generation_, true);
         ++occupied_;
         return encode(initial_generation_, static_cast<std::uint32_t>(slots_.size()));
     }
@@ -59,10 +62,14 @@ public:
         if (slot == 0u || generation == 0u || slot > slots_.size()) return false;
         Slot& entry = slots_[slot - 1u];
         if (!entry.occupied || entry.generation != generation) return false;
+        const bool reusable = (entry.generation < kMaxGeneration - 1u);
+        if (reusable) {
+            free_slots_.reserve(free_slots_.size() + 1u);
+        }
+        entry.value.reset();
         entry.occupied = false;
-        entry.value = T{};
         --occupied_;
-        if (entry.generation + 1u >= kMaxGeneration) return true;
+        if (!reusable) return true;
         entry.generation += 1u;
         free_slots_.push_back(slot);
         return true;
@@ -83,7 +90,10 @@ public:
 
 private:
     struct Slot {
-        T value;
+        Slot(T&& initial_value, std::uint32_t initial_gen, bool is_occupied)
+            : value(std::in_place, std::move(initial_value)), generation(initial_gen), occupied(is_occupied) {}
+
+        std::optional<T> value;
         std::uint32_t generation;
         bool occupied;
     };

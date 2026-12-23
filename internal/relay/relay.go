@@ -29,6 +29,22 @@ func DefaultConfig() Config {
 	return Config{ListenAddr: "0.0.0.0:9443"}
 }
 
+func parsePort(port string) error {
+	if port == "" {
+		return errors.New("port must be an integer in 1..65535")
+	}
+	for i := 0; i < len(port); i++ {
+		if port[i] < '0' || port[i] > '9' {
+			return fmt.Errorf("port %q must contain only ASCII digits", port)
+		}
+	}
+	portNumber, err := strconv.Atoi(port)
+	if err != nil || portNumber < 1 || portNumber > 65535 {
+		return fmt.Errorf("port %q must be an integer in 1..65535", port)
+	}
+	return nil
+}
+
 func (c Config) Validate() error {
 	if strings.TrimSpace(c.ListenAddr) == "" {
 		return errors.New("listen_addr is required")
@@ -37,16 +53,24 @@ func (c Config) Validate() error {
 	if err != nil {
 		return fmt.Errorf("listen_addr %q: %w", c.ListenAddr, err)
 	}
-	if portNumber, err := strconv.Atoi(port); err != nil || portNumber < 1 || portNumber > 65535 {
-		return fmt.Errorf("listen_addr %q: port must be an integer in 1..65535", c.ListenAddr)
+	if err := parsePort(port); err != nil {
+		return fmt.Errorf("listen_addr %q: %w", c.ListenAddr, err)
 	}
 	if c.PublicURL != "" {
 		parsed, err := url.Parse(c.PublicURL)
-		if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
-			return fmt.Errorf("public_url %q must be an absolute http or https URL", c.PublicURL)
+		if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Hostname() == "" {
+			return fmt.Errorf("public_url %q must be an absolute http or https URL with a host", c.PublicURL)
 		}
 		if parsed.User != nil {
 			return fmt.Errorf("public_url %q must not embed credentials", c.PublicURL)
+		}
+		if strings.HasSuffix(parsed.Host, ":") {
+			return fmt.Errorf("public_url %q has an empty port", c.PublicURL)
+		}
+		if explicitPort := parsed.Port(); explicitPort != "" {
+			if err := parsePort(explicitPort); err != nil {
+				return fmt.Errorf("public_url %q: %w", c.PublicURL, err)
+			}
 		}
 	}
 	if (c.TLSCertFile == "") != (c.TLSKeyFile == "") {
@@ -64,7 +88,11 @@ func loadConfig(path string) (Config, error) {
 	if err != nil {
 		return Config{}, fmt.Errorf("read config %s: %w", path, err)
 	}
-	decoder := json.NewDecoder(bytes.NewReader(data))
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return Config{}, fmt.Errorf("parse config %s: top-level JSON value must be an object", path)
+	}
+	decoder := json.NewDecoder(bytes.NewReader(trimmed))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&config); err != nil {
 		return Config{}, fmt.Errorf("parse config %s: %w", path, err)

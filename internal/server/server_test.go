@@ -48,7 +48,7 @@ func TestRunValidateDefaultConfig(t *testing.T) {
 func TestRunValidateConfigFile(t *testing.T) {
 	path := writeConfig(t, `{
 		"listen_addr": "0.0.0.0:9443",
-		"public_url": "https://control.example.com",
+		"public_url": "https://control.example.com:8443",
 		"tls_cert_file": "/etc/lighthop/cert.pem",
 		"tls_key_file": "/etc/lighthop/key.pem"
 	}`)
@@ -68,11 +68,20 @@ func TestRunRejectsInvalidConfigs(t *testing.T) {
 	}{
 		{name: "invalid listen addr", body: `{"listen_addr": "not-an-address"}`},
 		{name: "port out of range", body: `{"listen_addr": "127.0.0.1:70000"}`},
+		{name: "port with plus sign", body: `{"listen_addr": "127.0.0.1:+8443"}`},
+		{name: "port with minus sign", body: `{"listen_addr": "127.0.0.1:-80"}`},
 		{name: "unsupported public url scheme", body: `{"public_url": "ftp://control.example.com"}`},
 		{name: "public url without host", body: `{"public_url": "https://"}`},
+		{name: "public url port only", body: `{"public_url": "https://:443"}`},
+		{name: "public url empty port", body: `{"public_url": "https://control.example.com:"}`},
+		{name: "public url invalid port", body: `{"public_url": "https://control.example.com:70000"}`},
 		{name: "public url with credentials", body: `{"public_url": "https://user:pass@control.example.com"}`},
 		{name: "tls cert without key", body: `{"tls_cert_file": "/etc/cert.pem"}`},
 		{name: "unknown field", body: `{"listen_addr": "127.0.0.1:8443", "unexpected": true}`},
+		{name: "top-level null", body: `null`},
+		{name: "top-level array", body: `[]`},
+		{name: "top-level scalar", body: `123`},
+		{name: "trailing json object", body: `{"listen_addr": "127.0.0.1:8443"}{}`},
 		{name: "malformed json", body: `{"listen_addr":`},
 	}
 	for _, tc := range cases {

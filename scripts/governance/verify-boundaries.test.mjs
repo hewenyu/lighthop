@@ -1,0 +1,388 @@
+import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { dirname, join, resolve } from 'node:path'
+import test from 'node:test'
+import { fileURLToPath } from 'node:url'
+
+const SCRIPT_PATH = resolve(dirname(fileURLToPath(import.meta.url)), 'verify-boundaries.mjs')
+
+const DEFAULT_LEDGER = {
+  allowed_spdx: ['MIT', 'BSD-2-Clause', 'BSD-3-Clause', 'ISC', 'Apache-2.0', '0BSD', 'CC0-1.0', 'Unlicense'],
+  dependencies: [],
+}
+
+function writeFixture(root, relPath, content) {
+  const full = join(root, relPath)
+  mkdirSync(dirname(full), { recursive: true })
+  writeFileSync(full, content, 'utf8')
+}
+
+function createSandbox(customize = () => {}) {
+  const root = mkdtempSync(join(tmpdir(), 'lighthop-boundaries-'))
+  writeFixture(root, 'LICENSE', 'MIT + NO CLAUDE License (MITNC-1.0)\nSPDX-License-Identifier: LicenseRef-MITNC-1.0\n')
+  writeFixture(root, 'go.mod', 'module github.com/hewenyu/lighthop\n\ngo 1.21\n')
+  writeFixture(root, 'internal/wire/wire.go', 'package wire\n')
+  writeFixture(root, 'internal/server/server.go', 'package server\n\nimport _ "github.com/hewenyu/lighthop/internal/wire"\n')
+  writeFixture(root, 'cmd/lighthop-server/main.go', 'package main\n\nimport _ "github.com/hewenyu/lighthop/internal/server"\n\nfunc main() {}\n')
+  writeFixture(root, 'internal/relay/relay.go', 'package relay\n\nimport _ "github.com/hewenyu/lighthop/internal/wire"\n')
+  writeFixture(root, 'cmd/lighthop-relay/main.go', 'package main\n\nimport _ "github.com/hewenyu/lighthop/internal/relay"\n\nfunc main() {}\n')
+  writeFixture(root, 'app/nsh.json', JSON.stringify({ name: 'Lighthop', id: 'io.github.hewenyu.lighthop', version: '1.0.0', build: 1 }, null, 2))
+  writeFixture(root, 'scripts/governance/dependency-licenses.json', JSON.stringify(DEFAULT_LEDGER, null, 2))
+  customize(root)
+  return root
+}
+
+function runGate(root) {
+  const result = spawnSync(process.execPath, [SCRIPT_PATH, '--root', root], { encoding: 'utf8' })
+  return { status: result.status, stdout: result.stdout ?? '', stderr: result.stderr ?? '' }
+}
+
+function withSandbox(customize, fn) {
+  const root = createSandbox(customize)
+  try {
+    fn(root, runGate(root))
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+}
+
+test('valid baseline repository passes', () => {
+  withSandbox(() => {}, (_root, res) => {
+    assert.equal(res.status, 0, res.stderr)
+  })
+})
+
+test('narrowed allowed_spdx in ledger is enforced and empty allowed_spdx is rejected', () => {
+  withSandbox((root) => {
+    writeFixture(root, 'scripts/governance/dependency-licenses.json', JSON.stringify({
+      allowed_spdx: ['MIT'],
+      dependencies: [{ ecosystem: 'cmake', name: 'fmt', version: 'v10.0.0', license: 'Apache-2.0' }],
+    }))
+  }, (_root, res) => {
+    assert.equal(res.status, 1)
+    assert.match(res.stderr, /Apache-2\.0.*not in allowed_spdx/u)
+  })
+
+  withSandbox((root) => {
+    writeFixture(root, 'scripts/governance/dependency-licenses.json', JSON.stringify({
+      allowed_spdx: ['MIT'],
+      dependencies: [{ ecosystem: 'cmake', name: 'fmt', version: 'v10.0.0', license: 'MIT' }],
+    }))
+  }, (_root, res) => {
+    assert.equal(res.status, 0, res.stderr)
+  })
+
+  withSandbox((root) => {
+    writeFixture(root, 'scripts/governance/dependency-licenses.json', JSON.stringify({
+      allowed_spdx: [],
+      dependencies: [],
+    }))
+  }, (_root, res) => {
+    assert.equal(res.status, 1)
+    assert.match(res.stderr, /allowed_spdx must be a non-empty array/u)
+  })
+})
+
+test('ecosystem must be explicit and exact', () => {
+  withSandbox((root) => {
+    writeFixture(root, 'scripts/governance/dependency-licenses.json', JSON.stringify({
+      ...DEFAULT_LEDGER,
+      dependencies: [{ name: 'fmt', version: 'v10.0.0', license: 'MIT' }],
+    }))
+  }, (_root, res) => {
+    assert.equal(res.status, 1)
+    assert.match(res.stderr, /ecosystem must be one of/u)
+  })
+
+  withSandbox((root) => {
+    writeFixture(root, 'scripts/governance/dependency-licenses.json', JSON.stringify({
+      ...DEFAULT_LEDGER,
+      dependencies: [{ ecosystem: 'npm', name: 'fmt', version: 'v10.0.0', license: 'MIT' }],
+    }))
+    writeFixture(root, 'core/CMakeLists.txt', 'FetchContent_Declare(fmt GIT_TAG v10.0.0)\n')
+  }, (_root, res) => {
+    assert.equal(res.status, 1)
+    assert.match(res.stderr, /CMake dependency fmt@v10\.0\.0 is not registered/u)
+  })
+})
+
+test('SPDX expression grammar accepts valid compound expressions and rejects malformed or copyleft ones', () => {
+  for (const validExpr of ['MIT', 'MIT OR Apache-2.0', '((MIT OR BSD-3-Clause) AND ISC)']) {
+    withSandbox((root) => {
+      writeFixture(root, 'scripts/governance/dependency-licenses.json', JSON.stringify({
+        ...DEFAULT_LEDGER,
+        dependencies: [{ ecosystem: 'cmake', name: 'demo', version: '1.0.0', license: validExpr }],
+      }))
+    }, (_root, res) => {
+      assert.equal(res.status, 0, `expected "${validExpr}" to pass: ${res.stderr}`)
+    })
+  }
+
+  const invalidExprs = [
+    'MIT/Apache-2.0',
+    'MIT; Apache-2.0',
+    '((MIT OR',
+    '()',
+    'MIT AND',
+    'AND MIT',
+    'MIT AND OR ISC',
+    'MIT Apache-2.0',
+    'MIT)',
+    'MIT OR GPL-3.0-only',
+    'LGPL-2.1-only',
+    'MPL-2.0',
+    'AGPL-3.0-only',
+    'SSPL-1.0',
+  ]
+  for (const expr of invalidExprs) {
+    withSandbox((root) => {
+      writeFixture(root, 'scripts/governance/dependency-licenses.json', JSON.stringify({
+        ...DEFAULT_LEDGER,
+        dependencies: [{ ecosystem: 'cmake', name: 'demo', version: '1.0.0', license: expr }],
+      }))
+    }, (_root, res) => {
+      assert.equal(res.status, 1, `expected "${expr}" to fail`)
+    })
+  }
+})
+
+test('npm package.json requires supported lockfile, forbids yarn/bun locks, and tracks declared deps', () => {
+  withSandbox((root) => {
+    writeFixture(root, 'app/package.json', JSON.stringify({
+      name: 'lighthop-app',
+      license: 'LicenseRef-MITNC-1.0',
+      dependencies: { leftpad: '^1.0.0' },
+    }))
+  }, (_root, res) => {
+    assert.equal(res.status, 1)
+    assert.match(res.stderr, /without a companion package-lock\.json or pnpm-lock\.yaml/u)
+  })
+
+  for (const lockName of ['yarn.lock', 'bun.lock', 'bun.lockb']) {
+    withSandbox((root) => {
+      writeFixture(root, `app/${lockName}`, '')
+    }, (_root, res) => {
+      assert.equal(res.status, 1)
+      assert.match(res.stderr, /unsupported lockfile/u)
+    })
+  }
+
+  withSandbox((root) => {
+    writeFixture(root, 'app/package.json', JSON.stringify({
+      name: 'lighthop-app',
+      license: 'LicenseRef-MITNC-1.0',
+      devDependencies: { ghost: '^1.0.0' },
+    }))
+    writeFixture(root, 'app/package-lock.json', JSON.stringify({ lockfileVersion: 3, packages: { '': {} } }))
+  }, (_root, res) => {
+    assert.equal(res.status, 1)
+    assert.match(res.stderr, /declared npm dependency "ghost" is not tracked/u)
+  })
+})
+
+test('package-lock.json handles resolved-only entries and enforces lockfile license consistency', () => {
+  withSandbox((root) => {
+    writeFixture(root, 'app/package.json', JSON.stringify({
+      name: 'lighthop-app',
+      license: 'LicenseRef-MITNC-1.0',
+      dependencies: { gitdep: 'git+https://example.com/gitdep.git#abc123' },
+    }))
+    writeFixture(root, 'app/package-lock.json', JSON.stringify({
+      lockfileVersion: 3,
+      packages: {
+        '': {},
+        'node_modules/gitdep': { resolved: 'git+https://example.com/gitdep.git#abc123' },
+      },
+    }))
+  }, (_root, res) => {
+    assert.equal(res.status, 1)
+    assert.match(res.stderr, /gitdep@git\+https:\/\/example\.com\/gitdep\.git#abc123 is not registered/u)
+  })
+
+  withSandbox((root) => {
+    writeFixture(root, 'app/package.json', JSON.stringify({
+      name: 'lighthop-app',
+      license: 'LicenseRef-MITNC-1.0',
+      dependencies: { gitdep: 'git+https://example.com/gitdep.git#abc123' },
+    }))
+    writeFixture(root, 'app/package-lock.json', JSON.stringify({
+      lockfileVersion: 3,
+      packages: {
+        '': {},
+        'node_modules/gitdep': { resolved: 'git+https://example.com/gitdep.git#abc123', license: 'MIT' },
+      },
+    }))
+    writeFixture(root, 'scripts/governance/dependency-licenses.json', JSON.stringify({
+      ...DEFAULT_LEDGER,
+      dependencies: [{ ecosystem: 'npm', name: 'gitdep', version: 'git+https://example.com/gitdep.git#abc123', license: 'MIT' }],
+    }))
+  }, (_root, res) => {
+    assert.equal(res.status, 0, res.stderr)
+  })
+
+  withSandbox((root) => {
+    writeFixture(root, 'app/package-lock.json', JSON.stringify({
+      lockfileVersion: 3,
+      packages: { '': {}, 'node_modules/broken': {} },
+    }))
+  }, (_root, res) => {
+    assert.equal(res.status, 1)
+    assert.match(res.stderr, /missing both version and resolved/u)
+  })
+
+  withSandbox((root) => {
+    writeFixture(root, 'app/package-lock.json', JSON.stringify({
+      lockfileVersion: 3,
+      packages: { '': {}, 'node_modules/evil': { version: '1.0.0', license: 'GPL-3.0-only' } },
+    }))
+    writeFixture(root, 'scripts/governance/dependency-licenses.json', JSON.stringify({
+      ...DEFAULT_LEDGER,
+      dependencies: [{ ecosystem: 'npm', name: 'evil', version: '1.0.0', license: 'MIT' }],
+    }))
+  }, (_root, res) => {
+    assert.equal(res.status, 1)
+    assert.match(res.stderr, /GPL-3\.0-only.*rejected/u)
+  })
+
+  withSandbox((root) => {
+    writeFixture(root, 'app/package-lock.json', JSON.stringify({
+      lockfileVersion: 3,
+      packages: { '': {}, 'node_modules/mismatch': { version: '1.0.0', license: 'Apache-2.0' } },
+    }))
+    writeFixture(root, 'scripts/governance/dependency-licenses.json', JSON.stringify({
+      ...DEFAULT_LEDGER,
+      dependencies: [{ ecosystem: 'npm', name: 'mismatch', version: '1.0.0', license: 'MIT' }],
+    }))
+  }, (_root, res) => {
+    assert.equal(res.status, 1)
+    assert.match(res.stderr, /does not match ledger license/u)
+  })
+
+  withSandbox((root) => {
+    writeFixture(root, 'app/pnpm-lock.yaml', 'lockfileVersion: "9.0"\npackages:\n  evil@1.0.0:\n    license: GPL-3.0-only\n')
+    writeFixture(root, 'scripts/governance/dependency-licenses.json', JSON.stringify({
+      ...DEFAULT_LEDGER,
+      dependencies: [{ ecosystem: 'npm', name: 'evil', version: '1.0.0', license: 'MIT' }],
+    }))
+  }, (_root, res) => {
+    assert.equal(res.status, 1)
+    assert.match(res.stderr, /GPL-3\.0-only.*rejected/u)
+  })
+
+  withSandbox((root) => {
+    writeFixture(root, 'app/package-lock.json', JSON.stringify({
+      lockfileVersion: 3,
+      packages: {
+        '': {},
+        'node_modules/fake-link': { link: true, resolved: 'https://example.com/evil.tgz' },
+      },
+    }))
+  }, (_root, res) => {
+    assert.equal(res.status, 1)
+    assert.match(res.stderr, /fake-link@https:\/\/example\.com\/evil\.tgz is not registered/u)
+  })
+
+  withSandbox((root) => {
+    writeFixture(root, 'app/pnpm-lock.yaml', 'lockfileVersion: "9.0"\npackages:\n  \'@scope/pkg@1.2.3\': {license: MIT}\n')
+    writeFixture(root, 'scripts/governance/dependency-licenses.json', JSON.stringify({
+      ...DEFAULT_LEDGER,
+      dependencies: [{ ecosystem: 'npm', name: '@scope/pkg', version: '1.2.3', license: 'MIT' }],
+    }))
+  }, (_root, res) => {
+    assert.equal(res.status, 0, res.stderr)
+  })
+})
+
+test('root LICENSE requires a single exact SPDX-License-Identifier line', () => {
+  withSandbox((root) => {
+    writeFixture(root, 'LICENSE', 'SPDX-License-Identifier: LicenseRef-MITNC-1.0 OR GPL-3.0-only\n')
+  }, (_root, res) => {
+    assert.equal(res.status, 1)
+    assert.match(res.stderr, /must be exactly/u)
+  })
+
+  withSandbox((root) => {
+    writeFixture(root, 'LICENSE', 'SPDX-License-Identifier: LicenseRef-MITNC-1.0\nSPDX-License-Identifier: MIT\n')
+  }, (_root, res) => {
+    assert.equal(res.status, 1)
+    assert.match(res.stderr, /exactly one/u)
+  })
+})
+
+test('all non-third_party nsh.json files forbid rust, root, and license keys', () => {
+  for (const key of ['rust', 'root', 'license']) {
+    withSandbox((root) => {
+      writeFixture(root, 'tools/nsh.json', JSON.stringify({ name: 'Tool', [key]: 'x' }))
+    }, (_root, res) => {
+      assert.equal(res.status, 1)
+      assert.match(res.stderr, new RegExp(`tools/nsh\\.json: "${key}"`, 'u'))
+    })
+  }
+})
+
+test('third_party excludes own-license checks, rejects bare files, and checks registered subdirs', () => {
+  withSandbox((root) => {
+    writeFixture(root, 'third_party/README.md', '# Third-party\n')
+    writeFixture(root, 'third_party/zlib/package.json', JSON.stringify({ name: 'zlib', license: 'MIT' }))
+    writeFixture(root, 'scripts/governance/dependency-licenses.json', JSON.stringify({
+      ...DEFAULT_LEDGER,
+      dependencies: [{ ecosystem: 'third_party', name: 'zlib', version: '1.3.1', license: 'MIT' }],
+    }))
+  }, (_root, res) => {
+    assert.equal(res.status, 0, res.stderr)
+  })
+
+  withSandbox((root) => {
+    writeFixture(root, 'third_party/foo.h', '#pragma once\n')
+  }, (_root, res) => {
+    assert.equal(res.status, 1)
+    assert.match(res.stderr, /bare files directly under third_party\//u)
+  })
+
+  withSandbox((root) => {
+    writeFixture(root, 'third_party/unlisted/lib.h', '#pragma once\n')
+  }, (_root, res) => {
+    assert.equal(res.status, 1)
+    assert.match(res.stderr, /third_party\/unlisted: third_party dependency is not registered/u)
+  })
+})
+
+test('CMake scanner strips line and bracket comments without stripping # inside quotes', () => {
+  withSandbox((root) => {
+    writeFixture(root, 'core/CMakeLists.txt', [
+      '# FetchContent_Declare(commented_out GIT_TAG v1.0.0)',
+      '#[[',
+      'FetchContent_Declare(block_commented GIT_TAG v2.0.0)',
+      ']]',
+      '#[=[ ExternalProject_Add(eq_commented URL https://example.com/a.tgz) ]=]',
+    ].join('\n'))
+  }, (_root, res) => {
+    assert.equal(res.status, 0, res.stderr)
+  })
+
+  withSandbox((root) => {
+    writeFixture(root, 'core/CMakeLists.txt', 'FetchContent_Declare(reallib URL "https://example.com/lib.tgz#v1")\n')
+    writeFixture(root, 'scripts/governance/dependency-licenses.json', JSON.stringify({
+      ...DEFAULT_LEDGER,
+      dependencies: [{ ecosystem: 'cmake', name: 'reallib', version: 'https://example.com/lib.tgz#v1', license: 'MIT' }],
+    }))
+  }, (_root, res) => {
+    assert.equal(res.status, 0, res.stderr)
+  })
+})
+
+test('Go module path is validated and used dynamically for isolation checks', () => {
+  withSandbox((root) => {
+    writeFixture(root, 'go.mod', 'module example.com/tampered\n\ngo 1.21\n')
+    writeFixture(root, 'internal/server/server.go', 'package server\n\nimport _ "example.com/tampered/internal/relay"\n')
+    writeFixture(root, 'cmd/lighthop-server/main.go', 'package main\n\nimport _ "example.com/tampered/internal/server"\n\nfunc main() {}\n')
+    writeFixture(root, 'internal/relay/relay.go', 'package relay\n\nimport _ "example.com/tampered/internal/wire"\n')
+    writeFixture(root, 'cmd/lighthop-relay/main.go', 'package main\n\nimport _ "example.com/tampered/internal/relay"\n\nfunc main() {}\n')
+  }, (_root, res) => {
+    assert.equal(res.status, 1)
+    assert.match(res.stderr, /module path must be "github\.com\/hewenyu\/lighthop"/u)
+    assert.match(res.stderr, /Server dependency isolation broken: example\.com\/tampered\/internal\/relay/u)
+  })
+})

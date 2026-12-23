@@ -33,12 +33,13 @@ node scripts/governance/verify-doc-budgets.mjs
 node scripts/governance/verify-agent-notes.mjs
 node scripts/governance/verify-md-links.mjs
 node scripts/governance/verify-boundaries.mjs
+node --test scripts/governance/verify-boundaries.test.mjs
 ```
 
 - `verify-doc-budgets.mjs`：按 [doc-budgets.manifest.json](../scripts/governance/doc-budgets.manifest.json) 校验常驻文档字数上限；`--list` 打印各文档用量与占比，`--base origin/main` 阻止无理由抬高上限。
 - `verify-agent-notes.mjs`：校验 `.agents/notes/` 的路径与格式；`--base origin/main` 冻结 `archived/` 与 `rejected/` 笔记。
 - `verify-md-links.mjs`：校验仓内 Markdown 相对链接与锚点。
-- `verify-boundaries.mjs`：校验单一根 `go.mod` 与 Server / Relay / Wire 依赖隔离、零业务 Rust、自有许可证一致性（`LicenseRef-MITNC-1.0`），以及第三方依赖许可证白名单台账 [dependency-licenses.json](../scripts/governance/dependency-licenses.json)。台账每条依赖登记 `ecosystem`、`name`、`version`、`license`，`allowed_spdx` 限定允许的宽松 SPDX 集合。
+- `verify-boundaries.mjs`：校验单一根 `go.mod`（模块路径与 Server / Relay / Wire 双向依赖隔离）、零业务 Rust（含全仓 `nsh.json`）、自有许可证一致性（`LicenseRef-MITNC-1.0`），以及第三方依赖许可证白名单台账 [dependency-licenses.json](../scripts/governance/dependency-licenses.json)。台账每条依赖登记 `ecosystem`（`go` / `npm` / `cmake` / `third_party`）、`name`、`version`、`license`，`allowed_spdx` 限定允许的宽松 SPDX 集合；回归测试位于 `scripts/governance/verify-boundaries.test.mjs`，设计取舍见[门禁与多平台 CI 决策笔记](../.agents/notes/proposed/process/2026-12-23-mechanical-boundary-license-gates-and-multi-os-ci.md)。
 
 4 个脚本均支持 `--root <dir>`、`--help`、`--version`，退出码 `0` 通过、`1` 违规、`2` 用法或环境错误。
 
