@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import test from 'node:test'
@@ -148,7 +148,7 @@ test('SPDX expression grammar accepts valid compound expressions and rejects mal
   }
 })
 
-test('npm package.json requires supported lockfile, forbids yarn/bun locks, and tracks declared deps', () => {
+test('npm package.json requires package-lock.json, forbids pnpm/yarn/bun locks, and tracks declared deps', () => {
   withSandbox((root) => {
     writeFixture(root, 'app/package.json', JSON.stringify({
       name: 'lighthop-app',
@@ -157,10 +157,10 @@ test('npm package.json requires supported lockfile, forbids yarn/bun locks, and 
     }))
   }, (_root, res) => {
     assert.equal(res.status, 1)
-    assert.match(res.stderr, /without a companion package-lock\.json or pnpm-lock\.yaml/u)
+    assert.match(res.stderr, /without a companion package-lock\.json/u)
   })
 
-  for (const lockName of ['yarn.lock', 'bun.lock', 'bun.lockb']) {
+  for (const lockName of ['pnpm-lock.yaml', 'PNPM-LOCK.YAML', 'pnpm-workspace.yaml', 'yarn.lock', 'bun.lock', 'bun.lockb']) {
     withSandbox((root) => {
       writeFixture(root, `app/${lockName}`, '')
     }, (_root, res) => {
@@ -168,6 +168,17 @@ test('npm package.json requires supported lockfile, forbids yarn/bun locks, and 
       assert.match(res.stderr, /unsupported lockfile/u)
     })
   }
+
+  withSandbox((root) => {
+    writeFixture(root, 'third_party/demo/pnpm-lock.yaml', 'lockfileVersion: "9.0"\npackages: {}\n')
+    writeFixture(root, 'scripts/governance/dependency-licenses.json', JSON.stringify({
+      ...DEFAULT_LEDGER,
+      dependencies: [{ ecosystem: 'third_party', name: 'demo', version: '1.0.0', license: 'MIT' }],
+    }))
+  }, (_root, res) => {
+    assert.equal(res.status, 1)
+    assert.match(res.stderr, /third_party\/demo\/pnpm-lock\.yaml: unsupported lockfile/u)
+  })
 
   withSandbox((root) => {
     writeFixture(root, 'app/package.json', JSON.stringify({
@@ -261,17 +272,6 @@ test('package-lock.json handles resolved-only entries and enforces lockfile lice
   })
 
   withSandbox((root) => {
-    writeFixture(root, 'app/pnpm-lock.yaml', 'lockfileVersion: "9.0"\npackages:\n  evil@1.0.0:\n    license: GPL-3.0-only\n')
-    writeFixture(root, 'scripts/governance/dependency-licenses.json', JSON.stringify({
-      ...DEFAULT_LEDGER,
-      dependencies: [{ ecosystem: 'npm', name: 'evil', version: '1.0.0', license: 'MIT' }],
-    }))
-  }, (_root, res) => {
-    assert.equal(res.status, 1)
-    assert.match(res.stderr, /GPL-3\.0-only.*rejected/u)
-  })
-
-  withSandbox((root) => {
     writeFixture(root, 'app/package-lock.json', JSON.stringify({
       lockfileVersion: 3,
       packages: {
@@ -282,16 +282,6 @@ test('package-lock.json handles resolved-only entries and enforces lockfile lice
   }, (_root, res) => {
     assert.equal(res.status, 1)
     assert.match(res.stderr, /fake-link@https:\/\/example\.com\/evil\.tgz is not registered/u)
-  })
-
-  withSandbox((root) => {
-    writeFixture(root, 'app/pnpm-lock.yaml', 'lockfileVersion: "9.0"\npackages:\n  \'@scope/pkg@1.2.3\': {license: MIT}\n')
-    writeFixture(root, 'scripts/governance/dependency-licenses.json', JSON.stringify({
-      ...DEFAULT_LEDGER,
-      dependencies: [{ ecosystem: 'npm', name: '@scope/pkg', version: '1.2.3', license: 'MIT' }],
-    }))
-  }, (_root, res) => {
-    assert.equal(res.status, 0, res.stderr)
   })
 })
 
@@ -360,41 +350,18 @@ test('case-insensitive package.json enforces own license and companion lockfile 
   })
 })
 
-test('pnpm-lock.yaml handles header comments, unquoted URL keys, inline compound license, inline licenses list, dual fields, and fail-closed lines', () => {
+test('package-lock.json v2 scans both packages and dependencies tables without short-circuiting', () => {
   withSandbox((root) => {
-    writeFixture(root, 'app/pnpm-lock.yaml', 'lockfileVersion: "9.0"\npackages: # header comment\n  evil@1.0.0: {license: MIT OR GPL-3.0-only}\n')
-    writeFixture(root, 'scripts/governance/dependency-licenses.json', JSON.stringify({
-      ...DEFAULT_LEDGER,
-      dependencies: [{ ecosystem: 'npm', name: 'evil', version: '1.0.0', license: 'MIT' }],
+    writeFixture(root, 'app/package-lock.json', JSON.stringify({
+      lockfileVersion: 2,
+      packages: {
+        '': {},
+        'node_modules/dual': { version: '1.0.0', license: 'MIT' },
+      },
+      dependencies: {
+        dual: { version: '1.0.0', licenses: ['GPL-3.0-only'] },
+      },
     }))
-  }, (_root, res) => {
-    assert.equal(res.status, 1)
-    assert.match(res.stderr, /GPL-3\.0-only.*rejected/u)
-  })
-
-  withSandbox((root) => {
-    writeFixture(root, 'app/pnpm-lock.yaml', 'lockfileVersion: "9.0"\npackages: # header comment\n  good@1.0.0: {resolution: {integrity: sha512-abc==}, license: MIT OR Apache-2.0, dev: true} # trailing comment\n')
-    writeFixture(root, 'scripts/governance/dependency-licenses.json', JSON.stringify({
-      ...DEFAULT_LEDGER,
-      dependencies: [{ ecosystem: 'npm', name: 'good', version: '1.0.0', license: 'MIT OR Apache-2.0' }],
-    }))
-  }, (_root, res) => {
-    assert.equal(res.status, 0, res.stderr)
-  })
-
-  withSandbox((root) => {
-    writeFixture(root, 'app/pnpm-lock.yaml', 'lockfileVersion: "9.0"\npackages:\n  evil@1.0.0: {licenses: [GPL-3.0-only]}\n')
-    writeFixture(root, 'scripts/governance/dependency-licenses.json', JSON.stringify({
-      ...DEFAULT_LEDGER,
-      dependencies: [{ ecosystem: 'npm', name: 'evil', version: '1.0.0', license: 'MIT' }],
-    }))
-  }, (_root, res) => {
-    assert.equal(res.status, 1)
-    assert.match(res.stderr, /GPL-3\.0-only.*rejected/u)
-  })
-
-  withSandbox((root) => {
-    writeFixture(root, 'app/pnpm-lock.yaml', 'lockfileVersion: "9.0"\npackages:\n  dual@1.0.0: {license: MIT, licenses: [GPL-3.0-only]}\n')
     writeFixture(root, 'scripts/governance/dependency-licenses.json', JSON.stringify({
       ...DEFAULT_LEDGER,
       dependencies: [{ ecosystem: 'npm', name: 'dual', version: '1.0.0', license: 'MIT' }],
@@ -405,53 +372,49 @@ test('pnpm-lock.yaml handles header comments, unquoted URL keys, inline compound
   })
 
   withSandbox((root) => {
-    writeFixture(root, 'app/pnpm-lock.yaml', 'lockfileVersion: "9.0"\npackages:\n  dual@1.0.0:\n    license: MIT\n    licenses:\n      - Apache-2.0\n')
+    writeFixture(root, 'app/package-lock.json', JSON.stringify({
+      lockfileVersion: 2,
+      packages: {
+        '': {},
+        'node_modules/good': { version: '1.0.0', license: 'MIT' },
+      },
+      dependencies: {
+        good: {
+          version: '1.0.0',
+          license: 'MIT',
+          dependencies: {
+            nested_evil: { version: '2.0.0', license: 'GPL-3.0-only' },
+          },
+        },
+      },
+    }))
     writeFixture(root, 'scripts/governance/dependency-licenses.json', JSON.stringify({
       ...DEFAULT_LEDGER,
-      dependencies: [{ ecosystem: 'npm', name: 'dual', version: '1.0.0', license: 'MIT' }],
+      dependencies: [{ ecosystem: 'npm', name: 'good', version: '1.0.0', license: 'MIT' }],
     }))
   }, (_root, res) => {
     assert.equal(res.status, 1)
-    assert.match(res.stderr, /"Apache-2\.0" does not match ledger license "MIT"/u)
-  })
-
-  withSandbox((root) => {
-    writeFixture(root, 'app/pnpm-lock.yaml', 'lockfileVersion: "9.0"\npackages:\n  evil@1.0.0:\n    licenses:\n    - GPL-3.0-only\n')
-    writeFixture(root, 'scripts/governance/dependency-licenses.json', JSON.stringify({
-      ...DEFAULT_LEDGER,
-      dependencies: [{ ecosystem: 'npm', name: 'evil', version: '1.0.0', license: 'MIT' }],
-    }))
-  }, (_root, res) => {
-    assert.equal(res.status, 1)
+    assert.match(res.stderr, /nested_evil@2\.0\.0 is not registered/u)
     assert.match(res.stderr, /GPL-3\.0-only.*rejected/u)
   })
 
   withSandbox((root) => {
-    writeFixture(root, 'app/pnpm-lock.yaml', 'lockfileVersion: "9.0"\npackages: # comment\n  evil@https://example.com/evil.tgz:\n    license: GPL-3.0-only\n')
-    writeFixture(root, 'scripts/governance/dependency-licenses.json', JSON.stringify({
-      ...DEFAULT_LEDGER,
-      dependencies: [{ ecosystem: 'npm', name: 'evil', version: 'https://example.com/evil.tgz', license: 'MIT' }],
+    writeFixture(root, 'app/package-lock.json', JSON.stringify({
+      lockfileVersion: 2,
+      packages: {
+        '': {},
+        'node_modules/good': { version: '1.0.0', license: 'MIT' },
+      },
+      dependencies: {
+        good: { version: '1.0.0', license: 'MIT' },
+      },
     }))
-  }, (_root, res) => {
-    assert.equal(res.status, 1)
-    assert.match(res.stderr, /evil@https:\/\/example\.com\/evil\.tgz.*GPL-3\.0-only.*rejected/u)
-  })
-
-  withSandbox((root) => {
-    writeFixture(root, 'app/pnpm-lock.yaml', 'lockfileVersion: "9.0"\npackages: # comment\n  good@https://example.com/good.tgz: {license: MIT}\n')
     writeFixture(root, 'scripts/governance/dependency-licenses.json', JSON.stringify({
       ...DEFAULT_LEDGER,
-      dependencies: [{ ecosystem: 'npm', name: 'good', version: 'https://example.com/good.tgz', license: 'MIT' }],
+      dependencies: [{ ecosystem: 'npm', name: 'good', version: '1.0.0', license: 'MIT' }],
     }))
   }, (_root, res) => {
     assert.equal(res.status, 0, res.stderr)
-  })
-
-  withSandbox((root) => {
-    writeFixture(root, 'app/pnpm-lock.yaml', 'lockfileVersion: "9.0"\npackages:\n  not-a-valid-yaml-mapping-line\n')
-  }, (_root, res) => {
-    assert.equal(res.status, 1)
-    assert.match(res.stderr, /unrecognized pnpm package entry/u)
   })
 })
 
@@ -586,9 +549,64 @@ test('package.json declared dependencies must exist in companion lockfile even i
     assert.equal(res.status, 1)
     assert.match(res.stderr, /escape@\.\.\/\.\.\/outside is not registered/u)
   })
+
+  withSandbox((root) => {
+    writeFixture(root, 'Third_Party/demo/package.json', JSON.stringify({ name: 'demo', license: 'MIT' }))
+    writeFixture(root, 'app/package-lock.json', JSON.stringify({
+      lockfileVersion: 3,
+      packages: {
+        '': {},
+        'node_modules/sneaky': { link: true, resolved: '../Third_Party/demo' },
+      },
+    }))
+    writeFixture(root, 'scripts/governance/dependency-licenses.json', JSON.stringify({
+      ...DEFAULT_LEDGER,
+      dependencies: [{ ecosystem: 'third_party', name: 'demo', version: '1.0.0', license: 'MIT' }],
+    }))
+  }, (_root, res) => {
+    assert.equal(res.status, 1)
+    assert.match(res.stderr, /sneaky@\.\.\/Third_Party\/demo is not registered/u)
+  })
+
+  withSandbox((root) => {
+    writeFixture(root, 'foo/NODE_MODULES/bar/package.json', JSON.stringify({ name: 'bar', license: 'LicenseRef-MITNC-1.0' }))
+    writeFixture(root, 'app/package-lock.json', JSON.stringify({
+      lockfileVersion: 3,
+      packages: {
+        '': {},
+        'node_modules/nm': { link: true, resolved: '../foo/NODE_MODULES/bar' },
+      },
+    }))
+  }, (_root, res) => {
+    assert.equal(res.status, 1)
+    assert.match(res.stderr, /nm@\.\.\/foo\/NODE_MODULES\/bar is not registered/u)
+  })
+
+  withSandbox((root) => {
+    writeFixture(root, 'third_party/demo/package.json', JSON.stringify({ name: 'demo', license: 'MIT' }))
+    symlinkSync(
+      join(root, 'third_party/demo'),
+      join(root, 'linked_dir'),
+      process.platform === 'win32' ? 'junction' : 'dir',
+    )
+    writeFixture(root, 'app/package-lock.json', JSON.stringify({
+      lockfileVersion: 3,
+      packages: {
+        '': {},
+        'node_modules/symdir': { link: true, resolved: '../linked_dir' },
+      },
+    }))
+    writeFixture(root, 'scripts/governance/dependency-licenses.json', JSON.stringify({
+      ...DEFAULT_LEDGER,
+      dependencies: [{ ecosystem: 'third_party', name: 'demo', version: '1.0.0', license: 'MIT' }],
+    }))
+  }, (_root, res) => {
+    assert.equal(res.status, 1)
+    assert.match(res.stderr, /symdir@\.\.\/linked_dir is not registered/u)
+  })
 })
 
-test('third_party excludes own-license checks, rejects bare files, and checks registered subdirs', () => {
+test('third_party excludes own-license checks, rejects bare files, checks registered subdirs, and enforces npm lockfiles', () => {
   withSandbox((root) => {
     writeFixture(root, 'third_party/README.md', '# Third-party\n')
     writeFixture(root, 'third_party/zlib/package.json', JSON.stringify({ name: 'zlib', license: 'MIT' }))
@@ -612,6 +630,70 @@ test('third_party excludes own-license checks, rejects bare files, and checks re
   }, (_root, res) => {
     assert.equal(res.status, 1)
     assert.match(res.stderr, /third_party\/unlisted: third_party dependency is not registered/u)
+  })
+
+  withSandbox((root) => {
+    writeFixture(root, 'third_party/demo/Package.json', JSON.stringify({
+      name: 'demo',
+      license: 'MIT',
+      dependencies: { secret: '^1.0.0' },
+    }))
+    writeFixture(root, 'scripts/governance/dependency-licenses.json', JSON.stringify({
+      ...DEFAULT_LEDGER,
+      dependencies: [{ ecosystem: 'third_party', name: 'demo', version: '1.0.0', license: 'MIT' }],
+    }))
+  }, (_root, res) => {
+    assert.equal(res.status, 1)
+    assert.match(res.stderr, /third_party\/demo\/Package\.json: declares npm dependencies.*without a companion package-lock\.json/u)
+  })
+
+  withSandbox((root) => {
+    writeFixture(root, 'third_party/demo/Package.json', JSON.stringify({
+      name: 'demo',
+      license: 'MIT',
+      dependencies: { secret: '^1.0.0' },
+    }))
+    writeFixture(root, 'third_party/demo/package-lock.json', JSON.stringify({
+      lockfileVersion: 3,
+      packages: {
+        '': {},
+        'node_modules/secret': { version: '1.0.0', license: 'GPL-3.0-only' },
+      },
+    }))
+    writeFixture(root, 'scripts/governance/dependency-licenses.json', JSON.stringify({
+      ...DEFAULT_LEDGER,
+      dependencies: [
+        { ecosystem: 'third_party', name: 'demo', version: '1.0.0', license: 'MIT' },
+        { ecosystem: 'npm', name: 'secret', version: '1.0.0', license: 'MIT' },
+      ],
+    }))
+  }, (_root, res) => {
+    assert.equal(res.status, 1)
+    assert.match(res.stderr, /third_party\/demo\/package-lock\.json:.*GPL-3\.0-only.*rejected/u)
+  })
+
+  withSandbox((root) => {
+    writeFixture(root, 'third_party/demo/Package.json', JSON.stringify({
+      name: 'demo',
+      license: 'MIT',
+      dependencies: { helper: '^1.0.0' },
+    }))
+    writeFixture(root, 'third_party/demo/package-lock.json', JSON.stringify({
+      lockfileVersion: 3,
+      packages: {
+        '': {},
+        'node_modules/helper': { version: '1.0.0', license: 'MIT' },
+      },
+    }))
+    writeFixture(root, 'scripts/governance/dependency-licenses.json', JSON.stringify({
+      ...DEFAULT_LEDGER,
+      dependencies: [
+        { ecosystem: 'third_party', name: 'demo', version: '1.0.0', license: 'MIT' },
+        { ecosystem: 'npm', name: 'helper', version: '1.0.0', license: 'MIT' },
+      ],
+    }))
+  }, (_root, res) => {
+    assert.equal(res.status, 0, res.stderr)
   })
 })
 

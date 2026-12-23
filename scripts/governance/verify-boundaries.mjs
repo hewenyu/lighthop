@@ -19,7 +19,13 @@ const LEDGER_PATH = 'scripts/governance/dependency-licenses.json'
 const ALLOWED_SPDX = ['MIT', 'BSD-2-Clause', 'BSD-3-Clause', 'ISC', 'Apache-2.0', '0BSD', 'CC0-1.0', 'Unlicense']
 const ALLOWED_ECOSYSTEMS = new Set(['go', 'npm', 'cmake', 'third_party'])
 const FORBIDDEN_LICENSE_PREFIXES = ['GPL', 'AGPL', 'LGPL', 'SSPL', 'MPL']
-const UNSUPPORTED_LOCKFILES = new Set(['yarn.lock', 'bun.lock', 'bun.lockb'])
+const UNSUPPORTED_LOCKFILES = new Set([
+  'pnpm-lock.yaml',
+  'pnpm-workspace.yaml',
+  'yarn.lock',
+  'bun.lock',
+  'bun.lockb',
+])
 const ALLOWED_THIRD_PARTY_ROOT_FILES = new Set(['README.md', '.gitkeep'])
 const HELP = `Usage: node verify-boundaries.mjs [--root <dir>]
 
@@ -28,7 +34,7 @@ Enforce repository boundaries:
   2. No business Rust (.rs, Cargo.toml, Cargo.lock; nsh.json rust/root/license keys).
   3. Root LICENSE has a single exact SPDX-License-Identifier: ${SELF_LICENSE} line and
      non-third_party package.json files carry license "${SELF_LICENSE}".
-  4. Third-party Go modules, npm/pnpm dependencies and lockfiles, CMake FetchContent/
+  4. Third-party Go modules, npm dependencies (package-lock.json only), CMake FetchContent/
      ExternalProject dependencies, and third_party/ subdirectories are registered in
      ${LEDGER_PATH} with an allowed permissive SPDX license.
 
@@ -58,7 +64,8 @@ function parseArgs(argv) {
 }
 
 function isInThirdParty(path) {
-  return path === 'third_party' || path.startsWith('third_party/')
+  const lower = path.toLowerCase()
+  return lower === 'third_party' || lower.startsWith('third_party/')
 }
 
 function posixDirname(path) {
@@ -588,7 +595,8 @@ function validateLockfilePackage(path, label, pkg, ledger, failures) {
   }
 }
 
-function isLocalWorkspaceLink(root, lockPath, entry) {
+function isLocalWorkspaceLink(root, lockPath, entry, repoFilesLower) {
+  if (isInThirdParty(lockPath)) return false
   if (entry.link !== true || typeof entry.resolved !== 'string') return false
   const target = entry.resolved.trim()
   if (!target) return false
@@ -599,17 +607,18 @@ function isLocalWorkspaceLink(root, lockPath, entry) {
   } else if (/^[A-Za-z][A-Za-z0-9+.-]*:/u.test(target)) {
     return false
   }
-  if (isAbsolute(localTarget) || /^[A-Za-z]:/u.test(localTarget)) return false
+  if (isAbsolute(localTarget) || /^[A-Za-z]:/u.test(localTarget) || localTarget.includes('\\')) return false
   const lockDir = dirname(join(root, lockPath))
   const full = resolve(lockDir, localTarget)
-  const rel = relative(root, full).split(sep).join('/')
-  if (!rel || rel === '..' || rel.startsWith('../') || isAbsolute(rel) || isInThirdParty(rel) || rel.split('/').includes('node_modules')) {
+  const rel = relative(root, full).split(sep).join('/').replace(/\/+$/u, '')
+  if (!rel || rel === '..' || rel.startsWith('../') || isAbsolute(rel)) return false
+  if (isInThirdParty(rel) || rel.toLowerCase().split('/').includes('node_modules')) {
     return false
   }
-  return existsSync(join(full, 'package.json'))
+  return repoFilesLower.has(`${rel.toLowerCase()}/package.json`)
 }
 
-function scanPackageLock(root, path, ledger, failures) {
+function scanPackageLock(root, path, repoFilesLower, ledger, failures) {
   const names = new Set()
   let lock
   try {
@@ -623,55 +632,67 @@ function scanPackageLock(root, path, ledger, failures) {
     return names
   }
   const entries = []
-  if (lock.packages && typeof lock.packages === 'object' && !Array.isArray(lock.packages)) {
-    const marker = 'node_modules/'
-    for (const [key, entry] of Object.entries(lock.packages)) {
-      if (!key) continue
-      const index = key.lastIndexOf(marker)
-      if (index === -1) continue
-      const name = key.slice(index + marker.length)
-      if (!name) continue
-      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
-        failures.push(`${path}: npm dependency "${name}" (${key}) entry must be an object`)
-        continue
-      }
-      if (isLocalWorkspaceLink(root, path, entry)) {
-        names.add(name)
-        continue
-      }
-      const rawVersion = typeof entry.version === 'string' ? entry.version.trim() : ''
-      const rawResolved = typeof entry.resolved === 'string' ? entry.resolved.trim() : ''
-      const version = rawVersion || rawResolved
-      if (!version) {
-        failures.push(`${path}: npm dependency "${name}" (${key}) is missing both version and resolved`)
-        continue
-      }
-      names.add(name)
-      entries.push({ name, version, lockLicenses: extractLockfileLicenses(entry) })
-    }
-  }
-  if (entries.length === 0 && lock.dependencies && typeof lock.dependencies === 'object' && !Array.isArray(lock.dependencies)) {
-    const walk = (dependencies) => {
-      for (const [name, entry] of Object.entries(dependencies)) {
+  if (Object.prototype.hasOwnProperty.call(lock, 'packages') && lock.packages !== undefined) {
+    if (typeof lock.packages !== 'object' || lock.packages === null || Array.isArray(lock.packages)) {
+      failures.push(`${path}: "packages" must be a JSON object`)
+    } else {
+      const marker = 'node_modules/'
+      for (const [key, entry] of Object.entries(lock.packages)) {
+        if (!key) continue
+        const index = key.toLowerCase().lastIndexOf(marker)
+        if (index === -1) continue
+        const name = key.slice(index + marker.length)
+        if (!name) continue
         if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
-          failures.push(`${path}: npm dependency "${name}" entry must be an object`)
+          failures.push(`${path}: npm dependency "${name}" (${key}) entry must be an object`)
+          continue
+        }
+        if (isLocalWorkspaceLink(root, path, entry, repoFilesLower)) {
+          names.add(name)
           continue
         }
         const rawVersion = typeof entry.version === 'string' ? entry.version.trim() : ''
         const rawResolved = typeof entry.resolved === 'string' ? entry.resolved.trim() : ''
         const version = rawVersion || rawResolved
         if (!version) {
-          failures.push(`${path}: npm dependency "${name}" is missing both version and resolved`)
-        } else {
-          names.add(name)
-          entries.push({ name, version, lockLicenses: extractLockfileLicenses(entry) })
+          failures.push(`${path}: npm dependency "${name}" (${key}) is missing both version and resolved`)
+          continue
         }
-        if (entry.dependencies && typeof entry.dependencies === 'object' && !Array.isArray(entry.dependencies)) {
-          walk(entry.dependencies)
-        }
+        names.add(name)
+        entries.push({ name, version, lockLicenses: extractLockfileLicenses(entry) })
       }
     }
-    walk(lock.dependencies)
+  }
+  if (Object.prototype.hasOwnProperty.call(lock, 'dependencies') && lock.dependencies !== undefined) {
+    if (typeof lock.dependencies !== 'object' || lock.dependencies === null || Array.isArray(lock.dependencies)) {
+      failures.push(`${path}: "dependencies" must be a JSON object`)
+    } else {
+      const walk = (dependencies) => {
+        for (const [name, entry] of Object.entries(dependencies)) {
+          if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+            failures.push(`${path}: npm dependency "${name}" entry must be an object`)
+            continue
+          }
+          const rawVersion = typeof entry.version === 'string' ? entry.version.trim() : ''
+          const rawResolved = typeof entry.resolved === 'string' ? entry.resolved.trim() : ''
+          const version = rawVersion || rawResolved
+          if (!version) {
+            failures.push(`${path}: npm dependency "${name}" is missing both version and resolved`)
+          } else {
+            names.add(name)
+            entries.push({ name, version, lockLicenses: extractLockfileLicenses(entry) })
+          }
+          if (Object.prototype.hasOwnProperty.call(entry, 'dependencies') && entry.dependencies !== undefined) {
+            if (typeof entry.dependencies !== 'object' || entry.dependencies === null || Array.isArray(entry.dependencies)) {
+              failures.push(`${path}: npm dependency "${name}" nested "dependencies" must be a JSON object`)
+            } else {
+              walk(entry.dependencies)
+            }
+          }
+        }
+      }
+      walk(lock.dependencies)
+    }
   }
   for (const pkg of entries) {
     validateLockfilePackage(path, 'npm', pkg, ledger, failures)
@@ -679,410 +700,41 @@ function scanPackageLock(root, path, ledger, failures) {
   return names
 }
 
-function stripYamlInlineComment(raw) {
-  let inSingle = false
-  let inDouble = false
-  let escaped = false
-  for (let i = 0; i < raw.length; i++) {
-    const ch = raw[i]
-    if (inSingle) {
-      if (ch === '\'') {
-        if (raw[i + 1] === '\'') i++
-        else inSingle = false
-      }
-      continue
-    }
-    if (inDouble) {
-      if (escaped) escaped = false
-      else if (ch === '\\') escaped = true
-      else if (ch === '"') inDouble = false
-      continue
-    }
-    if (ch === '\'') inSingle = true
-    else if (ch === '"') inDouble = true
-    else if (ch === '#' && (i === 0 || /\s/u.test(raw[i - 1]))) {
-      return raw.slice(0, i).trim()
-    }
-  }
-  return raw.trim()
-}
-
-function parseYamlQuoted(str, pos) {
-  const quote = str[pos]
-  if (quote === '\'') {
-    let value = ''
-    let i = pos + 1
-    while (i < str.length) {
-      if (str[i] === '\'') {
-        if (str[i + 1] === '\'') {
-          value += '\''
-          i += 2
-          continue
-        }
-        return { ok: true, value, nextPos: i + 1 }
-      }
-      value += str[i++]
-    }
-    return { ok: false, error: 'unterminated single-quoted YAML scalar' }
-  }
-  let value = ''
-  let i = pos + 1
-  while (i < str.length) {
-    const ch = str[i]
-    if (ch === '\\') {
-      if (i + 1 >= str.length) return { ok: false, error: 'unterminated escape in double-quoted YAML scalar' }
-      const next = str[i + 1]
-      if (next === 'n') value += '\n'
-      else if (next === 't') value += '\t'
-      else if (next === 'r') value += '\r'
-      else value += next
-      i += 2
-      continue
-    }
-    if (ch === '"') return { ok: true, value, nextPos: i + 1 }
-    value += ch
-    i++
-  }
-  return { ok: false, error: 'unterminated double-quoted YAML scalar' }
-}
-
-function unquoteYamlScalar(raw) {
-  const trimmed = raw.trim()
-  if (trimmed.startsWith('\'') || trimmed.startsWith('"')) {
-    const quoted = parseYamlQuoted(trimmed, 0)
-    if (quoted.ok && quoted.nextPos === trimmed.length) return quoted.value
-  }
-  return trimmed
-}
-
-function parseYamlMappingLine(content) {
-  if (!content) return null
-  if (content[0] === '\'' || content[0] === '"') {
-    const quoted = parseYamlQuoted(content, 0)
-    if (!quoted.ok) return null
-    let i = quoted.nextPos
-    while (i < content.length && (content[i] === ' ' || content[i] === '\t')) i++
-    if (content[i] !== ':') return null
-    if (i + 1 < content.length && !/\s/u.test(content[i + 1])) return null
-    return { key: quoted.value, rest: content.slice(i + 1).trim() }
-  }
-  for (let i = 0; i < content.length; i++) {
-    if (content[i] === ':' && (i + 1 === content.length || /\s/u.test(content[i + 1]))) {
-      const key = content.slice(0, i).trim()
-      if (!key) return null
-      return { key, rest: content.slice(i + 1).trim() }
-    }
-  }
-  return null
-}
-
-function skipWs(str, pos) {
-  let i = pos
-  while (i < str.length && /\s/u.test(str[i])) i++
-  return i
-}
-
-function parseYamlFlowValue(str, startPos) {
-  const pos = skipWs(str, startPos)
-  if (pos >= str.length) return { ok: true, type: 'scalar', value: '', nextPos: pos }
-  const ch = str[pos]
-  if (ch === '\'' || ch === '"') {
-    const quoted = parseYamlQuoted(str, pos)
-    if (!quoted.ok) return quoted
-    return { ok: true, type: 'scalar', value: quoted.value, nextPos: quoted.nextPos }
-  }
-  if (ch === '[') {
-    const items = []
-    let i = skipWs(str, pos + 1)
-    if (i < str.length && str[i] === ']') return { ok: true, type: 'list', items, nextPos: i + 1 }
-    while (i < str.length) {
-      const item = parseYamlFlowValue(str, i)
-      if (!item.ok) return item
-      items.push(item)
-      i = skipWs(str, item.nextPos)
-      if (i < str.length && str[i] === ',') {
-        i = skipWs(str, i + 1)
-        if (i < str.length && str[i] === ']') return { ok: true, type: 'list', items, nextPos: i + 1 }
-        continue
-      }
-      if (i < str.length && str[i] === ']') return { ok: true, type: 'list', items, nextPos: i + 1 }
-      return { ok: false, error: 'expected "," or "]" in YAML flow sequence' }
-    }
-    return { ok: false, error: 'unterminated YAML flow sequence' }
-  }
-  if (ch === '{') {
-    const entries = []
-    let i = skipWs(str, pos + 1)
-    if (i < str.length && str[i] === '}') return { ok: true, type: 'map', entries, nextPos: i + 1 }
-    while (i < str.length) {
-      let key
-      if (str[i] === '\'' || str[i] === '"') {
-        const quoted = parseYamlQuoted(str, i)
-        if (!quoted.ok) return quoted
-        key = quoted.value
-        i = skipWs(str, quoted.nextPos)
-      } else {
-        const keyStart = i
-        while (i < str.length && str[i] !== ',' && str[i] !== '}') {
-          if (str[i] === ':' && (i + 1 === str.length || /[\s,}\]{['"]/u.test(str[i + 1]))) break
-          i++
-        }
-        key = str.slice(keyStart, i).trim()
-      }
-      if (!key || i >= str.length || str[i] !== ':') {
-        return { ok: false, error: 'expected "key: value" in YAML flow mapping' }
-      }
-      i = skipWs(str, i + 1)
-      let val
-      if (i < str.length && (str[i] === ',' || str[i] === '}')) {
-        val = { ok: true, type: 'scalar', value: '', nextPos: i }
-      } else {
-        val = parseYamlFlowValue(str, i)
-        if (!val.ok) return val
-      }
-      entries.push([key, val])
-      i = skipWs(str, val.nextPos)
-      if (i < str.length && str[i] === ',') {
-        i = skipWs(str, i + 1)
-        if (i < str.length && str[i] === '}') return { ok: true, type: 'map', entries, nextPos: i + 1 }
-        continue
-      }
-      if (i < str.length && str[i] === '}') return { ok: true, type: 'map', entries, nextPos: i + 1 }
-      return { ok: false, error: 'expected "," or "}" in YAML flow mapping' }
-    }
-    return { ok: false, error: 'unterminated YAML flow mapping' }
-  }
-  let i = pos
-  while (i < str.length && str[i] !== ',' && str[i] !== '}' && str[i] !== ']') i++
-  return { ok: true, type: 'scalar', value: str.slice(pos, i).trim(), nextPos: i }
-}
-
-function yamlFlowNodeToLicenseValue(node) {
-  if (node.type === 'scalar') return node.value
-  if (node.type === 'map') {
-    const typeEntry = node.entries.find(([k]) => k === 'type')
-    if (typeEntry && typeEntry[1].type === 'scalar') return { type: typeEntry[1].value }
-  }
-  return null
-}
-
-function collectYamlFlowLicenseField(target, key, val) {
-  if (key === 'license') {
-    if (val.type === 'scalar') {
-      target.declarations.push({ expr: val.value })
-    } else if (val.type === 'map') {
-      const converted = yamlFlowNodeToLicenseValue(val)
-      if (converted && typeof converted.type === 'string') target.declarations.push({ expr: converted.type })
-      else target.invalids.push('license field must be a string')
-    } else {
-      target.invalids.push('license field must be a string')
-    }
-  } else if (key === 'licenses') {
-    if (val.type === 'scalar') {
-      target.declarations.push({ expr: val.value })
-    } else if (val.type === 'list') {
-      appendLicenseList(target, val.items.map(yamlFlowNodeToLicenseValue), 'licenses list')
-    } else {
-      target.invalids.push('licenses field must be a string or list')
-    }
-  }
-}
-
-function parsePnpmPackageKey(rawKey) {
-  let key = rawKey.trim()
-  if (key.startsWith('/')) key = key.slice(1)
-  const paren = key.indexOf('(')
-  if (paren !== -1) key = key.slice(0, paren)
-  let at = -1
-  if (key.startsWith('@')) {
-    const slash = key.indexOf('/')
-    if (slash !== -1) at = key.indexOf('@', slash + 1)
-  } else {
-    at = key.indexOf('@')
-  }
-  if (at > 0 && at + 1 < key.length) return { name: key.slice(0, at), version: key.slice(at + 1) }
-  const parts = key.split('/')
-  if (parts.length >= 2) {
-    const version = parts.pop()
-    const name = parts.join('/')
-    if (/^\d/u.test(version) && name) return { name, version }
-  }
-  return null
-}
-
-function scanPnpmLock(root, path, ledger, failures) {
-  const names = new Set()
-  const text = readFileSync(join(root, path), 'utf8')
-  const entries = []
-  let inPackages = false
-  let baseIndent = null
-  let current = null
-  let propIndent = null
-  let licensesBlockIndent = null
-  let activeLicensesList = null
-
-  const flushActiveLicensesList = () => {
-    if (!current || activeLicensesList === null) return
-    appendLicenseList(current.lockLicenses, activeLicensesList, 'licenses list')
-    activeLicensesList = null
-    licensesBlockIndent = null
-  }
-
-  const finishCurrent = () => {
-    if (!current) return
-    flushActiveLicensesList()
-    names.add(current.name)
-    entries.push({ name: current.name, version: current.version, lockLicenses: current.lockLicenses })
-    current = null
-    propIndent = null
-  }
-
-  for (const line of text.split(/\r?\n/u)) {
-    if (line.trim() === '' || line.trim().startsWith('#')) continue
-
-    if (/^packages:\s*(?:#.*)?$/u.test(line)) {
-      finishCurrent()
-      inPackages = true
-      baseIndent = null
-      continue
-    }
-    const inlinePackagesMatch = /^packages:\s*(.+)$/u.exec(line)
-    if (inlinePackagesMatch) {
-      finishCurrent()
-      inPackages = false
-      const rest = stripYamlInlineComment(inlinePackagesMatch[1])
-      if (rest !== '{}') {
-        failures.push(`${path}: unsupported inline packages mapping in pnpm-lock.yaml`)
-      }
-      continue
-    }
-    if (!inPackages) continue
-    if (/^[^\s]/u.test(line)) {
-      finishCurrent()
-      inPackages = false
-      continue
-    }
-
-    const indentMatch = /^(\s+)/u.exec(line)
-    const indent = indentMatch ? indentMatch[1].length : 0
-    if (baseIndent === null) baseIndent = indent
-
-    if (indent < baseIndent) {
-      finishCurrent()
-      failures.push(`${path}: unexpected indentation in pnpm packages section: ${JSON.stringify(line.trim())}`)
-      continue
-    }
-
-    if (indent === baseIndent) {
-      finishCurrent()
-      const mapped = parseYamlMappingLine(line.slice(indent))
-      if (!mapped) {
-        failures.push(`${path}: unrecognized pnpm package entry ${JSON.stringify(line.trim())}`)
-        continue
-      }
-      const parsed = parsePnpmPackageKey(mapped.key)
-      if (!parsed) {
-        failures.push(`${path}: unrecognized pnpm package key ${JSON.stringify(mapped.key)}`)
-        continue
-      }
-      const lockLicenses = { declarations: [], invalids: [] }
-      const rest = stripYamlInlineComment(mapped.rest)
-      if (rest !== '') {
-        if (!rest.startsWith('{')) {
-          failures.push(`${path}: unsupported inline value for pnpm package ${JSON.stringify(mapped.key)}: ${JSON.stringify(rest)}`)
-        } else {
-          const flow = parseYamlFlowValue(rest, 0)
-          if (!flow.ok || flow.type !== 'map' || skipWs(rest, flow.nextPos) !== rest.length) {
-            failures.push(`${path}: invalid inline flow mapping for pnpm package ${JSON.stringify(mapped.key)}: ${flow.ok ? 'trailing characters' : flow.error}`)
-          } else {
-            for (const [k, v] of flow.entries) {
-              collectYamlFlowLicenseField(lockLicenses, k, v)
-            }
-          }
-        }
-      }
-      current = { ...parsed, lockLicenses }
-      propIndent = null
-      continue
-    }
-
-    if (!current) continue
-
-    if (licensesBlockIndent !== null) {
-      const isSameIndentItem = indent === licensesBlockIndent && /^\s+-(?:\s|$)/u.test(line)
-      if (indent > licensesBlockIndent || isSameIndentItem) {
-        const itemMatch = /^\s+-(?:\s+(.*)|\s*)$/u.exec(line)
-        if (itemMatch) {
-          const cleanedItem = stripYamlInlineComment(itemMatch[1] ?? '')
-          const typeMatch = /^type\s*:\s*(.*)$/u.exec(cleanedItem)
-          if (typeMatch) activeLicensesList.push({ type: unquoteYamlScalar(typeMatch[1]) })
-          else activeLicensesList.push(unquoteYamlScalar(cleanedItem))
-        }
-        continue
-      }
-      flushActiveLicensesList()
-    }
-
-    if (propIndent === null) propIndent = indent
-    if (indent === propIndent) {
-      const prop = parseYamlMappingLine(line.slice(indent))
-      if (prop && (prop.key === 'license' || prop.key === 'licenses')) {
-        const value = stripYamlInlineComment(prop.rest)
-        if (prop.key === 'license') {
-          current.lockLicenses.declarations.push({ expr: unquoteYamlScalar(value) })
-        } else if (value === '') {
-          activeLicensesList = []
-          licensesBlockIndent = indent
-        } else if (value.startsWith('[')) {
-          const flow = parseYamlFlowValue(value, 0)
-          if (!flow.ok || flow.type !== 'list' || skipWs(value, flow.nextPos) !== value.length) {
-            current.lockLicenses.invalids.push(`invalid licenses list: ${flow.ok ? 'trailing characters' : flow.error}`)
-          } else {
-            appendLicenseList(current.lockLicenses, flow.items.map(yamlFlowNodeToLicenseValue), 'licenses list')
-          }
-        } else {
-          current.lockLicenses.declarations.push({ expr: unquoteYamlScalar(value) })
-        }
-      }
-    }
-  }
-  finishCurrent()
-
-  for (const pkg of entries) {
-    validateLockfilePackage(path, 'pnpm', pkg, ledger, failures)
-  }
-  return names
-}
-
 function checkNpmDependencies(root, files, ledger, failures) {
+  const repoFilesLower = new Set(files.map(file => file.toLowerCase()))
+
   for (const path of files) {
     const name = basename(path).toLowerCase()
     if (UNSUPPORTED_LOCKFILES.has(name)) {
-      failures.push(`${path}: unsupported lockfile "${name}" is not allowed; use package-lock.json or pnpm-lock.yaml`)
+      failures.push(`${path}: unsupported lockfile "${name}" is not allowed; use standard JSON package-lock.json`)
     }
   }
 
   const lockPackagesByFile = new Map()
   for (const path of files) {
-    if (isInThirdParty(path)) continue
-    const name = basename(path).toLowerCase()
-    if (name === 'package-lock.json') {
-      lockPackagesByFile.set(path, scanPackageLock(root, path, ledger, failures))
-    } else if (name === 'pnpm-lock.yaml') {
-      lockPackagesByFile.set(path, scanPnpmLock(root, path, ledger, failures))
+    if (basename(path).toLowerCase() === 'package-lock.json') {
+      lockPackagesByFile.set(path, scanPackageLock(root, path, repoFilesLower, ledger, failures))
     }
   }
 
   const depFields = ['dependencies', 'devDependencies', 'optionalDependencies', 'peerDependencies']
   for (const path of files) {
-    if (isInThirdParty(path) || basename(path).toLowerCase() !== 'package.json') continue
+    if (basename(path).toLowerCase() !== 'package.json') continue
     let manifest
     try {
       manifest = JSON.parse(readFileSync(join(root, path), 'utf8'))
-    } catch {
+    } catch (error) {
+      if (isInThirdParty(path)) {
+        failures.push(`${path}: invalid JSON: ${error.message}`)
+      }
       continue
     }
-    if (typeof manifest !== 'object' || manifest === null || Array.isArray(manifest)) continue
+    if (typeof manifest !== 'object' || manifest === null || Array.isArray(manifest)) {
+      if (isInThirdParty(path)) {
+        failures.push(`${path}: must be a JSON object`)
+      }
+      continue
+    }
 
     const declared = new Set()
     for (const field of depFields) {
@@ -1101,13 +753,13 @@ function checkNpmDependencies(root, files, ledger, failures) {
     const dir = posixDirname(path)
     const candidateKeys = new Set([
       (dir ? `${dir}/package-lock.json` : 'package-lock.json').toLowerCase(),
-      (dir ? `${dir}/pnpm-lock.yaml` : 'pnpm-lock.yaml').toLowerCase(),
-      'package-lock.json',
-      'pnpm-lock.yaml',
     ])
+    if (!isInThirdParty(path)) {
+      candidateKeys.add('package-lock.json')
+    }
     const companionLocks = [...lockPackagesByFile.keys()].filter(lockPath => candidateKeys.has(lockPath.toLowerCase()))
     if (companionLocks.length === 0) {
-      failures.push(`${path}: declares npm dependencies (${[...declared].sort().join(', ')}) without a companion package-lock.json or pnpm-lock.yaml`)
+      failures.push(`${path}: declares npm dependencies (${[...declared].sort().join(', ')}) without a companion package-lock.json`)
       continue
     }
 
@@ -1207,7 +859,10 @@ function checkCmakeDependencies(root, files, ledger, failures) {
 function checkThirdParty(files, ledger, failures) {
   const directories = new Set()
   for (const path of files) {
-    if (!path.startsWith('third_party/')) continue
+    if (!path.toLowerCase().startsWith('third_party/')) continue
+    if (!path.startsWith('third_party/')) {
+      failures.push(`${path}: third_party directory must use lowercase "third_party/"`)
+    }
     const rest = path.slice('third_party/'.length)
     const slash = rest.indexOf('/')
     if (slash === -1) {

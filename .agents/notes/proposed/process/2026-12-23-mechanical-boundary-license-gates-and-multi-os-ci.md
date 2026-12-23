@@ -12,7 +12,7 @@ Lighthop 在同一仓内并行维护 Go 控制服务端、Go 独立中继节点�
 
 - **Go 模块与双向依赖隔离**：强制全仓仅保留单一根 `go.mod`（禁止嵌套 `go.mod` 与 `go.work`），解析并校验主模块路径为 `github.com/hewenyu/lighthop`，再以解析结果调用 `go list -mod=readonly -deps -test` 校验 `Server`、`Relay` 双向互不引用且 `internal/wire` 不依赖二者。
 - **零业务 Rust 与 NSH 清单约束**：拦截任意 `.rs`、`Cargo.toml`、`Cargo.lock`，并扫描全仓所有 `nsh.json`（含 `third_party/`，文件名大小写不敏感），禁止 `rust`、`root` 与会触发构建警告的 `license` 字段。
-- **自有与第三方许可证台账**：根 `LICENSE` 必须存在且仅有唯一一行精确的 `SPDX-License-Identifier: LicenseRef-MITNC-1.0`；非 `third_party/` 的 `package.json` 必须声明 `LicenseRef-MITNC-1.0`。所有 Go、npm/pnpm、CMake（剥离注释后扫描 `FetchContent_Declare` / `ExternalProject_Add`）与 `third_party/<name>/` 依赖（禁止 `third_party/` 根目录下放裸源码文件）必须在 [dependency-licenses.json](../../../../scripts/governance/dependency-licenses.json) 以精确 `ecosystem` 登记，经严格 SPDX 表达式语法解析、copyleft 黑名单（`GPL`/`AGPL`/`LGPL`/`SSPL`/`MPL`）与台账 `allowed_spdx` 白名单校验。含依赖的 `package.json` 必须配有 `package-lock.json` 或 `pnpm-lock.yaml`（禁止 `yarn.lock`/`bun.lock`/`bun.lockb`），锁文件自带的 `license`/`licenses` 须与台账一致。
+- **自有与第三方许可证台账**：根 `LICENSE` 必须存在且仅有唯一一行精确的 `SPDX-License-Identifier: LicenseRef-MITNC-1.0`；非 `third_party/` 的 `package.json` 必须声明 `LicenseRef-MITNC-1.0`（`third_party/` 仅豁免自有许可证声明，不豁免依赖与锁文件扫描）。所有 Go、npm、CMake（剥离注释后扫描 `FetchContent_Declare` / `ExternalProject_Add`）与 `third_party/<name>/` 依赖（禁止 `third_party/` 根目录下放裸源码文件）必须在 [dependency-licenses.json](../../../../scripts/governance/dependency-licenses.json) 以精确 `ecosystem` 登记，经严格 SPDX 表达式语法解析、copyleft 黑名单（`GPL`/`AGPL`/`LGPL`/`SSPL`/`MPL`）与台账 `allowed_spdx` 白名单校验。JS 锁文件仅接受可由 `JSON.parse` 严格无歧义解析的标准 `package-lock.json`（同时全量扫描 `packages` 与递归 `dependencies` 双表，本地工作区软链须命中仓库已枚举常规文件且不在 `third_party/` 或 `node_modules/` 下），拒绝 `pnpm-lock.yaml`、`pnpm-workspace.yaml`、`yarn.lock`、`bun.lock`、`bun.lockb`，且锁文件自带的 `license`/`licenses` 须与台账一致。
 - **三平台 CI 与门禁拆分**：[.github/workflows/ci.yml](../../../../.github/workflows/ci.yml) 在 `ubuntu-latest`、`macos-latest`、`windows-latest` 全量运行治理脚本、门禁自测、Go 构建测试、C++20 CMake/CTest 与 NSH 检查测试构建；需要比较基线的文档预算与笔记冻结检查独立放在 [.github/workflows/governance.yml](../../../../.github/workflows/governance.yml)。
 
 ## Alternatives considered
@@ -20,6 +20,7 @@ Lighthop 在同一仓内并行维护 Go 控制服务端、Go 独立中继节点�
 - **仅依靠代码评审清单与文档约束。** Rejected: 跨语言依赖泄漏、锁文件字段篡改与平台编译差异难以肉眼发现，随贡献者和 Agent 并发增加必然退化。
 - **引入重型第三方许可证扫描平台（如 FOSSA、REUSE、cargo-deny 或专用 npm 工具链）。** Rejected: 在仓库初始化阶段引入额外工具链或外部服务会增加三平台 CI 环境复杂度与自身依赖面；零依赖 Node 脚本可读可测，且直接覆盖仓库特有的 Go 双向隔离与零 Rust 规则。
 - **仅为 `Server`、`Relay`、`Wire` 拆分多个子 `go.mod` 靠模块边界隔离。** Rejected: 多模块仓需要 `replace` 或 `go.work` 联调，反而增加本地版本漂移与误用 `go.work` 绕过隔离的风险；单一根 `go.mod` 配合 `go list -deps -test` 门禁更简洁且无替换配置负担。
+- **零依赖手写 YAML 解析以兼容 `pnpm-lock.yaml`。** Rejected: 手写解析无法完整覆盖 YAML 1.2 语法（如引号键、跨行 flow mapping 与续行标量）而留下绕过面，且本仓纯 TSX NSH 与治理脚本均为零 npm 依赖；强制仅接受标准 JSON `package-lock.json` 并由 `JSON.parse` 解析可彻底消除非确定性解析歧义。
 - **只在 Linux 单平台运行 CI。** Rejected: C++20 编译器（MSVC 与 Clang/GCC）、Windows 多配置 CMake 生成器与 NSH CLI 在不同操作系统上存在真实行为差异，单平台 CI 会漏掉跨平台回归。
 
 ## Acceptance criteria
@@ -30,5 +31,5 @@ Lighthop 在同一仓内并行维护 Go 控制服务端、Go 独立中继节点�
 
 ## Risks
 
-- `pnpm-lock.yaml` 与 CMake 的轻量正则/状态机解析器覆盖主流格式，但若未来引入极端语法（如复杂 YAML 锚点或动态变量拼装的 `FetchContent_Declare`），需随实际依赖接入同步扩展解析与测试。
+- CMake 的轻量正则/状态机解析器覆盖主流格式，但若未来引入极端语法（如动态变量拼装的 `FetchContent_Declare`），需随实际依赖接入同步扩展解析与测试。
 - CI 中 NSH CLI 固定下载 `v0.6.1`，升级 NSH 版本时需同步更新 `docs/development.md` 与 `.github/workflows/ci.yml`，避免本地与 CI 工具版本漂移。
