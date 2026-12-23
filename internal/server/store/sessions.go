@@ -58,7 +58,7 @@ func (s *Store) CreateSessionForActiveUser(
 
 	checkQuery := "SELECT auth_version, disabled_at_ms FROM users WHERE id = $1"
 	if s.driver == DriverPostgres {
-		checkQuery += " FOR KEY SHARE"
+		checkQuery += " FOR SHARE"
 	}
 	var currentAuthVersion int64
 	var disabledAt sql.NullInt64
@@ -140,19 +140,50 @@ func (s *Store) RevokeSessionFamilyByAccessHash(ctx context.Context, accessHash 
 		_ = tx.Rollback()
 	}()
 
-	const lookupSQL = `SELECT s.family_id, s.user_id, u.auth_version
-	FROM auth_sessions s
-	JOIN users u ON u.id = s.user_id
-	WHERE s.access_hash = $1
-	  AND s.rotated_at_ms IS NULL
-	  AND s.revoked_at_ms IS NULL
-	  AND s.access_expires_at_ms > $2
-	  AND u.disabled_at_ms IS NULL
-	  AND s.user_auth_version = u.auth_version`
-
-	if err := tx.QueryRowContext(ctx, lookupSQL, accessHash, nowMs).Scan(&familyID, &userID, &authVersion); err != nil {
+	if err := tx.QueryRowContext(ctx,
+		"SELECT user_id, family_id FROM auth_sessions WHERE access_hash = $1",
+		accessHash,
+	).Scan(&userID, &familyID); err != nil {
 		return "", "", 0, MapError(err)
 	}
+
+	userQuery := "SELECT auth_version, disabled_at_ms FROM users WHERE id = $1"
+	if s.driver == DriverPostgres {
+		userQuery += " FOR SHARE"
+	}
+	var disabledAt sql.NullInt64
+	if err := tx.QueryRowContext(ctx, userQuery, userID).Scan(&authVersion, &disabledAt); err != nil {
+		return "", "", 0, MapError(err)
+	}
+
+	if s.driver == DriverPostgres {
+		if _, err := tx.ExecContext(ctx,
+			"SELECT pg_advisory_xact_lock(hashtext('lighthop_session_family'), hashtext($1))",
+			familyID,
+		); err != nil {
+			return "", "", 0, MapError(err)
+		}
+	}
+
+	var (
+		sessionAuthVersion int64
+		accessExpiresAtMs  int64
+		rotatedAt          sql.NullInt64
+		revokedAt          sql.NullInt64
+	)
+	if err := tx.QueryRowContext(ctx,
+		`SELECT user_auth_version, access_expires_at_ms, rotated_at_ms, revoked_at_ms
+		FROM auth_sessions
+		WHERE access_hash = $1`,
+		accessHash,
+	).Scan(&sessionAuthVersion, &accessExpiresAtMs, &rotatedAt, &revokedAt); err != nil {
+		return "", "", 0, MapError(err)
+	}
+
+	if disabledAt.Valid || rotatedAt.Valid || revokedAt.Valid || accessExpiresAtMs <= nowMs || sessionAuthVersion != authVersion {
+		return "", "", 0, ErrNotFound
+	}
+
 	if _, err := tx.ExecContext(ctx,
 		"UPDATE auth_sessions SET revoked_at_ms = $1 WHERE family_id = $2 AND revoked_at_ms IS NULL",
 		nowMs, familyID,
@@ -186,39 +217,63 @@ func (s *Store) RotateRefreshToken(
 		_ = tx.Rollback()
 	}()
 
-	selectSQL := `SELECT
-		s.id, s.user_id, s.family_id, s.user_auth_version,
-		s.refresh_expires_at_ms, s.rotated_at_ms, s.revoked_at_ms,
-		u.id, u.username, u.password_phc, u.auth_version, u.created_at_ms, u.updated_at_ms, u.disabled_at_ms
-	FROM auth_sessions s
-	JOIN users u ON u.id = s.user_id
-	WHERE s.refresh_hash = $1`
-	if s.driver == DriverPostgres {
-		selectSQL += " FOR UPDATE OF s"
+	var (
+		userID   string
+		familyID string
+	)
+	if err := tx.QueryRowContext(ctx,
+		"SELECT user_id, family_id FROM auth_sessions WHERE refresh_hash = $1",
+		oldRefreshHash,
+	).Scan(&userID, &familyID); err != nil {
+		return RotateResult{}, MapError(err)
 	}
 
+	userQuery := `SELECT id, username, password_phc, auth_version, created_at_ms, updated_at_ms, disabled_at_ms
+		FROM users WHERE id = $1`
+	if s.driver == DriverPostgres {
+		userQuery += " FOR SHARE"
+	}
 	var (
-		sessionID          string
-		userID             string
-		familyID           string
-		sessionAuthVersion int64
-		refreshExpiresAtMs int64
-		rotatedAt          sql.NullInt64
-		revokedAt          sql.NullInt64
-		user               User
-		disabledAt         sql.NullInt64
+		user       User
+		disabledAt sql.NullInt64
 	)
-	err = tx.QueryRowContext(ctx, selectSQL, oldRefreshHash).Scan(
-		&sessionID, &userID, &familyID, &sessionAuthVersion,
-		&refreshExpiresAtMs, &rotatedAt, &revokedAt,
+	if err := tx.QueryRowContext(ctx, userQuery, userID).Scan(
 		&user.ID, &user.Username, &user.PasswordPHC, &user.AuthVersion, &user.CreatedAtMs, &user.UpdatedAtMs, &disabledAt,
-	)
-	if err != nil {
+	); err != nil {
 		return RotateResult{}, MapError(err)
 	}
 	if disabledAt.Valid {
 		v := disabledAt.Int64
 		user.DisabledAtMs = &v
+	}
+
+	if s.driver == DriverPostgres {
+		if _, err := tx.ExecContext(ctx,
+			"SELECT pg_advisory_xact_lock(hashtext('lighthop_session_family'), hashtext($1))",
+			familyID,
+		); err != nil {
+			return RotateResult{}, MapError(err)
+		}
+	}
+
+	var (
+		sessionID          string
+		sessionAuthVersion int64
+		refreshExpiresAtMs int64
+		rotatedAt          sql.NullInt64
+		revokedAt          sql.NullInt64
+	)
+	if err := tx.QueryRowContext(ctx,
+		`SELECT id, user_auth_version, refresh_expires_at_ms, rotated_at_ms, revoked_at_ms
+		FROM auth_sessions
+		WHERE refresh_hash = $1`,
+		oldRefreshHash,
+	).Scan(&sessionID, &sessionAuthVersion, &refreshExpiresAtMs, &rotatedAt, &revokedAt); err != nil {
+		return RotateResult{}, MapError(err)
+	}
+
+	if revokedAt.Valid || disabledAt.Valid || sessionAuthVersion != user.AuthVersion {
+		return RotateResult{}, ErrNotFound
 	}
 
 	if rotatedAt.Valid {
@@ -239,7 +294,7 @@ func (s *Store) RotateRefreshToken(
 		}, ErrTokenReplayed
 	}
 
-	if revokedAt.Valid || refreshExpiresAtMs <= nowMs || disabledAt.Valid || sessionAuthVersion != user.AuthVersion {
+	if refreshExpiresAtMs <= nowMs {
 		return RotateResult{}, ErrNotFound
 	}
 

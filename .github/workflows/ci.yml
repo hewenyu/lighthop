@@ -66,7 +66,7 @@ jobs:
             $candidates = @()
             if ($env:PGBIN) { $candidates += $env:PGBIN }
             if ($env:PGROOT) { $candidates += (Join-Path $env:PGROOT "bin") }
-            $candidates += (Get-ChildItem -Path "C:\Program Files\PostgreSQL\*\bin" -Directory -ErrorAction SilentlyContinue | Sort-Object Name -Descending | ForEach-Object { $_.FullName })
+            $candidates += (Get-ChildItem -Path "C:\Program Files\PostgreSQL\*\bin" -Directory -ErrorAction SilentlyContinue | Sort-Object FullName -Descending | ForEach-Object { $_.FullName })
             foreach ($dir in $candidates) {
               if ((Test-Path (Join-Path $dir "initdb.exe")) -and (Test-Path (Join-Path $dir "pg_ctl.exe"))) {
                 return $dir

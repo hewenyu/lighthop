@@ -29,6 +29,7 @@ type RateLimiterConfig struct {
 type rateLimitEntry struct {
 	key      string
 	failures []time.Time
+	inFlight int
 }
 
 type rateLimitShard struct {
@@ -138,71 +139,36 @@ func (rl *LoginRateLimiter) shardFor(key string) *rateLimitShard {
 	return &rl.shards[h.Sum32()%rateLimitShardCount]
 }
 
-func (rl *LoginRateLimiter) Allow(clientKey, normalizedUsername string, now time.Time) (bool, int) {
+func (rl *LoginRateLimiter) Reserve(clientKey, normalizedUsername string, now time.Time) (bool, int) {
 	ipKey := "ip:" + clientKey
 	pairKey := "ipuser:" + clientKey + "\x00" + normalizedUsername
 
-	ipOK, ipRetry := rl.checkKey(ipKey, now)
-	pairOK, pairRetry := rl.checkKey(pairKey, now)
-	if ipOK && pairOK {
-		return true, 0
+	if ok, retry := rl.reserveKey(ipKey, now); !ok {
+		return false, retry
 	}
-	retry := ipRetry
-	if pairRetry > retry {
-		retry = pairRetry
+	if ok, retry := rl.reserveKey(pairKey, now); !ok {
+		rl.releaseKey(ipKey, false)
+		return false, retry
 	}
-	if retry < 1 {
-		retry = 1
-	}
-	return false, retry
+	return true, 0
 }
 
-func (rl *LoginRateLimiter) RecordFailure(clientKey, normalizedUsername string, now time.Time) {
-	rl.recordKey("ip:"+clientKey, now)
-	rl.recordKey("ipuser:"+clientKey+"\x00"+normalizedUsername, now)
+func (rl *LoginRateLimiter) CommitFailure(clientKey, normalizedUsername string, now time.Time) {
+	rl.commitFailureKey("ip:"+clientKey, now)
+	rl.commitFailureKey("ipuser:"+clientKey+"\x00"+normalizedUsername, now)
 }
 
-func (rl *LoginRateLimiter) ResetUser(clientKey, normalizedUsername string) {
-	key := "ipuser:" + clientKey + "\x00" + normalizedUsername
-	shard := rl.shardFor(key)
-	shard.mu.Lock()
-	defer shard.mu.Unlock()
-	if elem, ok := shard.entries[key]; ok {
-		shard.lru.Remove(elem)
-		delete(shard.entries, key)
-	}
+func (rl *LoginRateLimiter) ReleaseSuccess(clientKey, normalizedUsername string) {
+	rl.releaseKey("ip:"+clientKey, false)
+	rl.releaseKey("ipuser:"+clientKey+"\x00"+normalizedUsername, true)
 }
 
-func (rl *LoginRateLimiter) checkKey(key string, now time.Time) (bool, int) {
-	shard := rl.shardFor(key)
-	shard.mu.Lock()
-	defer shard.mu.Unlock()
-
-	elem, ok := shard.entries[key]
-	if !ok {
-		return true, 0
-	}
-	entry := elem.Value.(*rateLimitEntry)
-	cutoff := now.Add(-rl.window)
-	entry.failures = pruneOld(entry.failures, cutoff)
-	if len(entry.failures) == 0 {
-		shard.lru.Remove(elem)
-		delete(shard.entries, key)
-		return true, 0
-	}
-	shard.lru.MoveToFront(elem)
-	if len(entry.failures) < rl.maxFailures {
-		return true, 0
-	}
-	remaining := entry.failures[0].Add(rl.window).Sub(now)
-	seconds := int(math.Ceil(remaining.Seconds()))
-	if seconds < 1 {
-		seconds = 1
-	}
-	return false, seconds
+func (rl *LoginRateLimiter) Release(clientKey, normalizedUsername string) {
+	rl.releaseKey("ip:"+clientKey, false)
+	rl.releaseKey("ipuser:"+clientKey+"\x00"+normalizedUsername, false)
 }
 
-func (rl *LoginRateLimiter) recordKey(key string, now time.Time) {
+func (rl *LoginRateLimiter) reserveKey(key string, now time.Time) (bool, int) {
 	shard := rl.shardFor(key)
 	shard.mu.Lock()
 	defer shard.mu.Unlock()
@@ -210,23 +176,96 @@ func (rl *LoginRateLimiter) recordKey(key string, now time.Time) {
 	cutoff := now.Add(-rl.window)
 	if elem, ok := shard.entries[key]; ok {
 		entry := elem.Value.(*rateLimitEntry)
+		entry.failures = pruneOld(entry.failures, cutoff)
+		if len(entry.failures)+entry.inFlight >= rl.maxFailures {
+			shard.lru.MoveToFront(elem)
+			if len(entry.failures) > 0 {
+				remaining := entry.failures[0].Add(rl.window).Sub(now)
+				seconds := int(math.Ceil(remaining.Seconds()))
+				if seconds < 1 {
+					seconds = 1
+				}
+				return false, seconds
+			}
+			return false, 1
+		}
+		entry.inFlight++
+		shard.lru.MoveToFront(elem)
+		return true, 0
+	}
+
+	evictIfFull(shard)
+	entry := &rateLimitEntry{
+		key:      key,
+		inFlight: 1,
+	}
+	elem := shard.lru.PushFront(entry)
+	shard.entries[key] = elem
+	return true, 0
+}
+
+func (rl *LoginRateLimiter) commitFailureKey(key string, now time.Time) {
+	shard := rl.shardFor(key)
+	shard.mu.Lock()
+	defer shard.mu.Unlock()
+
+	cutoff := now.Add(-rl.window)
+	if elem, ok := shard.entries[key]; ok {
+		entry := elem.Value.(*rateLimitEntry)
+		if entry.inFlight > 0 {
+			entry.inFlight--
+		}
 		entry.failures = append(pruneOld(entry.failures, cutoff), now)
 		shard.lru.MoveToFront(elem)
 		return
 	}
-	if shard.lru.Len() >= shard.maxSize {
-		if tail := shard.lru.Back(); tail != nil {
-			evicted := tail.Value.(*rateLimitEntry)
-			delete(shard.entries, evicted.key)
-			shard.lru.Remove(tail)
-		}
-	}
+	evictIfFull(shard)
 	entry := &rateLimitEntry{
 		key:      key,
 		failures: []time.Time{now},
 	}
 	elem := shard.lru.PushFront(entry)
 	shard.entries[key] = elem
+}
+
+func (rl *LoginRateLimiter) releaseKey(key string, clearFailures bool) {
+	shard := rl.shardFor(key)
+	shard.mu.Lock()
+	defer shard.mu.Unlock()
+
+	elem, ok := shard.entries[key]
+	if !ok {
+		return
+	}
+	entry := elem.Value.(*rateLimitEntry)
+	if entry.inFlight > 0 {
+		entry.inFlight--
+	}
+	if clearFailures {
+		entry.failures = entry.failures[:0]
+	}
+	if len(entry.failures) == 0 && entry.inFlight == 0 {
+		shard.lru.Remove(elem)
+		delete(shard.entries, key)
+	}
+}
+
+func evictIfFull(shard *rateLimitShard) {
+	if shard.lru.Len() < shard.maxSize {
+		return
+	}
+	victim := shard.lru.Back()
+	for cur := shard.lru.Back(); cur != nil; cur = cur.Prev() {
+		if cur.Value.(*rateLimitEntry).inFlight == 0 {
+			victim = cur
+			break
+		}
+	}
+	if victim != nil {
+		evicted := victim.Value.(*rateLimitEntry)
+		delete(shard.entries, evicted.key)
+		shard.lru.Remove(victim)
+	}
 }
 
 func pruneOld(timestamps []time.Time, cutoff time.Time) []time.Time {

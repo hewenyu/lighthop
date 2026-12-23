@@ -79,12 +79,15 @@ func TestSQLiteURIAndPragmas(t *testing.T) {
 		t.Fatal("expected raw file: URI to be rejected")
 	}
 
-	specialPath := filepath.Join(t.TempDir(), "db#1?%test.db")
+	specialPath := filepath.Join(t.TempDir(), "db #1%test.db")
 	st, err := store.Open(context.Background(), store.Config{Driver: store.DriverSQLite, Path: specialPath})
 	if err != nil {
 		t.Fatalf("open sqlite with special characters in filename: %v", err)
 	}
 	defer func() { _ = st.Close() }()
+	if _, err := os.Stat(specialPath); err != nil {
+		t.Fatalf("expected sqlite file at %q: %v", specialPath, err)
+	}
 
 	var fk int
 	if err := st.DB().QueryRow("PRAGMA foreign_keys").Scan(&fk); err != nil || fk != 1 {
@@ -195,6 +198,358 @@ func TestConcurrentCreateUserConflict(t *testing.T) {
 
 		if created.Load() != 1 || conflicts.Load() != workers-1 || unexpected.Load() != 0 {
 			t.Fatalf("created=%d conflicts=%d unexpected=%d, want 1/%d/0", created.Load(), conflicts.Load(), unexpected.Load(), workers-1)
+		}
+	})
+}
+
+func TestBuildSQLiteURIEscaping(t *testing.T) {
+	cases := []struct {
+		name       string
+		input      string
+		wantPrefix string
+	}{
+		{
+			name:       "special characters",
+			input:      "/tmp/dir with space/db #1?%test.db",
+			wantPrefix: "file:/tmp/dir with space/db %231%3F%25test.db?",
+		},
+		{
+			name:       "windows drive path",
+			input:      `C:\dir\a #1?%b.db`,
+			wantPrefix: "file:C:/dir/a %231%3F%25b.db?",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := store.BuildSQLiteURI(tc.input)
+			if err != nil {
+				t.Fatalf("BuildSQLiteURI(%q): %v", tc.input, err)
+			}
+			if !strings.HasPrefix(got, tc.wantPrefix) {
+				t.Fatalf("BuildSQLiteURI(%q) = %q, want prefix %q", tc.input, got, tc.wantPrefix)
+			}
+			for _, pragma := range []string{"_pragma=busy_timeout(5000)", "_pragma=foreign_keys(ON)", "_pragma=journal_mode(WAL)", "_txlock=immediate"} {
+				if !strings.Contains(got, pragma) {
+					t.Fatalf("BuildSQLiteURI(%q) missing %q: %q", tc.input, pragma, got)
+				}
+			}
+		})
+	}
+}
+
+func testHash(tag string) string {
+	return fmt.Sprintf("%064x", tag)
+}
+
+func TestConcurrentRotateVsReplayOldToken(t *testing.T) {
+	forEachStore(t, func(t *testing.T, st *store.Store) {
+		ctx := context.Background()
+		now := time.Now().UTC().UnixMilli()
+		u, err := st.CreateUser(ctx, "race_replay", "$argon2id$v=19$m=8192,t=1,p=1$salt$key", now)
+		if err != nil {
+			t.Fatalf("create user: %v", err)
+		}
+
+		for round := 0; round < 30; round++ {
+			s0, err := st.CreateSessionForActiveUser(
+				ctx, u.ID, u.AuthVersion,
+				testHash(fmt.Sprintf("r%d-a0", round)),
+				testHash(fmt.Sprintf("r%d-r0", round)),
+				now, now+60000, now+120000,
+			)
+			if err != nil {
+				t.Fatalf("round %d create s0: %v", round, err)
+			}
+			rot1, err := st.RotateRefreshToken(
+				ctx, s0.RefreshHash,
+				testHash(fmt.Sprintf("r%d-a1", round)),
+				testHash(fmt.Sprintf("r%d-r1", round)),
+				now+1, now+60001,
+			)
+			if err != nil {
+				t.Fatalf("round %d rotate s0->s1: %v", round, err)
+			}
+			s1 := rot1.Session
+			s2Access := testHash(fmt.Sprintf("r%d-a2", round))
+			s2Refresh := testHash(fmt.Sprintf("r%d-r2", round))
+
+			var (
+				wg        sync.WaitGroup
+				rotErr    error
+				replayErr error
+			)
+			start := make(chan struct{})
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				<-start
+				_, rotErr = st.RotateRefreshToken(ctx, s1.RefreshHash, s2Access, s2Refresh, now+2, now+60002)
+			}()
+			go func() {
+				defer wg.Done()
+				<-start
+				_, replayErr = st.RotateRefreshToken(
+					ctx, s0.RefreshHash,
+					testHash(fmt.Sprintf("r%d-rep-a", round)),
+					testHash(fmt.Sprintf("r%d-rep-r", round)),
+					now+2, now+60002,
+				)
+			}()
+			close(start)
+			wg.Wait()
+
+			if !errors.Is(replayErr, store.ErrTokenReplayed) {
+				t.Fatalf("round %d replay err = %v, want ErrTokenReplayed", round, replayErr)
+			}
+			if rotErr != nil && !errors.Is(rotErr, store.ErrNotFound) {
+				t.Fatalf("round %d rotate err = %v, want nil or ErrNotFound", round, rotErr)
+			}
+			if _, _, err := st.LookupActiveAccessSession(ctx, s2Access, now+2); !errors.Is(err, store.ErrNotFound) {
+				t.Fatalf("round %d s2 survived replay revocation: err = %v", round, err)
+			}
+			var unrevoked int
+			if err := st.DB().QueryRowContext(ctx,
+				"SELECT COUNT(*) FROM auth_sessions WHERE family_id = $1 AND revoked_at_ms IS NULL",
+				s0.FamilyID,
+			).Scan(&unrevoked); err != nil {
+				t.Fatalf("round %d count unrevoked: %v", round, err)
+			}
+			if unrevoked != 0 {
+				t.Fatalf("round %d family %s still has %d unrevoked sessions", round, s0.FamilyID, unrevoked)
+			}
+		}
+	})
+}
+
+func TestConcurrentDualReplayNoDeadlock(t *testing.T) {
+	forEachStore(t, func(t *testing.T, st *store.Store) {
+		ctx := context.Background()
+		now := time.Now().UTC().UnixMilli()
+		u, err := st.CreateUser(ctx, "race_dual_replay", "$argon2id$v=19$m=8192,t=1,p=1$salt$key", now)
+		if err != nil {
+			t.Fatalf("create user: %v", err)
+		}
+
+		for round := 0; round < 30; round++ {
+			s0, err := st.CreateSessionForActiveUser(
+				ctx, u.ID, u.AuthVersion,
+				testHash(fmt.Sprintf("d%d-a0", round)),
+				testHash(fmt.Sprintf("d%d-r0", round)),
+				now, now+60000, now+120000,
+			)
+			if err != nil {
+				t.Fatalf("round %d create s0: %v", round, err)
+			}
+			rot1, err := st.RotateRefreshToken(
+				ctx, s0.RefreshHash,
+				testHash(fmt.Sprintf("d%d-a1", round)),
+				testHash(fmt.Sprintf("d%d-r1", round)),
+				now+1, now+60001,
+			)
+			if err != nil {
+				t.Fatalf("round %d rotate s0->s1: %v", round, err)
+			}
+			rot2, err := st.RotateRefreshToken(
+				ctx, rot1.Session.RefreshHash,
+				testHash(fmt.Sprintf("d%d-a2", round)),
+				testHash(fmt.Sprintf("d%d-r2", round)),
+				now+2, now+60002,
+			)
+			if err != nil {
+				t.Fatalf("round %d rotate s1->s2: %v", round, err)
+			}
+
+			var (
+				wg   sync.WaitGroup
+				err0 error
+				err1 error
+			)
+			start := make(chan struct{})
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				<-start
+				_, err0 = st.RotateRefreshToken(
+					ctx, s0.RefreshHash,
+					testHash(fmt.Sprintf("d%d-x0a", round)),
+					testHash(fmt.Sprintf("d%d-x0r", round)),
+					now+3, now+60003,
+				)
+			}()
+			go func() {
+				defer wg.Done()
+				<-start
+				_, err1 = st.RotateRefreshToken(
+					ctx, rot1.Session.RefreshHash,
+					testHash(fmt.Sprintf("d%d-x1a", round)),
+					testHash(fmt.Sprintf("d%d-x1r", round)),
+					now+3, now+60003,
+				)
+			}()
+			close(start)
+			wg.Wait()
+
+			replayedCount := 0
+			for _, e := range []error{err0, err1} {
+				if errors.Is(e, store.ErrTokenReplayed) {
+					replayedCount++
+				} else if !errors.Is(e, store.ErrNotFound) {
+					t.Fatalf("round %d unexpected dual replay err = %v", round, e)
+				}
+			}
+			if replayedCount != 1 {
+				t.Fatalf("round %d replayedCount = %d (err0=%v err1=%v), want 1", round, replayedCount, err0, err1)
+			}
+			if _, _, err := st.LookupActiveAccessSession(ctx, rot2.Session.AccessHash, now+3); !errors.Is(err, store.ErrNotFound) {
+				t.Fatalf("round %d s2 still active after dual replay: err = %v", round, err)
+			}
+			var unrevoked int
+			if err := st.DB().QueryRowContext(ctx,
+				"SELECT COUNT(*) FROM auth_sessions WHERE family_id = $1 AND revoked_at_ms IS NULL",
+				s0.FamilyID,
+			).Scan(&unrevoked); err != nil {
+				t.Fatalf("round %d count unrevoked: %v", round, err)
+			}
+			if unrevoked != 0 {
+				t.Fatalf("round %d family still has %d unrevoked sessions", round, unrevoked)
+			}
+		}
+	})
+}
+
+func TestConcurrentLogoutVsRotate(t *testing.T) {
+	forEachStore(t, func(t *testing.T, st *store.Store) {
+		ctx := context.Background()
+		now := time.Now().UTC().UnixMilli()
+		u, err := st.CreateUser(ctx, "race_logout", "$argon2id$v=19$m=8192,t=1,p=1$salt$key", now)
+		if err != nil {
+			t.Fatalf("create user: %v", err)
+		}
+
+		for round := 0; round < 30; round++ {
+			s0, err := st.CreateSessionForActiveUser(
+				ctx, u.ID, u.AuthVersion,
+				testHash(fmt.Sprintf("l%d-a0", round)),
+				testHash(fmt.Sprintf("l%d-r0", round)),
+				now, now+60000, now+120000,
+			)
+			if err != nil {
+				t.Fatalf("round %d create s0: %v", round, err)
+			}
+			rot1, err := st.RotateRefreshToken(
+				ctx, s0.RefreshHash,
+				testHash(fmt.Sprintf("l%d-a1", round)),
+				testHash(fmt.Sprintf("l%d-r1", round)),
+				now+1, now+60001,
+			)
+			if err != nil {
+				t.Fatalf("round %d rotate s0->s1: %v", round, err)
+			}
+			s1 := rot1.Session
+			s2Access := testHash(fmt.Sprintf("l%d-a2", round))
+			s2Refresh := testHash(fmt.Sprintf("l%d-r2", round))
+
+			var (
+				wg        sync.WaitGroup
+				logoutErr error
+				rotErr    error
+			)
+			start := make(chan struct{})
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				<-start
+				_, _, _, logoutErr = st.RevokeSessionFamilyByAccessHash(ctx, s1.AccessHash, now+2)
+			}()
+			go func() {
+				defer wg.Done()
+				<-start
+				_, rotErr = st.RotateRefreshToken(ctx, s1.RefreshHash, s2Access, s2Refresh, now+2, now+60002)
+			}()
+			close(start)
+			wg.Wait()
+
+			if logoutErr != nil && !errors.Is(logoutErr, store.ErrNotFound) {
+				t.Fatalf("round %d logout err = %v", round, logoutErr)
+			}
+			if rotErr != nil && !errors.Is(rotErr, store.ErrNotFound) {
+				t.Fatalf("round %d rotate err = %v", round, rotErr)
+			}
+			if (logoutErr == nil) == (rotErr == nil) {
+				t.Fatalf("round %d expected mutual exclusion between logout (%v) and rotate (%v)", round, logoutErr, rotErr)
+			}
+			if logoutErr == nil {
+				if _, _, err := st.LookupActiveAccessSession(ctx, s2Access, now+2); !errors.Is(err, store.ErrNotFound) {
+					t.Fatalf("round %d s2 active after logout succeeded: err = %v", round, err)
+				}
+			}
+		}
+	})
+}
+
+func TestConcurrentCreateSessionVsDisableUser(t *testing.T) {
+	forEachStore(t, func(t *testing.T, st *store.Store) {
+		ctx := context.Background()
+		now := time.Now().UTC().UnixMilli()
+
+		for round := 0; round < 30; round++ {
+			username := fmt.Sprintf("race_disable_%d", round)
+			u, err := st.CreateUser(ctx, username, "$argon2id$v=19$m=8192,t=1,p=1$salt$key", now)
+			if err != nil {
+				t.Fatalf("round %d create user: %v", round, err)
+			}
+
+			const creators = 4
+			var (
+				wg         sync.WaitGroup
+				disableErr error
+				accesses   = make([]string, creators)
+			)
+			start := make(chan struct{})
+			wg.Add(creators + 1)
+			go func() {
+				defer wg.Done()
+				<-start
+				_, disableErr = st.DisableUserAndRevoke(ctx, username, now+1)
+			}()
+			for i := 0; i < creators; i++ {
+				i := i
+				accesses[i] = testHash(fmt.Sprintf("c%d-a%d", round, i))
+				go func() {
+					defer wg.Done()
+					<-start
+					_, err := st.CreateSessionForActiveUser(
+						ctx, u.ID, u.AuthVersion,
+						accesses[i],
+						testHash(fmt.Sprintf("c%d-r%d", round, i)),
+						now+1, now+60001, now+120001,
+					)
+					if err != nil && !errors.Is(err, store.ErrUserInactive) {
+						t.Errorf("round %d creator %d unexpected err = %v", round, i, err)
+					}
+				}()
+			}
+			close(start)
+			wg.Wait()
+
+			if disableErr != nil {
+				t.Fatalf("round %d disable err = %v", round, disableErr)
+			}
+			var unrevoked int
+			if err := st.DB().QueryRowContext(ctx,
+				"SELECT COUNT(*) FROM auth_sessions WHERE user_id = $1 AND revoked_at_ms IS NULL",
+				u.ID,
+			).Scan(&unrevoked); err != nil {
+				t.Fatalf("round %d count unrevoked: %v", round, err)
+			}
+			if unrevoked != 0 {
+				t.Fatalf("round %d disabled user still has %d unrevoked sessions", round, unrevoked)
+			}
+			for _, a := range accesses {
+				if _, _, err := st.LookupActiveAccessSession(ctx, a, now+1); !errors.Is(err, store.ErrNotFound) {
+					t.Fatalf("round %d session active after disable: err = %v", round, err)
+				}
+			}
 		}
 	})
 }

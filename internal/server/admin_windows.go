@@ -8,9 +8,11 @@ import (
 	"crypto/rand"
 	"crypto/subtle"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -156,7 +158,11 @@ func writeOwnerOnlyWindowsFile(dstPath string, data []byte) error {
 		SecurityDescriptor: sd,
 	}
 
-	tmpPath := fmt.Sprintf("%s.%d.tmp", dstPath, os.Getpid())
+	suffixBytes := make([]byte, 16)
+	if _, err := rand.Read(suffixBytes); err != nil {
+		return fmt.Errorf("generate admin endpoint temp suffix: %w", err)
+	}
+	tmpPath := fmt.Sprintf("%s.%s.tmp", dstPath, hex.EncodeToString(suffixBytes))
 	tmpUTF16, err := windows.UTF16PtrFromString(tmpPath)
 	if err != nil {
 		return err
@@ -166,7 +172,7 @@ func writeOwnerOnlyWindowsFile(dstPath string, data []byte) error {
 		windows.GENERIC_WRITE|windows.WRITE_DAC,
 		0,
 		sa,
-		windows.CREATE_ALWAYS,
+		windows.CREATE_NEW,
 		windows.FILE_ATTRIBUTE_NORMAL,
 		0,
 	)
@@ -229,9 +235,49 @@ func (a *adminServer) Close(ctx context.Context) error {
 	return err
 }
 
+func readNonReparseWindowsFile(path string) ([]byte, error) {
+	pUTF16, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		return nil, err
+	}
+	handle, err := windows.CreateFile(
+		pUTF16,
+		windows.GENERIC_READ,
+		windows.FILE_SHARE_READ,
+		nil,
+		windows.OPEN_EXISTING,
+		windows.FILE_ATTRIBUTE_NORMAL|windows.FILE_FLAG_OPEN_REPARSE_POINT,
+		0,
+	)
+	if err != nil {
+		if errors.Is(err, windows.ERROR_FILE_NOT_FOUND) || errors.Is(err, windows.ERROR_PATH_NOT_FOUND) {
+			return nil, os.ErrNotExist
+		}
+		return nil, err
+	}
+	var info windows.ByHandleFileInformation
+	if err := windows.GetFileInformationByHandle(handle, &info); err != nil {
+		_ = windows.CloseHandle(handle)
+		return nil, err
+	}
+	if info.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+		_ = windows.CloseHandle(handle)
+		return nil, fmt.Errorf("admin endpoint file %s must not be a reparse point", path)
+	}
+	if info.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY != 0 {
+		_ = windows.CloseHandle(handle)
+		return nil, fmt.Errorf("admin endpoint file %s is a directory", path)
+	}
+	f := os.NewFile(uintptr(handle), path)
+	defer func() {
+		_ = f.Close()
+	}()
+	return io.ReadAll(io.LimitReader(f, 8<<10))
+}
+
 func notifyAdminRevocation(ctx context.Context, runtimeDir, userID string) error {
 	endpointPath := filepath.Join(runtimeDir, adminEndpointFilename)
-	raw, err := os.ReadFile(endpointPath)
+	raw, err := readNonReparseWindowsFile(endpointPath)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil
@@ -242,12 +288,16 @@ func notifyAdminRevocation(ctx context.Context, runtimeDir, userID string) error
 	if err := json.Unmarshal(raw, &ep); err != nil || ep.Addr == "" || ep.Token == "" {
 		return nil
 	}
+	validatedAddr, err := validateLoopbackAdminAddr(ep.Addr)
+	if err != nil {
+		return err
+	}
 	body, err := encodeAdminRevocationBody(userID)
 	if err != nil {
 		return err
 	}
 	client := &http.Client{Timeout: 3 * time.Second}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://"+ep.Addr+adminRevocationPath, bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://"+validatedAddr+adminRevocationPath, bytes.NewReader(body))
 	if err != nil {
 		return err
 	}

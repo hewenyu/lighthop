@@ -68,7 +68,7 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 		fmt.Fprintf(stderr, "lighthop-server: %v\n", err)
 		return 1
 	}
-	if err := cfg.validate(true); err != nil {
+	if err := cfg.Validate(); err != nil {
 		fmt.Fprintf(stderr, "lighthop-server: invalid configuration: %v\n", err)
 		return 1
 	}
@@ -121,7 +121,7 @@ func openMigratedStore(ctx context.Context, configPath string) (Config, *store.S
 	if err != nil {
 		return Config{}, nil, err
 	}
-	if err := cfg.validate(true); err != nil {
+	if err := cfg.Validate(); err != nil {
 		return Config{}, nil, fmt.Errorf("invalid configuration: %w", err)
 	}
 	st, err := store.Open(ctx, cfg.Database)

@@ -173,7 +173,6 @@ func TestUserCLIInstantRevocationAndZeroSecretLeakageDualDriver(t *testing.T) {
 			pw1 := "Initial-Secret-Passphrase-01!"
 			pw2 := "Rotated-Secret-Passphrase-02!"
 
-			// Create user while server is running (tests SQLite concurrent writer + WAL too!).
 			code, stdout, stderr := runCLI(t, pw1+"\n", "user", "create", "--config", cfgPath, "--password-stdin", "Alice")
 			if code != 0 {
 				t.Fatalf("user create exit=%d stdout=%q stderr=%q", code, stdout, stderr)
@@ -182,7 +181,6 @@ func TestUserCLIInstantRevocationAndZeroSecretLeakageDualDriver(t *testing.T) {
 				t.Fatalf("user create leaked password in output")
 			}
 
-			// List users -> active, no password hash leaked.
 			code, listOut, listErr := runCLI(t, "", "user", "list", "--config", cfgPath)
 			if code != 0 {
 				t.Fatalf("user list exit=%d stderr=%q", code, listErr)
@@ -194,7 +192,6 @@ func TestUserCLIInstantRevocationAndZeroSecretLeakageDualDriver(t *testing.T) {
 				t.Fatalf("user list leaked password hash: %q", listOut)
 			}
 
-			// Login via HTTP.
 			status, raw := httpJSON(t, client, http.MethodPost, baseURL+"/api/v1/auth/login",
 				fmt.Sprintf(`{"username":"alice","password":%q}`, pw1), "")
 			if status != http.StatusOK {
@@ -208,7 +205,6 @@ func TestUserCLIInstantRevocationAndZeroSecretLeakageDualDriver(t *testing.T) {
 				t.Fatalf("me before disable = %d, want 200", status)
 			}
 
-			// CLI user disable -> instant 401 on /me and /refresh + real-time RevocationObserver callback!
 			code, disableOut, disableErr := runCLI(t, "", "user", "disable", "--config", cfgPath, "alice")
 			if code != 0 {
 				t.Fatalf("user disable exit=%d stdout=%q stderr=%q", code, disableOut, disableErr)
@@ -225,7 +221,6 @@ func TestUserCLIInstantRevocationAndZeroSecretLeakageDualDriver(t *testing.T) {
 				t.Fatalf("refresh after disable = %d, want 401", status)
 			}
 
-			// CLI user enable -> previously revoked tokens stay 401, fresh login works.
 			code, _, enableErr := runCLI(t, "", "user", "enable", "--config", cfgPath, "alice")
 			if code != 0 {
 				t.Fatalf("user enable exit=%d stderr=%q", code, enableErr)
@@ -248,7 +243,6 @@ func TestUserCLIInstantRevocationAndZeroSecretLeakageDualDriver(t *testing.T) {
 				t.Fatalf("unmarshal tok1: %v", err)
 			}
 
-			// CLI user passwd -> instant 401 on /me and /refresh + real-time RevocationObserver callback!
 			code, passwdOut, passwdErr := runCLI(t, pw2+"\n", "user", "passwd", "--config", cfgPath, "--password-stdin", "alice")
 			if code != 0 {
 				t.Fatalf("user passwd exit=%d stdout=%q stderr=%q", code, passwdOut, passwdErr)
@@ -265,7 +259,6 @@ func TestUserCLIInstantRevocationAndZeroSecretLeakageDualDriver(t *testing.T) {
 				t.Fatalf("refresh after passwd = %d, want 401", status)
 			}
 
-			// Old password rejected, new password accepted.
 			if status, _ := httpJSON(t, client, http.MethodPost, baseURL+"/api/v1/auth/login",
 				fmt.Sprintf(`{"username":"alice","password":%q}`, pw1), ""); status != http.StatusUnauthorized {
 				t.Fatalf("login with old password = %d, want 401", status)
@@ -275,7 +268,6 @@ func TestUserCLIInstantRevocationAndZeroSecretLeakageDualDriver(t *testing.T) {
 				t.Fatalf("login with new password = %d, want 200", status)
 			}
 
-			// Verify ZERO secrets in server logs and CLI outputs!
 			allCaptured := strings.Join([]string{
 				logBuf.String(),
 				stdout, stderr, listOut, listErr, disableOut, disableErr, passwdOut, passwdErr,
@@ -309,7 +301,6 @@ func TestUserCLIRejectsPasswordFlagWithoutEchoingSecret(t *testing.T) {
 		}
 	}
 
-	// Non-TTY stdin without --password-stdin must exit 2.
 	code, _, stderr := runCLI(t, "ValidPassword123!\n", "user", "create", "alice")
 	if code != 2 {
 		t.Fatalf("non-tty without --password-stdin exit = %d, want 2 (stderr=%q)", code, stderr)
@@ -317,36 +308,45 @@ func TestUserCLIRejectsPasswordFlagWithoutEchoingSecret(t *testing.T) {
 }
 
 func TestServeSubcommandGracefulShutdown(t *testing.T) {
-	cfg := DefaultConfig()
-	cfg.ListenAddr = "127.0.0.1:0"
-	cfg.Database = store.Config{Driver: store.DriverSQLite, Path: filepath.Join(t.TempDir(), "serve.db")}
-	raw, err := json.Marshal(cfg)
-	if err != nil {
-		t.Fatalf("marshal: %v", err)
-	}
-	cfgPath := writeConfig(t, string(raw))
+	for _, drv := range []string{store.DriverSQLite, store.DriverPostgres} {
+		drv := drv
+		t.Run(drv, func(t *testing.T) {
+			cfg := DefaultConfig()
+			cfg.ListenAddr = "127.0.0.1:0"
+			if drv == store.DriverSQLite {
+				cfg.Database = store.Config{Driver: store.DriverSQLite, Path: filepath.Join(t.TempDir(), "serve.db")}
+			} else {
+				cfg.Database = store.Config{Driver: store.DriverPostgres, DSN: testPG.NewSchemaDSN(t)}
+			}
+			raw, err := json.Marshal(cfg)
+			if err != nil {
+				t.Fatalf("marshal: %v", err)
+			}
+			cfgPath := writeConfig(t, string(raw))
 
-	ctx, cancel := context.WithCancel(context.Background())
-	var stdout, stderr syncBuffer
-	done := make(chan int, 1)
-	go func() {
-		done <- RunWithStdin(ctx, []string{"serve", "--config", cfgPath}, strings.NewReader(""), &stdout, &stderr)
-	}()
+			ctx, cancel := context.WithCancel(context.Background())
+			var stdout, stderr syncBuffer
+			done := make(chan int, 1)
+			go func() {
+				done <- RunWithStdin(ctx, []string{"serve", "--config", cfgPath}, strings.NewReader(""), &stdout, &stderr)
+			}()
 
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		if strings.Contains(stdout.String(), "listening on 127.0.0.1:") {
-			break
-		}
-		time.Sleep(25 * time.Millisecond)
-	}
-	if !strings.Contains(stdout.String(), "listening on 127.0.0.1:") {
-		cancel()
-		t.Fatalf("server did not start listening: stdout=%q stderr=%q", stdout.String(), stderr.String())
-	}
-	cancel()
-	if code := <-done; code != 0 {
-		t.Fatalf("serve exit = %d, want 0 (stderr=%q)", code, stderr.String())
+			deadline := time.Now().Add(5 * time.Second)
+			for time.Now().Before(deadline) {
+				if strings.Contains(stdout.String(), "listening on 127.0.0.1:") {
+					break
+				}
+				time.Sleep(25 * time.Millisecond)
+			}
+			if !strings.Contains(stdout.String(), "listening on 127.0.0.1:") {
+				cancel()
+				t.Fatalf("server(%s) did not start listening: stdout=%q stderr=%q", drv, stdout.String(), stderr.String())
+			}
+			cancel()
+			if code := <-done; code != 0 {
+				t.Fatalf("serve(%s) exit = %d, want 0 (stderr=%q)", drv, code, stderr.String())
+			}
+		})
 	}
 }
 
@@ -354,39 +354,91 @@ func TestAdminUnixSocketGuards(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		return
 	}
-	// Overly long explicit runtime_dir fails gracefully.
-	longDir := filepath.Join(t.TempDir(), strings.Repeat("a", 120))
-	cfg := DefaultConfig()
-	cfg.ListenAddr = "127.0.0.1:0"
-	cfg.Database = store.Config{Driver: store.DriverSQLite, Path: filepath.Join(t.TempDir(), "long.db")}
-	cfg.Admin.RuntimeDir = longDir
-	if _, err := NewServer(context.Background(), cfg); err == nil {
-		t.Fatal("expected overly long unix socket path to fail gracefully")
-	}
+	for _, drv := range []string{store.DriverSQLite, store.DriverPostgres} {
+		drv := drv
+		t.Run(drv, func(t *testing.T) {
+			newDBCfg := func(name string) store.Config {
+				if drv == store.DriverSQLite {
+					return store.Config{Driver: store.DriverSQLite, Path: filepath.Join(t.TempDir(), name)}
+				}
+				return store.Config{Driver: store.DriverPostgres, DSN: testPG.NewSchemaDSN(t)}
+			}
 
-	// Second server refuses to unlink live server's unix socket.
-	shortDir, err := os.MkdirTemp("/tmp", "lh-adm-")
-	if err != nil {
-		t.Fatalf("mkdirtemp: %v", err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(shortDir) })
-	if err := os.Chmod(shortDir, 0o700); err != nil {
-		t.Fatalf("chmod: %v", err)
-	}
+			longDir := filepath.Join(t.TempDir(), strings.Repeat("a", 120))
+			cfg := DefaultConfig()
+			cfg.ListenAddr = "127.0.0.1:0"
+			cfg.Database = newDBCfg("long.db")
+			cfg.Admin.RuntimeDir = longDir
+			if _, err := NewServer(context.Background(), cfg); err == nil {
+				t.Fatal("expected overly long unix socket path to fail gracefully")
+			}
 
-	dbPath := filepath.Join(t.TempDir(), "live.db")
-	cfg1 := DefaultConfig()
-	cfg1.ListenAddr = "127.0.0.1:0"
-	cfg1.Database = store.Config{Driver: store.DriverSQLite, Path: dbPath}
-	cfg1.Admin.RuntimeDir = shortDir
+			shortDir, err := os.MkdirTemp("/tmp", "lh-adm-")
+			if err != nil {
+				t.Fatalf("mkdirtemp: %v", err)
+			}
+			t.Cleanup(func() { _ = os.RemoveAll(shortDir) })
+			if err := os.Chmod(shortDir, 0o700); err != nil {
+				t.Fatalf("chmod: %v", err)
+			}
 
-	srv1, err := NewServer(context.Background(), cfg1)
-	if err != nil {
-		t.Fatalf("srv1: %v", err)
-	}
-	defer func() { _ = srv1.Close() }()
+			symlinkTarget := filepath.Join(shortDir, "target")
+			if err := os.Mkdir(symlinkTarget, 0o755); err != nil {
+				t.Fatalf("mkdir target: %v", err)
+			}
+			if err := os.Chmod(symlinkTarget, 0o755); err != nil {
+				t.Fatalf("chmod target: %v", err)
+			}
+			symlinkDir := filepath.Join(shortDir, "symdir")
+			if err := os.Symlink(symlinkTarget, symlinkDir); err != nil {
+				t.Fatalf("symlink dir: %v", err)
+			}
+			cfgSym := DefaultConfig()
+			cfgSym.ListenAddr = "127.0.0.1:0"
+			cfgSym.Database = newDBCfg("sym.db")
+			cfgSym.Admin.RuntimeDir = symlinkDir
+			if _, err := NewServer(context.Background(), cfgSym); err == nil {
+				t.Fatal("expected symlink admin runtime dir to be rejected")
+			}
+			targetInfo, err := os.Lstat(symlinkTarget)
+			if err != nil || targetInfo.Mode().Perm() != 0o755 {
+				t.Fatalf("symlink target permissions modified: mode=%v err=%v", targetInfo.Mode().Perm(), err)
+			}
 
-	if _, err := NewServer(context.Background(), cfg1); err == nil {
-		t.Fatal("expected second server to fail when admin socket is served by live instance")
+			regSockDir := filepath.Join(shortDir, "regsock")
+			if err := os.Mkdir(regSockDir, 0o700); err != nil {
+				t.Fatalf("mkdir regsock: %v", err)
+			}
+			regSockPath := filepath.Join(regSockDir, "admin.sock")
+			if err := os.WriteFile(regSockPath, []byte("keep-me"), 0o600); err != nil {
+				t.Fatalf("write regular file at sock path: %v", err)
+			}
+			cfgReg := DefaultConfig()
+			cfgReg.ListenAddr = "127.0.0.1:0"
+			cfgReg.Database = newDBCfg("reg.db")
+			cfgReg.Admin.RuntimeDir = regSockDir
+			if _, err := NewServer(context.Background(), cfgReg); err == nil {
+				t.Fatal("expected regular file at admin.sock to be rejected")
+			}
+			if _, err := os.Lstat(regSockPath); err != nil {
+				t.Fatalf("regular file at admin.sock was removed: %v", err)
+			}
+
+			liveDir := filepath.Join(shortDir, "live")
+			cfg1 := DefaultConfig()
+			cfg1.ListenAddr = "127.0.0.1:0"
+			cfg1.Database = newDBCfg("live.db")
+			cfg1.Admin.RuntimeDir = liveDir
+
+			srv1, err := NewServer(context.Background(), cfg1)
+			if err != nil {
+				t.Fatalf("srv1: %v", err)
+			}
+			defer func() { _ = srv1.Close() }()
+
+			if _, err := NewServer(context.Background(), cfg1); err == nil {
+				t.Fatal("expected second server to fail when admin socket is served by live instance")
+			}
+		})
 	}
 }

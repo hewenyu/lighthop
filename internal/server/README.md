@@ -17,10 +17,10 @@
 ## 鉴权与安全边界
 
 - **注册开关与用户名规则**：`auth.allow_registration` 默认 `false`（关闭时 `/api/v1/auth/register` 直接返回 `403`）；用户名经去首尾空白、校验 `3..32` 字节 ASCII `[A-Za-z0-9._-]`（首尾为字母或数字）后转小写落库；明文密码限制 `8..128` 字节、不裁剪首尾空格、拒绝 `\x00`。
-- **限流与抗过载**：默认仅信任 `RemoteAddr`（IPv6 归一至 `/64`），绝不信任 `X-Forwarded-For` / `X-Real-IP`，仅在命中显式 `auth.trusted_proxies` CIDR 时从右向左剥离可信代理；按 `ip` 与 `(ip, username)` 统计 60s 内失败次数，超过 5 次返回 `429` + `Retry-After`；Argon2id 槽位满载等待超过 `2s` 返回 `503` + `Retry-After: 1`。
+- **限流与抗过载**：默认仅信任 `RemoteAddr`（IPv6 归一至 `/64`），绝不信任 `X-Forwarded-For` / `X-Real-IP`，仅在命中显式 `auth.trusted_proxies` CIDR 时从右向左剥离可信代理；按 `ip` 与 `(ip, username)` 计入并发在途尝试与 60s 内失败次数，达 5 次返回 `429` + `Retry-After`；Argon2id 槽位满载等待超过 `2s` 返回 `503` + `Retry-After: 1`。
 - **会话与重放检测**：Access Token（默认 `15m`）与 Refresh Token（家族固定 `30d`）均为独立 32 字节随机透明令牌；`/api/v1/auth/me` 与 `/api/v1/auth/logout` 仅接受唯一一行 `Authorization: Bearer <token>`（拒绝查询参数令牌与重复请求头）；刷新时若命中已轮换的旧 Refresh Token，先提交事务吊销整个 `family_id` 并发布 `family.revoked`，再返回 `401`。
 
 ## CLI 与即时吊销扩展点
 
-- **CLI 入口**：保留 `--version`、`--validate-config`、`--config <path>`，新增 `serve` 与 `user <create|list|passwd|disable|enable>`；严禁命令行密码参数（未知参数错误仅输出参数名，不回显值），非 TTY 必须显式传入 `--password-stdin`。
+- **CLI 入口**：支持 `--version`、`--validate-config`、`--config <path>`、`serve` 与 `user <create|list|passwd|disable|enable>`；严禁命令行密码参数（未知参数错误仅输出参数名，不回显值），非 TTY 必须显式传入 `--password-stdin`。
 - **即时吊销与扩展接口**：`Server` 实例通过 `SubscribeRevocations(auth.RevocationObserver)` 暴露无全局单例的吊销订阅点（承载 `user.revoked` 与 `family.revoked`）。`user disable` 与 `user passwd` 在事务内递增 `auth_version` 并吊销该用户全部未吊销会话，提交后所有 HTTP 接口实时 `JOIN users` 校验立即返 `401`；同时向本地 Admin 端点（POSIX 为 `0700` 属主校验目录内的 `0600` Unix Socket；Windows 为受保护 DACL 凭证文件保护的 `127.0.0.1` Bearer HTTP 端点）发送通知，由运行中 `Server` 查库核实后触发 `RevocationObserver`。`user enable` 仅恢复登录并递增 `auth_version`，不复活历史已吊销令牌。

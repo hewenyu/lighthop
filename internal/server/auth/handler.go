@@ -263,11 +263,17 @@ func (s *Service) handleLogin(w http.ResponseWriter, r *http.Request) {
 	now := s.clock().UTC()
 	rlUser := strings.ToLower(trimmedUser)
 	clientKey := s.rateLimiter.ClientKey(r)
-	if allowed, retryAfter := s.rateLimiter.Allow(clientKey, rlUser, now); !allowed {
+	if allowed, retryAfter := s.rateLimiter.Reserve(clientKey, rlUser, now); !allowed {
 		w.Header().Set("Retry-After", strconv.Itoa(retryAfter))
 		writeError(w, http.StatusTooManyRequests, "rate_limited", "too many failed login attempts")
 		return
 	}
+	settled := false
+	defer func() {
+		if !settled {
+			s.rateLimiter.Release(clientKey, rlUser)
+		}
+	}()
 
 	var (
 		user      store.User
@@ -297,7 +303,8 @@ func (s *Service) handleLogin(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
-		s.rateLimiter.RecordFailure(clientKey, rlUser, now)
+		settled = true
+		s.rateLimiter.CommitFailure(clientKey, rlUser, s.clock().UTC())
 		writeError(w, http.StatusUnauthorized, "invalid_credentials", "invalid username or password")
 		return
 	}
@@ -312,12 +319,14 @@ func (s *Service) handleLogin(w http.ResponseWriter, r *http.Request) {
 		if r.Context().Err() != nil {
 			return
 		}
-		s.rateLimiter.RecordFailure(clientKey, rlUser, now)
+		settled = true
+		s.rateLimiter.CommitFailure(clientKey, rlUser, s.clock().UTC())
 		writeError(w, http.StatusUnauthorized, "invalid_credentials", "invalid username or password")
 		return
 	}
 	if !matched {
-		s.rateLimiter.RecordFailure(clientKey, rlUser, now)
+		settled = true
+		s.rateLimiter.CommitFailure(clientKey, rlUser, s.clock().UTC())
 		writeError(w, http.StatusUnauthorized, "invalid_credentials", "invalid username or password")
 		return
 	}
@@ -350,7 +359,8 @@ func (s *Service) handleLogin(w http.ResponseWriter, r *http.Request) {
 	)
 	if err != nil {
 		if errors.Is(err, store.ErrUserInactive) {
-			s.rateLimiter.RecordFailure(clientKey, rlUser, now)
+			settled = true
+			s.rateLimiter.CommitFailure(clientKey, rlUser, s.clock().UTC())
 			writeError(w, http.StatusUnauthorized, "invalid_credentials", "invalid username or password")
 			return
 		}
@@ -359,7 +369,8 @@ func (s *Service) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.rateLimiter.ResetUser(clientKey, rlUser)
+	settled = true
+	s.rateLimiter.ReleaseSuccess(clientKey, rlUser)
 	s.logger.Info("user logged in", "user_id", user.ID, "family_id", sess.FamilyID)
 	writeJSON(w, http.StatusOK, tokenResponse{
 		User:               userView{ID: user.ID, Username: user.Username},

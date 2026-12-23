@@ -74,6 +74,7 @@ func TestRunRejectsInvalidConfigs(t *testing.T) {
 		{name: "public url without host", body: `{"public_url": "https://"}`},
 		{name: "public url port only", body: `{"public_url": "https://:443"}`},
 		{name: "public url empty port", body: `{"public_url": "https://control.example.com:"}`},
+		{name: "public url zero port", body: `{"public_url": "https://control.example.com:0"}`},
 		{name: "public url invalid port", body: `{"public_url": "https://control.example.com:70000"}`},
 		{name: "public url with credentials", body: `{"public_url": "https://user:pass@control.example.com"}`},
 		{name: "tls cert without key", body: `{"tls_cert_file": "/etc/cert.pem"}`},
@@ -138,5 +139,38 @@ func TestRunCanceledContext(t *testing.T) {
 func TestDefaultConfigValidates(t *testing.T) {
 	if err := DefaultConfig().Validate(); err != nil {
 		t.Fatalf("DefaultConfig().Validate() = %v", err)
+	}
+}
+
+func TestEphemeralListenPortValidatesConsistently(t *testing.T) {
+	path := writeConfig(t, `{"listen_addr": "127.0.0.1:0"}`)
+	code, stdout, stderr := run(t, "--config", path, "--validate-config")
+	if code != 0 {
+		t.Fatalf("exit = %d, want 0 (stderr: %s)", code, stderr)
+	}
+	if !strings.Contains(stdout, "listen_addr=127.0.0.1:0") {
+		t.Fatalf("stdout = %q", stdout)
+	}
+}
+
+func TestValidateLoopbackAdminAddr(t *testing.T) {
+	if got, err := validateLoopbackAdminAddr("127.0.0.1:12345"); err != nil || got != "127.0.0.1:12345" {
+		t.Fatalf("validateLoopbackAdminAddr valid = (%q, %v)", got, err)
+	}
+	invalid := []string{
+		"",
+		"127.0.0.1:0",
+		"127.0.0.1:70000",
+		"0.0.0.0:8080",
+		"localhost:8080",
+		"[::1]:8080",
+		"169.254.169.254:80",
+		"evil.example:443",
+		"127.0.0.1:80/extra",
+	}
+	for _, addr := range invalid {
+		if _, err := validateLoopbackAdminAddr(addr); err == nil {
+			t.Fatalf("expected %q to be rejected", addr)
+		}
 	}
 }

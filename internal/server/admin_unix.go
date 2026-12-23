@@ -39,16 +39,20 @@ func defaultShortAdminRuntimeDir(tag string) string {
 }
 
 func ensurePrivateUnixDir(dir string, create bool) error {
+	dir = filepath.Clean(dir)
 	info, err := os.Lstat(dir)
 	if err != nil {
 		if !errors.Is(err, os.ErrNotExist) || !create {
 			return err
 		}
-		if err := os.MkdirAll(dir, 0o700); err != nil {
-			return fmt.Errorf("create admin runtime dir %s: %w", dir, err)
+		parent := filepath.Dir(dir)
+		if parent != "" && parent != "." && parent != dir {
+			if err := os.MkdirAll(parent, 0o700); err != nil {
+				return fmt.Errorf("create admin runtime parent dir %s: %w", parent, err)
+			}
 		}
-		if err := os.Chmod(dir, 0o700); err != nil {
-			return fmt.Errorf("chmod admin runtime dir %s: %w", dir, err)
+		if err := os.Mkdir(dir, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
+			return fmt.Errorf("create admin runtime dir %s: %w", dir, err)
 		}
 		info, err = os.Lstat(dir)
 		if err != nil {
@@ -61,15 +65,27 @@ func ensurePrivateUnixDir(dir string, create bool) error {
 	if !info.IsDir() {
 		return fmt.Errorf("admin runtime dir %s is not a directory", dir)
 	}
-	if perm := info.Mode().Perm(); perm != 0o700 {
-		return fmt.Errorf("admin runtime dir %s has mode %04o, want 0700", dir, perm)
-	}
 	stat, ok := info.Sys().(*syscall.Stat_t)
 	if !ok {
 		return fmt.Errorf("admin runtime dir %s: unable to verify owner", dir)
 	}
 	if int(stat.Uid) != os.Geteuid() {
 		return fmt.Errorf("admin runtime dir %s owner uid %d != euid %d", dir, stat.Uid, os.Geteuid())
+	}
+	if perm := info.Mode().Perm(); perm != 0o700 {
+		if !create {
+			return fmt.Errorf("admin runtime dir %s has mode %04o, want 0700", dir, perm)
+		}
+		if err := os.Chmod(dir, 0o700); err != nil {
+			return fmt.Errorf("chmod admin runtime dir %s: %w", dir, err)
+		}
+		info, err = os.Lstat(dir)
+		if err != nil {
+			return err
+		}
+		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() || info.Mode().Perm() != 0o700 {
+			return fmt.Errorf("admin runtime dir %s failed post-chmod verification", dir)
+		}
 	}
 	return nil
 }
@@ -86,6 +102,9 @@ func startAdminServer(runtimeDir string, st *store.Store, hub *auth.RevocationHu
 	if info, err := os.Lstat(sockPath); err == nil {
 		if info.Mode()&os.ModeSymlink != 0 {
 			return nil, fmt.Errorf("admin socket path %s must not be a symlink", sockPath)
+		}
+		if info.Mode()&os.ModeSocket == 0 {
+			return nil, fmt.Errorf("admin socket path %s is not a unix socket", sockPath)
 		}
 		conn, dialErr := net.DialTimeout("unix", sockPath, 300*time.Millisecond)
 		if dialErr == nil {
@@ -153,6 +172,9 @@ func notifyAdminRevocation(ctx context.Context, runtimeDir, userID string) error
 	}
 	if info.Mode()&os.ModeSymlink != 0 {
 		return fmt.Errorf("admin socket %s must not be a symlink", sockPath)
+	}
+	if info.Mode()&os.ModeSocket == 0 {
+		return fmt.Errorf("admin socket %s is not a unix socket", sockPath)
 	}
 
 	body, err := encodeAdminRevocationBody(userID)

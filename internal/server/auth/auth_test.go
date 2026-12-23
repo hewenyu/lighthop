@@ -1,11 +1,9 @@
 package auth_test
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
@@ -236,7 +234,6 @@ func TestRefreshRotationReplayDetectionAndConcurrency(t *testing.T) {
 			t.Fatalf("register = %d: %s", reg.Code, reg.Body.String())
 		}
 
-		// Sequential rotation + replay detection.
 		login1 := doJSON(t, handler, http.MethodPost, "/api/v1/auth/login",
 			`{"username":"Alice","password":"CorrectPassword123!"}`, "127.0.0.1:3001", nil)
 		if login1.Code != http.StatusOK {
@@ -263,7 +260,6 @@ func TestRefreshRotationReplayDetectionAndConcurrency(t *testing.T) {
 			t.Fatalf("unmarshal tok1: %v", err)
 		}
 
-		// Old access token is rejected after rotation; new access token works.
 		if r := doJSON(t, handler, http.MethodGet, "/api/v1/auth/me", "", "127.0.0.1:3001",
 			map[string]string{"Authorization": "Bearer " + tok0.AccessToken}); r.Code != http.StatusUnauthorized {
 			t.Fatalf("rotated old access token status = %d, want 401", r.Code)
@@ -273,7 +269,6 @@ func TestRefreshRotationReplayDetectionAndConcurrency(t *testing.T) {
 			t.Fatalf("new access token status = %d, want 200", r.Code)
 		}
 
-		// Replay old refresh token R0 -> 401 + entire family revoked!
 		replay := doJSON(t, handler, http.MethodPost, "/api/v1/auth/refresh",
 			fmt.Sprintf(`{"refresh_token":%q}`, tok0.RefreshToken), "127.0.0.1:3001", nil)
 		if replay.Code != http.StatusUnauthorized {
@@ -294,7 +289,6 @@ func TestRefreshRotationReplayDetectionAndConcurrency(t *testing.T) {
 		}
 		mu.Unlock()
 
-		// 20-way concurrent refresh on a fresh token family.
 		login2 := doJSON(t, handler, http.MethodPost, "/api/v1/auth/login",
 			`{"username":"alice","password":"CorrectPassword123!"}`, "127.0.0.1:3002", nil)
 		if login2.Code != http.StatusOK {
@@ -338,7 +332,6 @@ func TestRefreshRotationReplayDetectionAndConcurrency(t *testing.T) {
 		if okCount.Load() != 1 || unauthCount.Load() != workers-1 || otherCount.Load() != 0 {
 			t.Fatalf("concurrent refresh ok=%d unauth=%d other=%d, want 1/%d/0", okCount.Load(), unauthCount.Load(), otherCount.Load(), workers-1)
 		}
-		// Since 19 contenders replayed the already-rotated token, the winner's family must be revoked!
 		if r := doJSON(t, handler, http.MethodGet, "/api/v1/auth/me", "", "127.0.0.1:3002",
 			map[string]string{"Authorization": "Bearer " + winner.AccessToken}); r.Code != http.StatusUnauthorized {
 			t.Fatalf("winner access token after concurrent replay status = %d, want 401", r.Code)
@@ -347,10 +340,126 @@ func TestRefreshRotationReplayDetectionAndConcurrency(t *testing.T) {
 			fmt.Sprintf(`{"refresh_token":%q}`, winner.RefreshToken), "127.0.0.1:3002", nil); r.Code != http.StatusUnauthorized {
 			t.Fatalf("winner refresh token after concurrent replay status = %d, want 401", r.Code)
 		}
+
+		for round := 0; round < 30; round++ {
+			rLogin := doJSON(t, handler, http.MethodPost, "/api/v1/auth/login",
+				`{"username":"alice","password":"CorrectPassword123!"}`, fmt.Sprintf("127.0.1.%d:3100", round+1), nil)
+			if rLogin.Code != http.StatusOK {
+				t.Fatalf("round %d login = %d", round, rLogin.Code)
+			}
+			var t0 authTokens
+			if err := json.Unmarshal(rLogin.Body.Bytes(), &t0); err != nil {
+				t.Fatalf("round %d unmarshal t0: %v", round, err)
+			}
+			r1 := doJSON(t, handler, http.MethodPost, "/api/v1/auth/refresh",
+				fmt.Sprintf(`{"refresh_token":%q}`, t0.RefreshToken), "127.0.1.1:3100", nil)
+			if r1.Code != http.StatusOK {
+				t.Fatalf("round %d refresh t0 = %d", round, r1.Code)
+			}
+			var t1 authTokens
+			if err := json.Unmarshal(r1.Body.Bytes(), &t1); err != nil {
+				t.Fatalf("round %d unmarshal t1: %v", round, err)
+			}
+
+			var (
+				roundWG    sync.WaitGroup
+				logoutCode int
+				rotCode    int
+				t2         authTokens
+			)
+			goCh := make(chan struct{})
+			roundWG.Add(2)
+			go func() {
+				defer roundWG.Done()
+				<-goCh
+				res := doJSON(t, handler, http.MethodPost, "/api/v1/auth/logout", "", "127.0.1.1:3100",
+					map[string]string{"Authorization": "Bearer " + t1.AccessToken})
+				logoutCode = res.Code
+			}()
+			go func() {
+				defer roundWG.Done()
+				<-goCh
+				res := doJSON(t, handler, http.MethodPost, "/api/v1/auth/refresh",
+					fmt.Sprintf(`{"refresh_token":%q}`, t1.RefreshToken), "127.0.1.1:3100", nil)
+				rotCode = res.Code
+				if res.Code == http.StatusOK {
+					_ = json.Unmarshal(res.Body.Bytes(), &t2)
+				}
+			}()
+			close(goCh)
+			roundWG.Wait()
+
+			if logoutCode != http.StatusNoContent && logoutCode != http.StatusUnauthorized {
+				t.Fatalf("round %d unexpected logout status = %d", round, logoutCode)
+			}
+			if rotCode != http.StatusOK && rotCode != http.StatusUnauthorized {
+				t.Fatalf("round %d unexpected rotate status = %d", round, rotCode)
+			}
+			if logoutCode == http.StatusNoContent {
+				if rotCode == http.StatusOK {
+					if r := doJSON(t, handler, http.MethodGet, "/api/v1/auth/me", "", "127.0.1.1:3100",
+						map[string]string{"Authorization": "Bearer " + t2.AccessToken}); r.Code != http.StatusUnauthorized {
+						t.Fatalf("round %d t2 survived logout 204: status = %d", round, r.Code)
+					}
+				}
+			}
+		}
+
+		for round := 0; round < 30; round++ {
+			rLogin := doJSON(t, handler, http.MethodPost, "/api/v1/auth/login",
+				`{"username":"alice","password":"CorrectPassword123!"}`, fmt.Sprintf("127.0.2.%d:3200", round+1), nil)
+			if rLogin.Code != http.StatusOK {
+				t.Fatalf("dual replay round %d login = %d", round, rLogin.Code)
+			}
+			var t0, t1, t2 authTokens
+			if err := json.Unmarshal(rLogin.Body.Bytes(), &t0); err != nil {
+				t.Fatalf("unmarshal t0: %v", err)
+			}
+			r1 := doJSON(t, handler, http.MethodPost, "/api/v1/auth/refresh",
+				fmt.Sprintf(`{"refresh_token":%q}`, t0.RefreshToken), "127.0.2.1:3200", nil)
+			if r1.Code != http.StatusOK || json.Unmarshal(r1.Body.Bytes(), &t1) != nil {
+				t.Fatalf("dual replay round %d refresh t0 = %d", round, r1.Code)
+			}
+			r2 := doJSON(t, handler, http.MethodPost, "/api/v1/auth/refresh",
+				fmt.Sprintf(`{"refresh_token":%q}`, t1.RefreshToken), "127.0.2.1:3200", nil)
+			if r2.Code != http.StatusOK || json.Unmarshal(r2.Body.Bytes(), &t2) != nil {
+				t.Fatalf("dual replay round %d refresh t1 = %d", round, r2.Code)
+			}
+
+			var (
+				roundWG sync.WaitGroup
+				code0   int
+				code1   int
+			)
+			goCh := make(chan struct{})
+			roundWG.Add(2)
+			go func() {
+				defer roundWG.Done()
+				<-goCh
+				code0 = doJSON(t, handler, http.MethodPost, "/api/v1/auth/refresh",
+					fmt.Sprintf(`{"refresh_token":%q}`, t0.RefreshToken), "127.0.2.1:3200", nil).Code
+			}()
+			go func() {
+				defer roundWG.Done()
+				<-goCh
+				code1 = doJSON(t, handler, http.MethodPost, "/api/v1/auth/refresh",
+					fmt.Sprintf(`{"refresh_token":%q}`, t1.RefreshToken), "127.0.2.1:3200", nil).Code
+			}()
+			close(goCh)
+			roundWG.Wait()
+
+			if code0 != http.StatusUnauthorized || code1 != http.StatusUnauthorized {
+				t.Fatalf("dual replay round %d statuses = (%d, %d), want (401, 401)", round, code0, code1)
+			}
+			if r := doJSON(t, handler, http.MethodGet, "/api/v1/auth/me", "", "127.0.2.1:3200",
+				map[string]string{"Authorization": "Bearer " + t2.AccessToken}); r.Code != http.StatusUnauthorized {
+				t.Fatalf("dual replay round %d t2 survived: status = %d", round, r.Code)
+			}
+		}
 	})
 }
 
-func TestRateLimitAntiXFFSpoofAndArgon2ConcurrencyGuard(t *testing.T) {
+func TestRateLimitAntiXFFSpoofBurstAndArgon2ConcurrencyGuard(t *testing.T) {
 	forEachDriver(t, func(t *testing.T, st *store.Store) {
 		svc := newTestService(t, st, auth.ServiceConfig{
 			AllowRegistration: true,
@@ -367,7 +476,6 @@ func TestRateLimitAntiXFFSpoofAndArgon2ConcurrencyGuard(t *testing.T) {
 			t.Fatalf("register bob = %d", r.Code)
 		}
 
-		// 5 failed logins with spoofed random X-Forwarded-For & X-Real-IP headers.
 		for i := 0; i < 5; i++ {
 			headers := map[string]string{
 				"X-Forwarded-For": fmt.Sprintf("203.0.113.%d", i+10),
@@ -380,7 +488,6 @@ func TestRateLimitAntiXFFSpoofAndArgon2ConcurrencyGuard(t *testing.T) {
 			}
 		}
 
-		// 6th attempt even with a new spoofed XFF must return 429 + Retry-After!
 		r6 := doJSON(t, handler, http.MethodPost, "/api/v1/auth/login",
 			`{"username":"bob","password":"CorrectPassword123!"}`, "10.0.0.1:5001",
 			map[string]string{"X-Forwarded-For": "192.0.2.99", "X-Real-IP": "192.0.2.100"})
@@ -391,7 +498,6 @@ func TestRateLimitAntiXFFSpoofAndArgon2ConcurrencyGuard(t *testing.T) {
 			t.Fatal("expected Retry-After header on 429 response")
 		}
 
-		// IPv6 /64 normalization: different hosts in same /64 share bucket.
 		for i := 0; i < 5; i++ {
 			r := doJSON(t, handler, http.MethodPost, "/api/v1/auth/login",
 				`{"username":"bob","password":"WrongPassword123!"}`,
@@ -406,7 +512,6 @@ func TestRateLimitAntiXFFSpoofAndArgon2ConcurrencyGuard(t *testing.T) {
 			t.Fatalf("ipv6 6th attempt status = %d, want 429", r6v6.Code)
 		}
 
-		// Trusted proxies strip only trusted right-hand hops.
 		trustedRL := auth.NewLoginRateLimiter(auth.RateLimiterConfig{
 			TrustedProxies: []netip.Prefix{netip.MustParsePrefix("10.0.0.0/8")},
 		})
@@ -416,161 +521,196 @@ func TestRateLimitAntiXFFSpoofAndArgon2ConcurrencyGuard(t *testing.T) {
 		if got := trustedRL.ClientKey(reqTrusted); got != "198.51.100.42" {
 			t.Fatalf("trusted proxy ClientKey = %q, want 198.51.100.42", got)
 		}
-	})
 
-	// Argon2id bounded semaphore guardrail (production params + unknown user dummy hash).
-	ctx := context.Background()
-	st, err := store.Open(ctx, store.Config{Driver: store.DriverSQLite, Path: filepath.Join(t.TempDir(), "guard.db")})
-	if err != nil {
-		t.Fatalf("open: %v", err)
-	}
-	t.Cleanup(func() { _ = st.Close() })
-	if err := st.Migrate(ctx); err != nil {
-		t.Fatalf("migrate: %v", err)
-	}
-
-	prodHasher, err := auth.NewPasswordHasher(auth.DefaultArgon2Params(), 1, 20*time.Millisecond)
-	if err != nil {
-		t.Fatalf("prod hasher: %v", err)
-	}
-	svc, err := auth.NewService(st, auth.ServiceConfig{
-		Hasher: prodHasher,
-		RateLimiter: auth.NewLoginRateLimiter(auth.RateLimiterConfig{
-			MaxFailures: 100,
-		}),
-	})
-	if err != nil {
-		t.Fatalf("service: %v", err)
-	}
-	handler := svc.Handler()
-
-	// Launch 4 concurrent unknown-user logins: proves Dummy Argon2id runs under the semaphore and overflows return 503 + Retry-After!
-	var wg sync.WaitGroup
-	var got401, got503 atomic.Int32
-	start := make(chan struct{})
-	for i := 0; i < 4; i++ {
-		i := i
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			<-start
-			r := doJSON(t, handler, http.MethodPost, "/api/v1/auth/login",
-				fmt.Sprintf(`{"username":"nonexistent_%d","password":"SomePassword123!"}`, i),
-				fmt.Sprintf("127.0.0.%d:7000", i+1), nil)
-			switch r.Code {
-			case http.StatusUnauthorized:
-				got401.Add(1)
-			case http.StatusServiceUnavailable:
-				if r.Header().Get("Retry-After") != "1" {
-					t.Errorf("503 missing Retry-After: 1")
+		burstHasher, err := auth.NewPasswordHasher(auth.DefaultArgon2Params(), 5, 5*time.Second)
+		if err != nil {
+			t.Fatalf("burst hasher: %v", err)
+		}
+		burstSvc, err := auth.NewService(st, auth.ServiceConfig{
+			Hasher: burstHasher,
+			RateLimiter: auth.NewLoginRateLimiter(auth.RateLimiterConfig{
+				Window:      60 * time.Second,
+				MaxFailures: 5,
+				MaxEntries:  256,
+			}),
+		})
+		if err != nil {
+			t.Fatalf("burst service: %v", err)
+		}
+		burstHandler := burstSvc.Handler()
+		const burstWorkers = 25
+		var burstWG sync.WaitGroup
+		var burst401, burst429, burstOther atomic.Int32
+		burstStart := make(chan struct{})
+		for i := 0; i < burstWorkers; i++ {
+			burstWG.Add(1)
+			go func() {
+				defer burstWG.Done()
+				<-burstStart
+				r := doJSON(t, burstHandler, http.MethodPost, "/api/v1/auth/login",
+					`{"username":"bob","password":"WrongPassword123!"}`, "10.99.0.1:6500", nil)
+				switch r.Code {
+				case http.StatusUnauthorized:
+					burst401.Add(1)
+				case http.StatusTooManyRequests:
+					if r.Header().Get("Retry-After") == "" {
+						t.Errorf("429 missing Retry-After header")
+					}
+					burst429.Add(1)
+				default:
+					t.Errorf("unexpected burst status %d: %s", r.Code, r.Body.String())
+					burstOther.Add(1)
 				}
-				got503.Add(1)
-			default:
-				t.Errorf("unexpected status %d: %s", r.Code, r.Body.String())
-			}
-		}()
-	}
-	close(start)
-	wg.Wait()
+			}()
+		}
+		close(burstStart)
+		burstWG.Wait()
+		if burst401.Load() > 5 || burst401.Load() < 1 || burst401.Load()+burst429.Load() != burstWorkers || burstOther.Load() != 0 {
+			t.Fatalf("burst 25 wrong logins: 401=%d 429=%d other=%d, want 401<=5 and remainder 429", burst401.Load(), burst429.Load(), burstOther.Load())
+		}
 
-	if got401.Load() < 1 || got503.Load() < 1 {
-		t.Fatalf("expected both 401 and 503 under concurrency cap=1, got 401=%d 503=%d", got401.Load(), got503.Load())
-	}
+		prodHasher, err := auth.NewPasswordHasher(auth.DefaultArgon2Params(), 1, 20*time.Millisecond)
+		if err != nil {
+			t.Fatalf("prod hasher: %v", err)
+		}
+		guardSvc, err := auth.NewService(st, auth.ServiceConfig{
+			Hasher: prodHasher,
+			RateLimiter: auth.NewLoginRateLimiter(auth.RateLimiterConfig{
+				Window:      60 * time.Second,
+				MaxFailures: 5,
+			}),
+		})
+		if err != nil {
+			t.Fatalf("guard service: %v", err)
+		}
+		guardHandler := guardSvc.Handler()
+
+		var wg sync.WaitGroup
+		var got401, got503 atomic.Int32
+		start := make(chan struct{})
+		for i := 0; i < 4; i++ {
+			i := i
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				r := doJSON(t, guardHandler, http.MethodPost, "/api/v1/auth/login",
+					fmt.Sprintf(`{"username":"nonexistent_%d","password":"SomePassword123!"}`, i),
+					"127.0.0.50:7000", nil)
+				switch r.Code {
+				case http.StatusUnauthorized:
+					got401.Add(1)
+				case http.StatusServiceUnavailable:
+					if r.Header().Get("Retry-After") != "1" {
+						t.Errorf("503 missing Retry-After: 1")
+					}
+					got503.Add(1)
+				default:
+					t.Errorf("unexpected status %d: %s", r.Code, r.Body.String())
+				}
+			}()
+		}
+		close(start)
+		wg.Wait()
+
+		if got401.Load() < 1 || got503.Load() < 1 {
+			t.Fatalf("expected both 401 and 503 under concurrency cap=1, got 401=%d 503=%d", got401.Load(), got503.Load())
+		}
+		remainingBudget := 5 - int(got401.Load())
+		for i := 0; i < remainingBudget; i++ {
+			r := doJSON(t, guardHandler, http.MethodPost, "/api/v1/auth/login",
+				`{"username":"nonexistent_follow","password":"SomePassword123!"}`,
+				"127.0.0.50:7000", nil)
+			if r.Code != http.StatusUnauthorized {
+				t.Fatalf("post-503 attempt %d status = %d, want 401 (503 should have released reservation)", i+1, r.Code)
+			}
+		}
+		rOver := doJSON(t, guardHandler, http.MethodPost, "/api/v1/auth/login",
+			`{"username":"nonexistent_follow","password":"SomePassword123!"}`,
+			"127.0.0.50:7000", nil)
+		if rOver.Code != http.StatusTooManyRequests {
+			t.Fatalf("attempt after exhausting remaining budget = %d, want 429", rOver.Code)
+		}
+	})
 }
 
 func TestProtocolHardeningLogoutAndBearerStrictness(t *testing.T) {
-	ctx := context.Background()
-	st, err := store.Open(ctx, store.Config{Driver: store.DriverSQLite, Path: filepath.Join(t.TempDir(), "proto.db")})
-	if err != nil {
-		t.Fatalf("open: %v", err)
-	}
-	t.Cleanup(func() { _ = st.Close() })
-	if err := st.Migrate(ctx); err != nil {
-		t.Fatalf("migrate: %v", err)
-	}
+	forEachDriver(t, func(t *testing.T, st *store.Store) {
+		var logoutEvent auth.RevocationEvent
+		hub := auth.NewRevocationHub()
+		hub.Subscribe(auth.RevocationObserverFunc(func(_ context.Context, ev auth.RevocationEvent) {
+			logoutEvent = ev
+		}))
 
-	var logoutEvent auth.RevocationEvent
-	hub := auth.NewRevocationHub()
-	hub.Subscribe(auth.RevocationObserverFunc(func(_ context.Context, ev auth.RevocationEvent) {
-		logoutEvent = ev
-	}))
+		svc := newTestService(t, st, auth.ServiceConfig{
+			AllowRegistration: true,
+			Revocations:       hub,
+		})
+		handler := svc.Handler()
 
-	svc := newTestService(t, st, auth.ServiceConfig{
-		AllowRegistration: true,
-		Revocations:       hub,
-	})
-	handler := svc.Handler()
-
-	// Healthz
-	if r := doJSON(t, handler, http.MethodGet, "/healthz", "", "127.0.0.1:8000", nil); r.Code != http.StatusOK {
-		t.Fatalf("healthz = %d", r.Code)
-	}
-
-	// Body > 16 KiB -> 413
-	huge := `{"username":"alice","password":"` + strings.Repeat("a", 17*1024) + `"}`
-	if r := doJSON(t, handler, http.MethodPost, "/api/v1/auth/register", huge, "127.0.0.1:8000", nil); r.Code != http.StatusRequestEntityTooLarge {
-		t.Fatalf("oversized body status = %d, want 413", r.Code)
-	}
-
-	// Unknown JSON fields, arrays, trailing JSON -> 400
-	for _, badBody := range []string{
-		`{"username":"alice","password":"CorrectPassword123!","extra":1}`,
-		`[]`,
-		`null`,
-		`{"username":"alice","password":"CorrectPassword123!"}{}`,
-	} {
-		if r := doJSON(t, handler, http.MethodPost, "/api/v1/auth/register", badBody, "127.0.0.1:8000", nil); r.Code != http.StatusBadRequest {
-			t.Fatalf("bad body %q status = %d, want 400", badBody, r.Code)
+		if r := doJSON(t, handler, http.MethodGet, "/healthz", "", "127.0.0.1:8000", nil); r.Code != http.StatusOK {
+			t.Fatalf("healthz = %d", r.Code)
 		}
-	}
 
-	// Register + login
-	if r := doJSON(t, handler, http.MethodPost, "/api/v1/auth/register",
-		`{"username":"charlie","password":"CorrectPassword123!"}`, "127.0.0.1:8000", nil); r.Code != http.StatusCreated {
-		t.Fatalf("register = %d", r.Code)
-	}
-	login := doJSON(t, handler, http.MethodPost, "/api/v1/auth/login",
-		`{"username":"charlie","password":"CorrectPassword123!"}`, "127.0.0.1:8000", nil)
-	var tok authTokens
-	if err := json.Unmarshal(login.Body.Bytes(), &tok); err != nil {
-		t.Fatalf("unmarshal: %v", err)
-	}
+		huge := `{"username":"alice","password":"` + strings.Repeat("a", 17*1024) + `"}`
+		if r := doJSON(t, handler, http.MethodPost, "/api/v1/auth/register", huge, "127.0.0.1:8000", nil); r.Code != http.StatusRequestEntityTooLarge {
+			t.Fatalf("oversized body status = %d, want 413", r.Code)
+		}
 
-	// Reject query token ?token=...
-	reqQuery := httptest.NewRequest(http.MethodGet, "/api/v1/auth/me?token="+tok.AccessToken, nil)
-	reqQuery.Header.Set("Authorization", "Bearer "+tok.AccessToken)
-	recQuery := httptest.NewRecorder()
-	handler.ServeHTTP(recQuery, reqQuery)
-	if recQuery.Code != http.StatusUnauthorized {
-		t.Fatalf("query token status = %d, want 401", recQuery.Code)
-	}
+		for _, badBody := range []string{
+			`{"username":"alice","password":"CorrectPassword123!","extra":1}`,
+			`[]`,
+			`null`,
+			`{"username":"alice","password":"CorrectPassword123!"}{}`,
+		} {
+			if r := doJSON(t, handler, http.MethodPost, "/api/v1/auth/register", badBody, "127.0.0.1:8000", nil); r.Code != http.StatusBadRequest {
+				t.Fatalf("bad body %q status = %d, want 400", badBody, r.Code)
+			}
+		}
 
-	// Reject multiple Authorization headers
-	reqMulti := httptest.NewRequest(http.MethodGet, "/api/v1/auth/me", nil)
-	reqMulti.Header.Add("Authorization", "Bearer "+tok.AccessToken)
-	reqMulti.Header.Add("Authorization", "Bearer "+tok.AccessToken)
-	recMulti := httptest.NewRecorder()
-	handler.ServeHTTP(recMulti, reqMulti)
-	if recMulti.Code != http.StatusUnauthorized {
-		t.Fatalf("multiple Authorization headers status = %d, want 401", recMulti.Code)
-	}
+		if r := doJSON(t, handler, http.MethodPost, "/api/v1/auth/register",
+			`{"username":"charlie","password":"CorrectPassword123!"}`, "127.0.0.1:8000", nil); r.Code != http.StatusCreated {
+			t.Fatalf("register = %d", r.Code)
+		}
+		login := doJSON(t, handler, http.MethodPost, "/api/v1/auth/login",
+			`{"username":"charlie","password":"CorrectPassword123!"}`, "127.0.0.1:8000", nil)
+		var tok authTokens
+		if err := json.Unmarshal(login.Body.Bytes(), &tok); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
 
-	// Logout -> 204, fires family.revoked, subsequent /me and /refresh fail 401.
-	logout := doJSON(t, handler, http.MethodPost, "/api/v1/auth/logout", "", "127.0.0.1:8000",
-		map[string]string{"Authorization": "Bearer " + tok.AccessToken})
-	if logout.Code != http.StatusNoContent {
-		t.Fatalf("logout status = %d, want 204", logout.Code)
-	}
-	if logoutEvent.Type != auth.RevocationTypeFamily || logoutEvent.UserID != tok.User.ID {
-		t.Fatalf("unexpected logout revocation event: %+v", logoutEvent)
-	}
-	if r := doJSON(t, handler, http.MethodGet, "/api/v1/auth/me", "", "127.0.0.1:8000",
-		map[string]string{"Authorization": "Bearer " + tok.AccessToken}); r.Code != http.StatusUnauthorized {
-		t.Fatalf("me after logout = %d, want 401", r.Code)
-	}
-	if r := doJSON(t, handler, http.MethodPost, "/api/v1/auth/refresh",
-		fmt.Sprintf(`{"refresh_token":%q}`, tok.RefreshToken), "127.0.0.1:8000", nil); r.Code != http.StatusUnauthorized {
-		t.Fatalf("refresh after logout = %d, want 401", r.Code)
-	}
-	_, _ = io.Copy(io.Discard, bytes.NewReader(nil))
+		reqQuery := httptest.NewRequest(http.MethodGet, "/api/v1/auth/me?token="+tok.AccessToken, nil)
+		reqQuery.Header.Set("Authorization", "Bearer "+tok.AccessToken)
+		recQuery := httptest.NewRecorder()
+		handler.ServeHTTP(recQuery, reqQuery)
+		if recQuery.Code != http.StatusUnauthorized {
+			t.Fatalf("query token status = %d, want 401", recQuery.Code)
+		}
+
+		reqMulti := httptest.NewRequest(http.MethodGet, "/api/v1/auth/me", nil)
+		reqMulti.Header.Add("Authorization", "Bearer "+tok.AccessToken)
+		reqMulti.Header.Add("Authorization", "Bearer "+tok.AccessToken)
+		recMulti := httptest.NewRecorder()
+		handler.ServeHTTP(recMulti, reqMulti)
+		if recMulti.Code != http.StatusUnauthorized {
+			t.Fatalf("multiple Authorization headers status = %d, want 401", recMulti.Code)
+		}
+
+		logout := doJSON(t, handler, http.MethodPost, "/api/v1/auth/logout", "", "127.0.0.1:8000",
+			map[string]string{"Authorization": "Bearer " + tok.AccessToken})
+		if logout.Code != http.StatusNoContent {
+			t.Fatalf("logout status = %d, want 204", logout.Code)
+		}
+		if logoutEvent.Type != auth.RevocationTypeFamily || logoutEvent.UserID != tok.User.ID {
+			t.Fatalf("unexpected logout revocation event: %+v", logoutEvent)
+		}
+		if r := doJSON(t, handler, http.MethodGet, "/api/v1/auth/me", "", "127.0.0.1:8000",
+			map[string]string{"Authorization": "Bearer " + tok.AccessToken}); r.Code != http.StatusUnauthorized {
+			t.Fatalf("me after logout = %d, want 401", r.Code)
+		}
+		if r := doJSON(t, handler, http.MethodPost, "/api/v1/auth/refresh",
+			fmt.Sprintf(`{"refresh_token":%q}`, tok.RefreshToken), "127.0.0.1:8000", nil); r.Code != http.StatusUnauthorized {
+			t.Fatalf("refresh after logout = %d, want 401", r.Code)
+		}
+	})
 }

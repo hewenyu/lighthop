@@ -5,7 +5,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"strings"
 
@@ -72,6 +74,20 @@ func newAdminHandler(st *store.Store, hub *auth.RevocationHub) http.Handler {
 
 func encodeAdminRevocationBody(userID string) ([]byte, error) {
 	return json.Marshal(adminRevocationRequest{UserID: userID})
+}
+
+func validateLoopbackAdminAddr(addr string) (string, error) {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return "", fmt.Errorf("invalid admin endpoint addr %q: %w", addr, err)
+	}
+	if host != "127.0.0.1" {
+		return "", fmt.Errorf("admin endpoint host %q must be 127.0.0.1", host)
+	}
+	if err := parsePort(port); err != nil {
+		return "", fmt.Errorf("admin endpoint port %q: %w", port, err)
+	}
+	return net.JoinHostPort(host, port), nil
 }
 
 func notifyAdminRevocationBestEffort(ctx context.Context, cfg Config, userID string) error {

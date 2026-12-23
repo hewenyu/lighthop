@@ -70,10 +70,6 @@ func parseListenPort(port string) error {
 }
 
 func (c Config) Validate() error {
-	return c.validate(false)
-}
-
-func (c Config) validate(allowEphemeralPort bool) error {
 	if strings.TrimSpace(c.ListenAddr) == "" {
 		return errors.New("listen_addr is required")
 	}
@@ -81,14 +77,8 @@ func (c Config) validate(allowEphemeralPort bool) error {
 	if err != nil {
 		return fmt.Errorf("listen_addr %q: %w", c.ListenAddr, err)
 	}
-	if allowEphemeralPort {
-		if err := parseListenPort(port); err != nil {
-			return fmt.Errorf("listen_addr %q: %w", c.ListenAddr, err)
-		}
-	} else {
-		if err := parsePort(port); err != nil {
-			return fmt.Errorf("listen_addr %q: %w", c.ListenAddr, err)
-		}
+	if err := parseListenPort(port); err != nil {
+		return fmt.Errorf("listen_addr %q: %w", c.ListenAddr, err)
 	}
 	if c.PublicURL != "" {
 		parsed, err := url.Parse(c.PublicURL)

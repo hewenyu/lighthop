@@ -111,11 +111,11 @@ func Start() (*Cluster, error) {
 			return nil, fmt.Errorf("write postgresql.conf: %w", err)
 		}
 
-		startCmd := exec.Command(pgCtlPath, "-D", dataDir, "-l", logFile, "-w", "start")
-		startCmd.Env = withEnv(os.Environ(), "PGHOST=127.0.0.1", "PGPORT="+strconv.Itoa(port))
-		if out, err := startCmd.CombinedOutput(); err != nil {
+		startEnv := withEnv(os.Environ(), "PGHOST=127.0.0.1", "PGPORT="+strconv.Itoa(port))
+		if out, err := runPgCtl(pgCtlPath, tempDir, startEnv, "-D", dataDir, "-l", logFile, "-w", "start"); err != nil {
+			_, _ = runPgCtl(pgCtlPath, tempDir, startEnv, "-D", dataDir, "-m", "immediate", "-w", "stop")
 			logBytes, _ := os.ReadFile(logFile)
-			lastErr = fmt.Errorf("pg_ctl start (port %d): %w\nstdout/stderr: %s\npostgres.log: %s", port, err, string(out), string(logBytes))
+			lastErr = fmt.Errorf("pg_ctl start (port %d): %w\nstdout/stderr: %s\npostgres.log: %s", port, err, out, string(logBytes))
 			continue
 		}
 
@@ -129,7 +129,7 @@ func Start() (*Cluster, error) {
 			port:      port,
 		}
 		if err := cluster.openAdminDB(); err != nil {
-			_ = cluster.Close()
+			_, _ = runPgCtl(pgCtlPath, tempDir, startEnv, "-D", dataDir, "-m", "immediate", "-w", "stop")
 			lastErr = fmt.Errorf("ping started postgres on port %d: %w", port, err)
 			continue
 		}
@@ -137,6 +137,28 @@ func Start() (*Cluster, error) {
 		return cluster, nil
 	}
 	return nil, lastErr
+}
+
+// runPgCtl captures output via a regular file instead of a pipe so background
+// postgres.exe on Windows cannot keep an inherited pipe open after pg_ctl exits.
+func runPgCtl(pgCtlPath, tempDir string, env []string, args ...string) (string, error) {
+	outFile, err := os.CreateTemp(tempDir, "pgctl-*.out")
+	if err != nil {
+		return "", fmt.Errorf("create pg_ctl output file: %w", err)
+	}
+	outPath := outFile.Name()
+	defer func() {
+		_ = os.Remove(outPath)
+	}()
+
+	cmd := exec.Command(pgCtlPath, args...)
+	cmd.Env = env
+	cmd.Stdout = outFile
+	cmd.Stderr = outFile
+	runErr := cmd.Run()
+	_ = outFile.Close()
+	outBytes, _ := os.ReadFile(outPath)
+	return string(outBytes), runErr
 }
 
 func (c *Cluster) openAdminDB() error {
@@ -174,10 +196,9 @@ func (c *Cluster) Close() error {
 		}
 	}
 	if c.managed {
-		stopCmd := exec.Command(c.pgCtlPath, "-D", c.dataDir, "-m", "immediate", "-w", "stop")
-		stopCmd.Env = withEnv(os.Environ(), "PGHOST=127.0.0.1", "PGPORT="+strconv.Itoa(c.port))
-		if out, err := stopCmd.CombinedOutput(); err != nil {
-			errs = append(errs, fmt.Errorf("pg_ctl stop: %w (%s)", err, strings.TrimSpace(string(out))))
+		stopEnv := withEnv(os.Environ(), "PGHOST=127.0.0.1", "PGPORT="+strconv.Itoa(c.port))
+		if out, err := runPgCtl(c.pgCtlPath, c.tempDir, stopEnv, "-D", c.dataDir, "-m", "immediate", "-w", "stop"); err != nil {
+			errs = append(errs, fmt.Errorf("pg_ctl stop: %w (%s)", err, strings.TrimSpace(out)))
 		}
 		if err := os.RemoveAll(c.tempDir); err != nil {
 			errs = append(errs, fmt.Errorf("remove postgres temp dir: %w", err))

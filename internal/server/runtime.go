@@ -83,7 +83,7 @@ type Server struct {
 }
 
 func NewServer(ctx context.Context, cfg Config, opts ...Option) (*Server, error) {
-	if err := cfg.validate(true); err != nil {
+	if err := cfg.Validate(); err != nil {
 		return nil, fmt.Errorf("invalid configuration: %w", err)
 	}
 	var o serverOptions

@@ -64,6 +64,9 @@ func BuildSQLiteURI(path string) (string, error) {
 		return "", fmt.Errorf("sqlite path %q must be a filesystem path", path)
 	}
 	slashed := filepath.ToSlash(trimmed)
+	if len(slashed) >= 3 && ((slashed[0] >= 'a' && slashed[0] <= 'z') || (slashed[0] >= 'A' && slashed[0] <= 'Z')) && slashed[1] == ':' && slashed[2] == '\\' {
+		slashed = strings.ReplaceAll(slashed, "\\", "/")
+	}
 	escaped := strings.NewReplacer(
 		"%", "%25",
 		"?", "%3F",
