@@ -442,3 +442,65 @@ func TestAdminUnixSocketGuards(t *testing.T) {
 		})
 	}
 }
+
+func TestServeRejectsExistingInsecureAdminRuntimeDirWithoutChmod(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		return
+	}
+	baseDir, err := os.MkdirTemp("/tmp", "lh-mode-")
+	if err != nil {
+		t.Fatalf("mkdirtemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(baseDir) })
+
+	insecureDir := filepath.Join(baseDir, "runtime-0755")
+	if err := os.Mkdir(insecureDir, 0o755); err != nil {
+		t.Fatalf("mkdir insecure dir: %v", err)
+	}
+	if err := os.Chmod(insecureDir, 0o755); err != nil {
+		t.Fatalf("chmod insecure dir: %v", err)
+	}
+
+	cfg := DefaultConfig()
+	cfg.ListenAddr = "127.0.0.1:0"
+	cfg.Database = store.Config{
+		Driver: store.DriverSQLite,
+		Path:   filepath.Join(t.TempDir(), "serve-insecure.db"),
+	}
+	cfg.Admin.RuntimeDir = insecureDir
+	raw, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatalf("marshal config: %v", err)
+	}
+	cfgPath := writeConfig(t, string(raw))
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	var stdout, stderr syncBuffer
+	done := make(chan int, 1)
+	go func() {
+		done <- RunWithStdin(ctx, []string{"serve", "--config", cfgPath}, strings.NewReader(""), &stdout, &stderr)
+	}()
+
+	var code int
+	select {
+	case code = <-done:
+	case <-time.After(1 * time.Second):
+		cancel()
+		code = <-done
+	}
+
+	if code != 1 {
+		t.Fatalf("serve exit = %d, want 1 (stdout=%q stderr=%q)", code, stdout.String(), stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "has mode 0755, want 0700") {
+		t.Fatalf("stderr = %q, want mode 0755 rejection", stderr.String())
+	}
+	info, err := os.Lstat(insecureDir)
+	if err != nil {
+		t.Fatalf("lstat insecure dir: %v", err)
+	}
+	if got := info.Mode().Perm(); got != 0o755 {
+		t.Fatalf("existing admin runtime dir mode modified: got %04o, want 0755", got)
+	}
+}

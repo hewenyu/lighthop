@@ -194,7 +194,9 @@ func (rl *LoginRateLimiter) reserveKey(key string, now time.Time) (bool, int) {
 		return true, 0
 	}
 
-	evictIfFull(shard)
+	if !evictIfFull(shard, cutoff) {
+		return false, 1
+	}
 	entry := &rateLimitEntry{
 		key:      key,
 		inFlight: 1,
@@ -219,7 +221,9 @@ func (rl *LoginRateLimiter) commitFailureKey(key string, now time.Time) {
 		shard.lru.MoveToFront(elem)
 		return
 	}
-	evictIfFull(shard)
+	if !evictIfFull(shard, cutoff) {
+		return
+	}
 	entry := &rateLimitEntry{
 		key:      key,
 		failures: []time.Time{now},
@@ -250,22 +254,33 @@ func (rl *LoginRateLimiter) releaseKey(key string, clearFailures bool) {
 	}
 }
 
-func evictIfFull(shard *rateLimitShard) {
+func evictIfFull(shard *rateLimitShard, cutoff time.Time) bool {
 	if shard.lru.Len() < shard.maxSize {
-		return
+		return true
 	}
-	victim := shard.lru.Back()
+	var victim *list.Element
 	for cur := shard.lru.Back(); cur != nil; cur = cur.Prev() {
-		if cur.Value.(*rateLimitEntry).inFlight == 0 {
+		entry := cur.Value.(*rateLimitEntry)
+		if entry.inFlight != 0 {
+			continue
+		}
+		entry.failures = pruneOld(entry.failures, cutoff)
+		if len(entry.failures) == 0 {
+			delete(shard.entries, entry.key)
+			shard.lru.Remove(cur)
+			return true
+		}
+		if victim == nil {
 			victim = cur
-			break
 		}
 	}
-	if victim != nil {
-		evicted := victim.Value.(*rateLimitEntry)
-		delete(shard.entries, evicted.key)
-		shard.lru.Remove(victim)
+	if victim == nil {
+		return false
 	}
+	evicted := victim.Value.(*rateLimitEntry)
+	delete(shard.entries, evicted.key)
+	shard.lru.Remove(victim)
+	return true
 }
 
 func pruneOld(timestamps []time.Time, cutoff time.Time) []time.Time {

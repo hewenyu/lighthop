@@ -40,6 +40,7 @@ func defaultShortAdminRuntimeDir(tag string) string {
 
 func ensurePrivateUnixDir(dir string, create bool) error {
 	dir = filepath.Clean(dir)
+	createdByUs := false
 	info, err := os.Lstat(dir)
 	if err != nil {
 		if !errors.Is(err, os.ErrNotExist) || !create {
@@ -51,8 +52,11 @@ func ensurePrivateUnixDir(dir string, create bool) error {
 				return fmt.Errorf("create admin runtime parent dir %s: %w", parent, err)
 			}
 		}
-		if err := os.Mkdir(dir, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
-			return fmt.Errorf("create admin runtime dir %s: %w", dir, err)
+		mkErr := os.Mkdir(dir, 0o700)
+		if mkErr == nil {
+			createdByUs = true
+		} else if !errors.Is(mkErr, os.ErrExist) {
+			return fmt.Errorf("create admin runtime dir %s: %w", dir, mkErr)
 		}
 		info, err = os.Lstat(dir)
 		if err != nil {
@@ -73,7 +77,7 @@ func ensurePrivateUnixDir(dir string, create bool) error {
 		return fmt.Errorf("admin runtime dir %s owner uid %d != euid %d", dir, stat.Uid, os.Geteuid())
 	}
 	if perm := info.Mode().Perm(); perm != 0o700 {
-		if !create {
+		if !createdByUs {
 			return fmt.Errorf("admin runtime dir %s has mode %04o, want 0700", dir, perm)
 		}
 		if err := os.Chmod(dir, 0o700); err != nil {
