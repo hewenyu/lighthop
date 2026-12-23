@@ -1432,3 +1432,12 @@ test('Go module path is validated and used dynamically for isolation checks', ()
     assert.match(res.stderr, /Server dependency isolation broken: example\.com\/tampered\/internal\/relay/u)
   })
 })
+
+test('Relay is isolated from SQL database and password hashing stacks', () => {
+  withSandbox((root) => {
+    writeFixture(root, 'internal/relay/relay.go', 'package relay\n\nimport _ "database/sql"\n')
+  }, (_root, res) => {
+    assert.equal(res.status, 1)
+    assert.match(res.stderr, /Relay dependency isolation broken: database\/sql/u)
+  })
+})

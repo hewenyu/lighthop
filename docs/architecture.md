@@ -8,7 +8,7 @@
 |---|---|---|---|
 | 客户端核心 | 画面采集与编解码、音频同步、输入注入、端到端加密、P2P 打洞、中继隧道与原生渲染边界 | C++20，纯 C ABI v1（[core/README.md](../core/README.md)） | 各终端本地 |
 | 客户端界面 | 跨平台交互界面、设备列表管理、桌面与移动端操控模式切换、连接路径与画质模式控制 | [NSH (Native Shell)](https://github.com/longbridge/nsh) 纯 TSX 桌面控制面（[app/README.md](../app/README.md)），零业务 Rust | 各终端本地 |
-| 控制服务端（`Server`） | 账号认证、设备注册、在线状态同步、节点信令与中继目录分发 | Go（`internal/server`、`cmd/lighthop-server`） | 私有化自托管 |
+| 控制服务端（`Server`） | 账号认证、设备注册、在线状态同步、节点信令与中继目录分发 | Go（[internal/server/README.md](../internal/server/README.md)、`cmd/lighthop-server`） | 私有化自托管 |
 | 独立中继节点（`Relay`） | P2P 不可达时对端到端加密密文执行盲转发 | Go（`internal/relay`、`cmd/lighthop-relay`） | 公共中继或私有化自建 |
 
 ## 平台角色
@@ -49,7 +49,7 @@ flowchart LR
 
 - **外层盲路由帧**：`protocol/` 定义固定 32 字节大端头部 `WireHeaderV1`、整帧 1200 字节上限与同端口 RFC 5389 STUN 分流规则；Go `internal/wire` 与 C++ `lighthop::wire` 对称实现并共同读取 [protocol/wire-v1-vectors.json](../protocol/wire-v1-vectors.json)，契约见 [protocol/README.md](../protocol/README.md)。
 - **C++ 核心与前端**：`core/` 静态集成 `libsodium`（加密与随机数）与 `libopus`（低延迟音频编解码），通过 `core/include/lighthop_core.h` 暴露纯 C ABI v1（含代际会话句柄、回调排空栅栏、桌面窗口生命周期钩子与 `127.0.0.1` 鉴权 WebSocket IPC 服务）；`app/` 以纯 TSX NSH 承载控制面，通过 `SessionBridge` 经 `Authorization: Bearer` 仅连接 `ws://127.0.0.1:<port>/ipc`，不包含业务 Rust。
-- **Go 独立部署单元**：`internal/server` 与 `internal/relay` 双向依赖隔离，`internal/wire` 不依赖二者；由 `scripts/governance/verify-boundaries.mjs` 强制校验。
+- **Go 独立部署单元**：`internal/server`（双数据库 SQLite/PostgreSQL 存储、本地 Argon2id 鉴权 API、账号 CLI 与本地 Admin 即时吊销通道，见 [internal/server/README.md](../internal/server/README.md)）与 `internal/relay` 双向依赖隔离，`internal/relay` 同时禁止引入 `database/sql`、SQLite/PostgreSQL 驱动与 `argon2`，`internal/wire` 不依赖二者；由 `scripts/governance/verify-boundaries.mjs` 强制校验。
 - **许可证与依赖**：仓库自有文件统一 `SPDX-License-Identifier: LicenseRef-MITNC-1.0`；第三方依赖登记于 [dependency-licenses.json](../scripts/governance/dependency-licenses.json) 允许宽松 SPDX 白名单。
 
 ## 相关决策记录
@@ -58,3 +58,4 @@ flowchart LR
 - [纯 TSX NSH 控制面与 C++20 核心边界](../.agents/notes/proposed/architecture/2026-12-23-pure-tsx-nsh-and-cpp-core-boundary.md)
 - [固定 32 字节外层线协议头部与同端口 STUN 分流](../.agents/notes/proposed/architecture/2026-12-23-fixed-32b-outer-wire-header-and-stun-demux.md)
 - [桌面回环鉴权 WebSocket IPC 与代际回调排空栅栏](../.agents/notes/proposed/architecture/2026-12-23-loopback-websocket-ipc-and-callback-drain-barrier.md)
+- [双数据库存储、Argon2id 鉴权与本地即时吊销通道](../.agents/notes/proposed/architecture/2026-12-23-dual-driver-storage-argon2id-auth-and-instant-revocation.md)

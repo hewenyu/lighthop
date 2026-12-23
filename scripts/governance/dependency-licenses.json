@@ -22,6 +22,246 @@
       "name": "opus",
       "version": "https://downloads.xiph.org/releases/opus/opus-1.6.1.tar.gz",
       "license": "BSD-3-Clause"
+    },
+    {
+      "ecosystem": "go",
+      "name": "github.com/davecgh/go-spew",
+      "version": "v1.1.1",
+      "license": "ISC"
+    },
+    {
+      "ecosystem": "go",
+      "name": "github.com/dustin/go-humanize",
+      "version": "v1.0.1",
+      "license": "MIT"
+    },
+    {
+      "ecosystem": "go",
+      "name": "github.com/google/go-cmp",
+      "version": "v0.6.0",
+      "license": "BSD-3-Clause"
+    },
+    {
+      "ecosystem": "go",
+      "name": "github.com/google/pprof",
+      "version": "v0.0.0-20250317173921-a4b03ec1a45e",
+      "license": "Apache-2.0"
+    },
+    {
+      "ecosystem": "go",
+      "name": "github.com/google/uuid",
+      "version": "v1.6.0",
+      "license": "BSD-3-Clause"
+    },
+    {
+      "ecosystem": "go",
+      "name": "github.com/jackc/pgpassfile",
+      "version": "v1.0.0",
+      "license": "MIT"
+    },
+    {
+      "ecosystem": "go",
+      "name": "github.com/jackc/pgservicefile",
+      "version": "v0.0.0-20240606120523-5a60cdf6a761",
+      "license": "MIT"
+    },
+    {
+      "ecosystem": "go",
+      "name": "github.com/jackc/pgx/v5",
+      "version": "v5.7.6",
+      "license": "MIT"
+    },
+    {
+      "ecosystem": "go",
+      "name": "github.com/jackc/puddle/v2",
+      "version": "v2.2.2",
+      "license": "MIT"
+    },
+    {
+      "ecosystem": "go",
+      "name": "github.com/kr/pretty",
+      "version": "v0.3.0",
+      "license": "MIT"
+    },
+    {
+      "ecosystem": "go",
+      "name": "github.com/mattn/go-isatty",
+      "version": "v0.0.20",
+      "license": "MIT"
+    },
+    {
+      "ecosystem": "go",
+      "name": "github.com/ncruces/go-strftime",
+      "version": "v0.1.9",
+      "license": "MIT"
+    },
+    {
+      "ecosystem": "go",
+      "name": "github.com/pmezard/go-difflib",
+      "version": "v1.0.0",
+      "license": "BSD-3-Clause"
+    },
+    {
+      "ecosystem": "go",
+      "name": "github.com/remyoudompheng/bigfft",
+      "version": "v0.0.0-20230129092748-24d4a6f8daec",
+      "license": "BSD-3-Clause"
+    },
+    {
+      "ecosystem": "go",
+      "name": "github.com/stretchr/objx",
+      "version": "v0.1.0",
+      "license": "MIT"
+    },
+    {
+      "ecosystem": "go",
+      "name": "github.com/stretchr/testify",
+      "version": "v1.8.1",
+      "license": "MIT"
+    },
+    {
+      "ecosystem": "go",
+      "name": "golang.org/x/crypto",
+      "version": "v0.46.0",
+      "license": "BSD-3-Clause"
+    },
+    {
+      "ecosystem": "go",
+      "name": "golang.org/x/exp",
+      "version": "v0.0.0-20250620022241-b7579e27df2b",
+      "license": "BSD-3-Clause"
+    },
+    {
+      "ecosystem": "go",
+      "name": "golang.org/x/mod",
+      "version": "v0.30.0",
+      "license": "BSD-3-Clause"
+    },
+    {
+      "ecosystem": "go",
+      "name": "golang.org/x/net",
+      "version": "v0.47.0",
+      "license": "BSD-3-Clause"
+    },
+    {
+      "ecosystem": "go",
+      "name": "golang.org/x/sync",
+      "version": "v0.19.0",
+      "license": "BSD-3-Clause"
+    },
+    {
+      "ecosystem": "go",
+      "name": "golang.org/x/sys",
+      "version": "v0.39.0",
+      "license": "BSD-3-Clause"
+    },
+    {
+      "ecosystem": "go",
+      "name": "golang.org/x/term",
+      "version": "v0.38.0",
+      "license": "BSD-3-Clause"
+    },
+    {
+      "ecosystem": "go",
+      "name": "golang.org/x/text",
+      "version": "v0.32.0",
+      "license": "BSD-3-Clause"
+    },
+    {
+      "ecosystem": "go",
+      "name": "golang.org/x/tools",
+      "version": "v0.39.0",
+      "license": "BSD-3-Clause"
+    },
+    {
+      "ecosystem": "go",
+      "name": "gopkg.in/check.v1",
+      "version": "v1.0.0-20201130134442-10cb98267c6c",
+      "license": "BSD-2-Clause"
+    },
+    {
+      "ecosystem": "go",
+      "name": "gopkg.in/yaml.v3",
+      "version": "v3.0.1",
+      "license": "MIT AND Apache-2.0"
+    },
+    {
+      "ecosystem": "go",
+      "name": "modernc.org/cc/v4",
+      "version": "v4.26.5",
+      "license": "BSD-3-Clause"
+    },
+    {
+      "ecosystem": "go",
+      "name": "modernc.org/ccgo/v4",
+      "version": "v4.28.1",
+      "license": "BSD-3-Clause"
+    },
+    {
+      "ecosystem": "go",
+      "name": "modernc.org/fileutil",
+      "version": "v1.3.40",
+      "license": "BSD-3-Clause"
+    },
+    {
+      "ecosystem": "go",
+      "name": "modernc.org/gc/v2",
+      "version": "v2.6.5",
+      "license": "BSD-3-Clause"
+    },
+    {
+      "ecosystem": "go",
+      "name": "modernc.org/goabi0",
+      "version": "v0.2.0",
+      "license": "BSD-3-Clause"
+    },
+    {
+      "ecosystem": "go",
+      "name": "modernc.org/libc",
+      "version": "v1.66.10",
+      "license": "BSD-3-Clause"
+    },
+    {
+      "ecosystem": "go",
+      "name": "modernc.org/mathutil",
+      "version": "v1.7.1",
+      "license": "BSD-3-Clause"
+    },
+    {
+      "ecosystem": "go",
+      "name": "modernc.org/memory",
+      "version": "v1.11.0",
+      "license": "BSD-3-Clause"
+    },
+    {
+      "ecosystem": "go",
+      "name": "modernc.org/opt",
+      "version": "v0.1.4",
+      "license": "BSD-3-Clause"
+    },
+    {
+      "ecosystem": "go",
+      "name": "modernc.org/sortutil",
+      "version": "v1.2.1",
+      "license": "BSD-3-Clause"
+    },
+    {
+      "ecosystem": "go",
+      "name": "modernc.org/sqlite",
+      "version": "v1.43.0",
+      "license": "BSD-3-Clause"
+    },
+    {
+      "ecosystem": "go",
+      "name": "modernc.org/strutil",
+      "version": "v1.2.1",
+      "license": "BSD-3-Clause"
+    },
+    {
+      "ecosystem": "go",
+      "name": "modernc.org/token",
+      "version": "v1.1.0",
+      "license": "BSD-3-Clause"
     }
   ]
 }

@@ -6,7 +6,7 @@
 
 | 组件 | 工具与版本 |
 |---|---|
-| Go 控制服务端与中继 | Go `1.27.3`（`go.mod` 声明 `go 1.27.0`；仅用标准库，零第三方依赖） |
+| Go 控制服务端与中继 | Go `1.27.3`（`go.mod` 声明 `go 1.27.0`，全仓支持 `CGO_ENABLED=0` 纯 Go 构建）；PostgreSQL `16`（`initdb`/`pg_ctl` 或设置 `LIGHTHOP_TEST_PG_DSN`，用于运行真实双驱动集成测试） |
 | C++20 客户端核心 | CMake `3.22+`、支持 C11 与 C++20 的 C/C++ 编译器；兼容 Unix Makefiles 与 Windows Visual Studio 多配置生成器，不依赖 `ninja` 或 `pkg-config` |
 | NSH 桌面控制面 | Node.js `20+`（运行治理脚本）；NSH CLI `v0.6.1` |
 
@@ -39,22 +39,24 @@ node --test scripts/governance/verify-boundaries.test.mjs
 - `verify-doc-budgets.mjs`：按 [doc-budgets.manifest.json](../scripts/governance/doc-budgets.manifest.json) 校验常驻文档字数上限；`--list` 打印各文档用量与占比，`--base origin/main` 阻止无理由抬高上限。
 - `verify-agent-notes.mjs`：校验 `.agents/notes/` 的路径与格式；`--base origin/main` 冻结 `archived/` 与 `rejected/` 笔记。
 - `verify-md-links.mjs`：校验仓内 Markdown 相对链接与锚点。
-- `verify-boundaries.mjs`：校验单一根 `go.mod`（模块路径与 Server / Relay / Wire 双向依赖隔离）、零业务 Rust（含全仓 `nsh.json`）、自有许可证一致性（`LicenseRef-MITNC-1.0`），以及第三方依赖许可证白名单台账 [dependency-licenses.json](../scripts/governance/dependency-licenses.json)。台账每条依赖登记 `ecosystem`（`go` / `npm` / `cmake` / `third_party`）、`name`、`version`、`license`，`allowed_spdx` 限定允许的宽松 SPDX 集合；含依赖的 `package.json`（含 `third_party/`）仅接受标准 JSON `package-lock.json`（拒绝 `pnpm-lock.yaml`、`pnpm-workspace.yaml`、`yarn.lock`、`bun.lock`、`bun.lockb`、`npm-shrinkwrap.json` 及指向禁用锁文件/受检清单/Rust/`third_party/` 的符号链接）。回归测试位于 `scripts/governance/verify-boundaries.test.mjs`，设计取舍见[门禁与多平台 CI 决策笔记](../.agents/notes/proposed/process/2026-12-23-mechanical-boundary-license-gates-and-multi-os-ci.md)。
+- `verify-boundaries.mjs`：校验单一根 `go.mod`（模块路径、Server / Relay / Wire 双向依赖隔离，以及 Relay 禁止依赖 `database/sql`、SQL 驱动与 `argon2`）、零业务 Rust（含全仓 `nsh.json`）、自有许可证一致性（`LicenseRef-MITNC-1.0`），以及第三方依赖许可证白名单台账 [dependency-licenses.json](../scripts/governance/dependency-licenses.json)。台账每条依赖登记 `ecosystem`（`go` / `npm` / `cmake` / `third_party`）、`name`、`version`、`license`，`allowed_spdx` 限定允许的宽松 SPDX 集合；含依赖的 `package.json`（含 `third_party/`）仅接受标准 JSON `package-lock.json`（拒绝 `pnpm-lock.yaml`、`pnpm-workspace.yaml`、`yarn.lock`、`bun.lock`、`bun.lockb`、`npm-shrinkwrap.json` 及指向禁用锁文件/受检清单/Rust/`third_party/` 的符号链接）。回归测试位于 `scripts/governance/verify-boundaries.test.mjs`，设计取舍见[门禁与多平台 CI 决策笔记](../.agents/notes/proposed/process/2026-12-23-mechanical-boundary-license-gates-and-multi-os-ci.md)。
 
 4 个脚本均支持 `--root <dir>`、`--help`、`--version`，退出码 `0` 通过、`1` 违规、`2` 用法或环境错误。
 
 ## Go
 
 ```sh
-go build ./...
-go test -race -v ./...
+CGO_ENABLED=0 go build ./...
+go test -race -count=1 -v ./...
 go run ./cmd/lighthop-server --version
 go run ./cmd/lighthop-server --validate-config
+go run ./cmd/lighthop-server serve --config server.json
+go run ./cmd/lighthop-server user list --config server.json
 go run ./cmd/lighthop-relay --version
 go run ./cmd/lighthop-relay --validate-config
 ```
 
-`--config <path>` 传入 JSON 配置文件，`--validate-config` 校验默认配置或指定文件后退出。`cmd/lighthop-server` 与 `cmd/lighthop-relay` 为独立入口，互不依赖。跨语言协议向量由 `internal/wire` 读取 [protocol/wire-v1-vectors.json](../protocol/wire-v1-vectors.json)。
+`--config <path>` 传入 JSON 配置文件，`--validate-config` 校验默认配置或指定文件后退出。`cmd/lighthop-server` 与 `cmd/lighthop-relay` 为独立入口，互不依赖；控制服务端存储、鉴权与账号管理 CLI 契约见 [internal/server/README.md](../internal/server/README.md)。Go 测试默认同时实跑真实 SQLite 与真实 PostgreSQL：设置 `LIGHTHOP_TEST_PG_DSN` 时直接使用外部实例并以独立随机 `SCHEMA` 隔离；未设置时由 `internal/server/pgtest` 查找本机 `initdb`/`pg_ctl` 拉起临时 PostgreSQL 集群，缺失时直接报错，不跳过用例。跨语言协议向量由 `internal/wire` 读取 [protocol/wire-v1-vectors.json](../protocol/wire-v1-vectors.json)。
 
 ## C++20 核心
 
