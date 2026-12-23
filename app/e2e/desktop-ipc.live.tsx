@@ -1,0 +1,117 @@
+import { expect, open, test } from "nsh/test";
+import {
+  IpcRpcError,
+  readEndpointFromEnv,
+  SessionBridge,
+  type SessionEvent,
+} from "../SessionBridge";
+
+async function waitForCondition(
+  predicate: () => boolean,
+  timeoutMs = 3000,
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (predicate()) return;
+    await new Promise<void>((resolve) => {
+      setTimeout(resolve, 20);
+    });
+  }
+  throw new Error("Timed out waiting for condition");
+}
+
+test("SessionBridge completes live authenticated session lifecycle and receives C++ push events", async () => {
+  const endpoint = readEndpointFromEnv();
+  expect(endpoint).not.toBeNull();
+
+  const bridge = await SessionBridge.connect(endpoint!);
+  const events: SessionEvent[] = [];
+  bridge.onEvent((event) => {
+    events.push(event);
+  });
+
+  const status = await bridge.engineStatus();
+  expect(status.abiVersion).toBe(1);
+  expect(status.coreVersion).toBe("0.1.0");
+
+  const created = await bridge.createSession();
+  expect(/^[1-9][0-9]*$/.test(created.handle)).toBe(true);
+  expect(created.state).toBe("stopped");
+
+  const started = await bridge.startSession(created.handle);
+  expect(started.state).toBe("running");
+  expect(started.windowOpen).toBe(true);
+
+  await waitForCondition(() =>
+    events.some(
+      (e) =>
+        e.event === "session.state" &&
+        e.handle === created.handle &&
+        e.state === "running" &&
+        e.windowOpen,
+    ),
+  );
+
+  const emitted = await bridge.emitSessionEvent(created.handle, 1001, "9001");
+  expect(emitted.emitted).toBe(true);
+
+  await waitForCondition(() =>
+    events.some(
+      (e) =>
+        e.event === "session.custom" &&
+        e.handle === created.handle &&
+        e.eventType === 1001 &&
+        e.eventValue === "9001",
+    ),
+  );
+
+  const stopped = await bridge.stopSession(created.handle);
+  expect(stopped.state).toBe("stopped");
+  expect(stopped.windowOpen).toBe(false);
+
+  await waitForCondition(() =>
+    events.some(
+      (e) =>
+        e.event === "session.state" &&
+        e.handle === created.handle &&
+        e.state === "stopped" &&
+        !e.windowOpen,
+    ),
+  );
+
+  const destroyed = await bridge.destroySession(created.handle);
+  expect(destroyed.destroyed).toBe(true);
+
+  let staleError: unknown = null;
+  try {
+    await bridge.getSessionState(created.handle);
+  } catch (err) {
+    staleError = err;
+  }
+  expect(staleError instanceof IpcRpcError).toBe(true);
+  expect((staleError as IpcRpcError).code).toBe(-5);
+
+  await bridge.close();
+});
+
+test("App TSX UI drives live C++ Core session controls over authenticated IPC", async () => {
+  const app = await open("../App.tsx", { network: "live" });
+  expect(app.texts()).toContain("核心就绪");
+
+  await app.press("id:connect-core");
+  await app.waitFor("核心已连接 v0.1.0");
+
+  await app.press("id:start-session");
+  await app.waitFor("会话运行中");
+  await app.waitFor("窗口已打开");
+
+  await app.press("id:emit-frame-ack");
+  await app.waitFor("帧回执 9001");
+
+  await app.press("id:stop-session");
+  await app.waitFor("会话已停止");
+  await app.waitFor("窗口已关闭");
+
+  await app.press("id:destroy-session");
+  await app.waitFor("会话已销毁");
+});

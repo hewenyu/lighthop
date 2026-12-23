@@ -7,6 +7,7 @@ test("shows saved server, empty device list, path and quality defaults", async (
   expect(texts).toContain("暂无设备");
   expect(texts).toContain("P2P 直连");
   expect(texts).toContain("文字清晰");
+  expect(texts).toContain("核心离线");
   expect(app.value("id:server-address")).toBe("https://lighthop.local");
 });
 

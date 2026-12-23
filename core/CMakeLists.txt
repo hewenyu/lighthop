@@ -9,18 +9,36 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
 find_package(Threads REQUIRED)
+include(cmake/dependencies.cmake)
 
 add_library(lighthop_core STATIC
+    src/audio_codec.cpp
+    src/crypto.cpp
     src/engine.cpp
+    src/ipc_server.cpp
     src/wire.cpp
 )
 target_include_directories(lighthop_core PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include
 )
+target_link_libraries(lighthop_core PRIVATE
+    lighthop_sodium
+    opus
+    Threads::Threads
+)
+if(WIN32)
+    target_link_libraries(lighthop_core PRIVATE ws2_32 advapi32)
+endif()
+
+add_executable(lighthop_ipc_daemon src/ipc_daemon.cpp)
+target_link_libraries(lighthop_ipc_daemon PRIVATE lighthop_core Threads::Threads)
+
 if(MSVC)
     target_compile_options(lighthop_core PRIVATE /W4)
+    target_compile_options(lighthop_ipc_daemon PRIVATE /W4)
 else()
     target_compile_options(lighthop_core PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion)
+    target_compile_options(lighthop_ipc_daemon PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion)
 endif()
 
 enable_testing()
@@ -41,12 +59,36 @@ add_executable(wire_test tests/wire_test.cpp)
 target_link_libraries(wire_test PRIVATE lighthop_core)
 add_test(NAME wire_test COMMAND wire_test "${CMAKE_CURRENT_SOURCE_DIR}/../protocol/wire-v1-vectors.json")
 
+add_executable(crypto_audio_test tests/crypto_audio_test.cpp)
+target_link_libraries(crypto_audio_test PRIVATE lighthop_core)
+add_test(NAME crypto_audio_test COMMAND crypto_audio_test)
+
+add_executable(session_lifecycle_test tests/session_lifecycle_test.cpp)
+target_link_libraries(session_lifecycle_test PRIVATE lighthop_core Threads::Threads)
+add_test(NAME session_lifecycle_test COMMAND session_lifecycle_test)
+
+add_executable(ipc_server_test tests/ipc_server_test.cpp)
+target_link_libraries(ipc_server_test PRIVATE lighthop_core Threads::Threads)
+if(WIN32)
+    target_link_libraries(ipc_server_test PRIVATE ws2_32)
+endif()
+add_test(NAME ipc_server_test COMMAND ipc_server_test)
+
+set(_lighthop_test_targets
+    c_abi_smoke_test
+    engine_abi_test
+    handle_table_test
+    wire_test
+    crypto_audio_test
+    session_lifecycle_test
+    ipc_server_test
+)
 if(MSVC)
-    foreach(test_target c_abi_smoke_test engine_abi_test handle_table_test wire_test)
+    foreach(test_target ${_lighthop_test_targets})
         target_compile_options(${test_target} PRIVATE /W4)
     endforeach()
 else()
-    foreach(test_target c_abi_smoke_test engine_abi_test handle_table_test wire_test)
+    foreach(test_target ${_lighthop_test_targets})
         target_compile_options(${test_target} PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion)
     endforeach()
 endif()

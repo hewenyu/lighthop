@@ -74,3 +74,8 @@ jobs:
           nsh check
           nsh test
           nsh build
+
+      - name: Desktop C++ Core <-> NSH authenticated IPC E2E
+        shell: bash
+        run: |
+          node scripts/verify-desktop-ipc-e2e.mjs

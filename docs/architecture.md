@@ -48,7 +48,7 @@ flowchart LR
 ## 工程模块与协议边界
 
 - **外层盲路由帧**：`protocol/` 定义固定 32 字节大端头部 `WireHeaderV1`、整帧 1200 字节上限与同端口 RFC 5389 STUN 分流规则；Go `internal/wire` 与 C++ `lighthop::wire` 对称实现并共同读取 [protocol/wire-v1-vectors.json](../protocol/wire-v1-vectors.json)，契约见 [protocol/README.md](../protocol/README.md)。
-- **C++ 核心与前端**：`core/` 只通过 `core/include/lighthop_core.h` 暴露纯 C ABI v1，内部实现代际句柄表与线协议编解码；`app/` 以纯 TSX NSH 承载控制面，不包含业务 Rust。
+- **C++ 核心与前端**：`core/` 静态集成 `libsodium`（加密与随机数）与 `libopus`（低延迟音频编解码），通过 `core/include/lighthop_core.h` 暴露纯 C ABI v1（含代际会话句柄、回调排空栅栏、桌面窗口生命周期钩子与 `127.0.0.1` 鉴权 WebSocket IPC 服务）；`app/` 以纯 TSX NSH 承载控制面，通过 `SessionBridge` 经 `Authorization: Bearer` 仅连接 `ws://127.0.0.1:<port>/ipc`，不包含业务 Rust。
 - **Go 独立部署单元**：`internal/server` 与 `internal/relay` 双向依赖隔离，`internal/wire` 不依赖二者；由 `scripts/governance/verify-boundaries.mjs` 强制校验。
 - **许可证与依赖**：仓库自有文件统一 `SPDX-License-Identifier: LicenseRef-MITNC-1.0`；第三方依赖登记于 [dependency-licenses.json](../scripts/governance/dependency-licenses.json) 允许宽松 SPDX 白名单。
 
@@ -57,3 +57,4 @@ flowchart LR
 - [控制面与盲转发中继解耦及 P2P 优先连接架构](../.agents/notes/proposed/architecture/2026-12-23-decoupled-control-plane-and-blind-e2ee-relay.md)
 - [纯 TSX NSH 控制面与 C++20 核心边界](../.agents/notes/proposed/architecture/2026-12-23-pure-tsx-nsh-and-cpp-core-boundary.md)
 - [固定 32 字节外层线协议头部与同端口 STUN 分流](../.agents/notes/proposed/architecture/2026-12-23-fixed-32b-outer-wire-header-and-stun-demux.md)
+- [桌面回环鉴权 WebSocket IPC 与代际回调排空栅栏](../.agents/notes/proposed/architecture/2026-12-23-loopback-websocket-ipc-and-callback-drain-barrier.md)
