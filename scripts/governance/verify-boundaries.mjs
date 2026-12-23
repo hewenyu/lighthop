@@ -710,7 +710,7 @@ function resolveWorkspacePackageKey(root, lockPath, key, repoFilesLower) {
   return isLocalWorkspaceLink(root, lockPath, { link: true, resolved: key }, repoFilesLower)
 }
 
-function collectEntryDeclaredDeps(path, ownerLabel, declDir, entry, declaredDeps, failures) {
+function collectEntryDeclaredDeps(path, ownerLabel, declDirAbs, entry, declaredDeps, failures) {
   let ok = true
   for (const field of NPM_DEP_FIELDS) {
     if (!Object.prototype.hasOwnProperty.call(entry, field) || entry[field] === undefined) continue
@@ -721,44 +721,54 @@ function collectEntryDeclaredDeps(path, ownerLabel, declDir, entry, declaredDeps
       continue
     }
     for (const depName of Object.keys(section)) {
-      declaredDeps.push({ ownerLabel, declDir, depName })
+      declaredDeps.push({ ownerLabel, declDirAbs, depName })
     }
   }
   return ok
 }
 
 function findNodeModulesMarkerIndex(key) {
-  const marker = 'node_modules/'
-  const index = key.lastIndexOf(marker)
-  if (index === -1) return -1
-  if (index > 0 && key[index - 1] !== '/') return -1
-  const prefixSegments = index === 0 ? [] : key.slice(0, index - 1).split('/')
-  if (prefixSegments.some(segment => segment !== 'node_modules' && segment.toLowerCase() === 'node_modules')) {
-    return -1
+  const segments = key.split('/')
+  let lastIndex = -1
+  for (let i = 0; i < segments.length; i++) {
+    const segment = segments[i]
+    if (segment === 'node_modules') {
+      lastIndex = i
+    } else if (segment.toLowerCase() === 'node_modules') {
+      return -1
+    }
   }
-  return index
+  if (lastIndex === -1 || lastIndex === segments.length - 1) return -1
+  let offset = 0
+  for (let i = 0; i < lastIndex; i++) {
+    offset += segments[i].length + 1
+  }
+  return offset
 }
 
-function isOnlyParentSegments(relDir) {
-  return relDir.split('/').every(segment => segment === '..')
+function isInsideOrEqualDir(baseAbs, targetAbs) {
+  const rel = relative(baseAbs.toLowerCase(), targetAbs.toLowerCase()).split(sep).join('/')
+  return rel === '' || (rel !== '..' && !rel.startsWith('../') && !isAbsolute(rel))
 }
 
-function canResolveLockedDep(validPackageKeys, declRelDir, depName) {
-  let cur = declRelDir
+function canResolveLockedDep(root, lockDir, validPackageKeys, declDirAbs, depName, stopDirAbs = root) {
+  const rootAbs = resolve(root)
+  const lockDirAbs = resolve(lockDir)
+  const stopAbs = resolve(stopDirAbs)
+  if (!isInsideOrEqualDir(rootAbs, stopAbs)) return false
+  let curAbs = resolve(declDirAbs)
+  if (!isInsideOrEqualDir(rootAbs, curAbs) || !isInsideOrEqualDir(stopAbs, curAbs)) return false
   while (true) {
-    const candidateKey = cur ? `${cur}/node_modules/${depName}` : `node_modules/${depName}`
+    const relToLock = curAbs.toLowerCase() === lockDirAbs.toLowerCase()
+      ? ''
+      : relative(lockDirAbs, curAbs).split(sep).join('/')
+    const candidateKey = relToLock ? `${relToLock}/node_modules/${depName}` : `node_modules/${depName}`
     if (validPackageKeys.has(candidateKey)) return true
-    if (cur === '') return false
-    cur = isOnlyParentSegments(cur) ? '' : posixDirname(cur)
+    if (curAbs.toLowerCase() === stopAbs.toLowerCase()) return false
+    const parentAbs = dirname(curAbs)
+    if (parentAbs === curAbs || !isInsideOrEqualDir(stopAbs, parentAbs)) return false
+    curAbs = parentAbs
   }
-}
-
-function resolveRelDeclDir(root, lockPath, pkgPath) {
-  const lockDirRel = posixDirname(lockPath)
-  const pkgDirRel = posixDirname(pkgPath)
-  if (lockDirRel.toLowerCase() === pkgDirRel.toLowerCase()) return ''
-  if (lockDirRel === '') return pkgDirRel
-  return relative(dirname(join(root, lockPath)), dirname(join(root, pkgPath))).split(sep).join('/')
 }
 
 function matchesPackagesWorkspaceLink(packagesByKey, prefixes, name, target) {
@@ -820,7 +830,7 @@ function scanPackageLock(root, path, repoFilesLower, ledger, failures) {
         } else {
           validateStrictSelfLicenses(path, 'npm root package ("")', rootLicenses, failures)
         }
-        collectEntryDeclaredDeps(path, 'npm root package ("")', '', entry, declaredLockfileDeps, failures)
+        collectEntryDeclaredDeps(path, 'npm root package ("")', lockDir, entry, declaredLockfileDeps, failures)
         continue
       }
       const index = findNodeModulesMarkerIndex(key)
@@ -851,8 +861,8 @@ function scanPackageLock(root, path, repoFilesLower, ledger, failures) {
         }
       }
       const licenseOk = validateStrictSelfLicenses(path, ownerLabel, extractLockfileLicenses(entry), failures)
-      const declDir = relative(lockDir, resolve(lockDir, key)).split(sep).join('/')
-      const depsOk = collectEntryDeclaredDeps(path, ownerLabel, declDir, entry, declaredLockfileDeps, failures)
+      const declDirAbs = resolve(lockDir, key)
+      const depsOk = collectEntryDeclaredDeps(path, ownerLabel, declDirAbs, entry, declaredLockfileDeps, failures)
       if (!licenseOk || !depsOk) {
         invalidWorkspaceTargets.add(workspaceTarget)
       }
@@ -944,8 +954,9 @@ function scanPackageLock(root, path, repoFilesLower, ledger, failures) {
       validPackageKeys.add(pkg.key)
     }
   }
-  for (const { ownerLabel, declDir, depName } of declaredLockfileDeps) {
-    if (!canResolveLockedDep(validPackageKeys, declDir, depName)) {
+  const stopDirAbs = isInThirdParty(path) ? lockDir : root
+  for (const { ownerLabel, declDirAbs, depName } of declaredLockfileDeps) {
+    if (!canResolveLockedDep(root, lockDir, validPackageKeys, declDirAbs, depName, stopDirAbs)) {
       failures.push(`${path}: ${ownerLabel} declares npm dependency "${depName}" that is not tracked in lockfile`)
     }
   }
@@ -1014,10 +1025,12 @@ function checkNpmDependencies(root, files, ledger, failures) {
       continue
     }
 
+    const declDirAbs = dirname(join(root, path))
     for (const depName of [...declared].sort()) {
       const resolved = companionLocks.some((lockPath) => {
-        const relDeclDir = resolveRelDeclDir(root, lockPath, path)
-        return canResolveLockedDep(lockPackagesByFile.get(lockPath), relDeclDir, depName)
+        const lockDir = dirname(join(root, lockPath))
+        const stopDirAbs = isInThirdParty(lockPath) ? lockDir : root
+        return canResolveLockedDep(root, lockDir, lockPackagesByFile.get(lockPath), declDirAbs, depName, stopDirAbs)
       })
       if (!resolved) {
         failures.push(`${path}: declared npm dependency "${depName}" is not tracked in companion lockfile (${companionLocks.join(', ')})`)

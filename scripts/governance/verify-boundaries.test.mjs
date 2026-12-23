@@ -1131,7 +1131,7 @@ test('package-lock.json validates workspace target entries, root license, lockfi
           dependencies: { helper: '^1.0.0' },
         },
         'node_modules/shared': { link: true, resolved: '../shared' },
-        'node_modules/helper': { version: '1.0.0', license: 'MIT' },
+        '../node_modules/helper': { version: '1.0.0', license: 'MIT' },
       },
       dependencies: {
         shared: { version: 'file:../shared' },
@@ -1253,6 +1253,101 @@ test('npm lockfile dependency resolution walks ancestor node_modules from declar
   }, (_root, res) => {
     assert.equal(res.status, 0, res.stderr)
   })
+
+  withSandbox((root) => {
+    writeFixture(root, 'group/shared/package.json', JSON.stringify({
+      name: 'shared',
+      license: 'LicenseRef-MITNC-1.0',
+      dependencies: { helper: '^1.0.0' },
+    }))
+    writeFixture(root, 'package-lock.json', JSON.stringify({
+      lockfileVersion: 3,
+      packages: {
+        '': { license: 'LicenseRef-MITNC-1.0' },
+        'group/shared': {
+          version: '1.0.0',
+          license: 'LicenseRef-MITNC-1.0',
+          dependencies: { helper: '^1.0.0' },
+        },
+        'node_modules/helper': { version: '1.0.0', license: 'MIT' },
+      },
+    }))
+    writeFixture(root, 'group/consumer/package.json', JSON.stringify({
+      name: 'consumer',
+      license: 'LicenseRef-MITNC-1.0',
+      dependencies: { shared: 'file:../shared' },
+    }))
+    writeFixture(root, 'group/consumer/package-lock.json', JSON.stringify({
+      lockfileVersion: 3,
+      packages: {
+        '': {
+          license: 'LicenseRef-MITNC-1.0',
+          dependencies: { shared: 'file:../shared' },
+        },
+        '../shared': {
+          version: '1.0.0',
+          license: 'LicenseRef-MITNC-1.0',
+          dependencies: { helper: '^1.0.0' },
+        },
+        'node_modules/shared': { link: true, resolved: '../shared' },
+        'node_modules/helper': { version: '1.0.0', license: 'MIT' },
+      },
+    }))
+    writeFixture(root, 'scripts/governance/dependency-licenses.json', JSON.stringify({
+      ...DEFAULT_LEDGER,
+      dependencies: [{ ecosystem: 'npm', name: 'helper', version: '1.0.0', license: 'MIT' }],
+    }))
+  }, (_root, res) => {
+    assert.equal(res.status, 1)
+    assert.match(res.stderr, /group\/consumer\/package-lock\.json: npm workspace target "\.\.\/shared" declares npm dependency "helper" that is not tracked in lockfile/u)
+  })
+
+  withSandbox((root) => {
+    writeFixture(root, 'group/shared/package.json', JSON.stringify({
+      name: 'shared',
+      license: 'LicenseRef-MITNC-1.0',
+      dependencies: { helper: '^1.0.0' },
+    }))
+    writeFixture(root, 'package-lock.json', JSON.stringify({
+      lockfileVersion: 3,
+      packages: {
+        '': { license: 'LicenseRef-MITNC-1.0' },
+        'group/shared': {
+          version: '1.0.0',
+          license: 'LicenseRef-MITNC-1.0',
+          dependencies: { helper: '^1.0.0' },
+        },
+        'node_modules/helper': { version: '1.0.0', license: 'MIT' },
+      },
+    }))
+    writeFixture(root, 'group/consumer/package.json', JSON.stringify({
+      name: 'consumer',
+      license: 'LicenseRef-MITNC-1.0',
+      dependencies: { shared: 'file:../shared' },
+    }))
+    writeFixture(root, 'group/consumer/package-lock.json', JSON.stringify({
+      lockfileVersion: 3,
+      packages: {
+        '': {
+          license: 'LicenseRef-MITNC-1.0',
+          dependencies: { shared: 'file:../shared' },
+        },
+        '../shared': {
+          version: '1.0.0',
+          license: 'LicenseRef-MITNC-1.0',
+          dependencies: { helper: '^1.0.0' },
+        },
+        'node_modules/shared': { link: true, resolved: '../shared' },
+        '../../node_modules/helper': { version: '1.0.0', license: 'MIT' },
+      },
+    }))
+    writeFixture(root, 'scripts/governance/dependency-licenses.json', JSON.stringify({
+      ...DEFAULT_LEDGER,
+      dependencies: [{ ecosystem: 'npm', name: 'helper', version: '1.0.0', license: 'MIT' }],
+    }))
+  }, (_root, res) => {
+    assert.equal(res.status, 0, res.stderr)
+  })
 })
 
 test('package-lock.json v2 workspace link matching and node_modules markers enforce exact case', () => {
@@ -1297,6 +1392,30 @@ test('package-lock.json v2 workspace link matching and node_modules markers enfo
   }, (_root, res) => {
     assert.equal(res.status, 1)
     assert.match(res.stderr, /npm workspace target "Node_Modules\/helper" is not an allowed local workspace package/u)
+  })
+
+  withSandbox((root) => {
+    writeFixture(root, 'app/package.json', JSON.stringify({
+      name: 'lighthop-app',
+      license: 'LicenseRef-MITNC-1.0',
+      dependencies: { '@foo-node_modules/bar': '^1.0.0' },
+    }))
+    writeFixture(root, 'app/package-lock.json', JSON.stringify({
+      lockfileVersion: 3,
+      packages: {
+        '': {
+          license: 'LicenseRef-MITNC-1.0',
+          dependencies: { '@foo-node_modules/bar': '^1.0.0' },
+        },
+        'node_modules/@foo-node_modules/bar': { version: '1.0.0', license: 'MIT' },
+      },
+    }))
+    writeFixture(root, 'scripts/governance/dependency-licenses.json', JSON.stringify({
+      ...DEFAULT_LEDGER,
+      dependencies: [{ ecosystem: 'npm', name: '@foo-node_modules/bar', version: '1.0.0', license: 'MIT' }],
+    }))
+  }, (_root, res) => {
+    assert.equal(res.status, 0, res.stderr)
   })
 })
 
