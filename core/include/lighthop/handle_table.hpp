@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -37,8 +38,16 @@ public:
             ++occupied_;
             return encode(entry.generation, slot);
         }
-        if (slots_.size() >= static_cast<std::size_t>(std::numeric_limits<std::uint32_t>::max())) {
+        constexpr std::size_t kMaxSlots = static_cast<std::size_t>(std::numeric_limits<std::uint32_t>::max());
+        if (slots_.size() >= kMaxSlots) {
             throw std::length_error("handle table slot limit reached");
+        }
+        const std::size_t required = slots_.size() + 1u;
+        if (free_slots_.capacity() < required) {
+            const std::size_t current_cap = free_slots_.capacity();
+            const std::size_t doubled = current_cap > (kMaxSlots / 2u) ? kMaxSlots : current_cap * 2u;
+            const std::size_t target = std::min(kMaxSlots, std::max(required, doubled));
+            free_slots_.reserve(target);
         }
         slots_.emplace_back(std::move(value), initial_generation_, true);
         ++occupied_;
@@ -63,9 +72,6 @@ public:
         Slot& entry = slots_[slot - 1u];
         if (!entry.occupied || entry.generation != generation) return false;
         const bool reusable = (entry.generation < kMaxGeneration - 1u);
-        if (reusable) {
-            free_slots_.reserve(free_slots_.size() + 1u);
-        }
         entry.value.reset();
         entry.occupied = false;
         --occupied_;

@@ -11,7 +11,7 @@ Lighthop 在同一仓内并行维护 Go 控制服务端、Go 独立中继节点�
 用零外部依赖的自动化脚本 [verify-boundaries.mjs](../../../../scripts/governance/verify-boundaries.mjs)、配套回归单测 [verify-boundaries.test.mjs](../../../../scripts/governance/verify-boundaries.test.mjs) 以及三平台 CI 工作流 [.github/workflows/ci.yml](../../../../.github/workflows/ci.yml) 将核心边界转为机械门禁：
 
 - **Go 模块与双向依赖隔离**：强制全仓仅保留单一根 `go.mod`（禁止嵌套 `go.mod` 与 `go.work`），解析并校验主模块路径为 `github.com/hewenyu/lighthop`，再以解析结果调用 `go list -mod=readonly -deps -test` 校验 `Server`、`Relay` 双向互不引用且 `internal/wire` 不依赖二者。
-- **零业务 Rust 与 NSH 清单约束**：拦截任意 `.rs`、`Cargo.toml`、`Cargo.lock`，并扫描全仓非 `third_party/` 的 `nsh.json`，禁止 `rust`、`root` 与会触发构建警告的 `license` 字段。
+- **零业务 Rust 与 NSH 清单约束**：拦截任意 `.rs`、`Cargo.toml`、`Cargo.lock`，并扫描全仓所有 `nsh.json`（含 `third_party/`，文件名大小写不敏感），禁止 `rust`、`root` 与会触发构建警告的 `license` 字段。
 - **自有与第三方许可证台账**：根 `LICENSE` 必须存在且仅有唯一一行精确的 `SPDX-License-Identifier: LicenseRef-MITNC-1.0`；非 `third_party/` 的 `package.json` 必须声明 `LicenseRef-MITNC-1.0`。所有 Go、npm/pnpm、CMake（剥离注释后扫描 `FetchContent_Declare` / `ExternalProject_Add`）与 `third_party/<name>/` 依赖（禁止 `third_party/` 根目录下放裸源码文件）必须在 [dependency-licenses.json](../../../../scripts/governance/dependency-licenses.json) 以精确 `ecosystem` 登记，经严格 SPDX 表达式语法解析、copyleft 黑名单（`GPL`/`AGPL`/`LGPL`/`SSPL`/`MPL`）与台账 `allowed_spdx` 白名单校验。含依赖的 `package.json` 必须配有 `package-lock.json` 或 `pnpm-lock.yaml`（禁止 `yarn.lock`/`bun.lock`/`bun.lockb`），锁文件自带的 `license`/`licenses` 须与台账一致。
 - **三平台 CI 与门禁拆分**：[.github/workflows/ci.yml](../../../../.github/workflows/ci.yml) 在 `ubuntu-latest`、`macos-latest`、`windows-latest` 全量运行治理脚本、门禁自测、Go 构建测试、C++20 CMake/CTest 与 NSH 检查测试构建；需要比较基线的文档预算与笔记冻结检查独立放在 [.github/workflows/governance.yml](../../../../.github/workflows/governance.yml)。
 

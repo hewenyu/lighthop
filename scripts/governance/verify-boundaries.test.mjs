@@ -311,7 +311,7 @@ test('root LICENSE requires a single exact SPDX-License-Identifier line', () => 
   })
 })
 
-test('all non-third_party nsh.json files forbid rust, root, and license keys', () => {
+test('all nsh.json files (case-insensitive, including third_party) forbid rust, root, and license keys', () => {
   for (const key of ['rust', 'root', 'license']) {
     withSandbox((root) => {
       writeFixture(root, 'tools/nsh.json', JSON.stringify({ name: 'Tool', [key]: 'x' }))
@@ -319,7 +319,273 @@ test('all non-third_party nsh.json files forbid rust, root, and license keys', (
       assert.equal(res.status, 1)
       assert.match(res.stderr, new RegExp(`tools/nsh\\.json: "${key}"`, 'u'))
     })
+
+    withSandbox((root) => {
+      writeFixture(root, 'tools/NSH.json', JSON.stringify({ name: 'Tool', [key]: 'x' }))
+    }, (_root, res) => {
+      assert.equal(res.status, 1)
+      assert.match(res.stderr, new RegExp(`tools/NSH\\.json: "${key}"`, 'u'))
+    })
+
+    withSandbox((root) => {
+      writeFixture(root, 'third_party/demo/nsh.json', JSON.stringify({ name: 'Demo', [key]: 'x' }))
+      writeFixture(root, 'scripts/governance/dependency-licenses.json', JSON.stringify({
+        ...DEFAULT_LEDGER,
+        dependencies: [{ ecosystem: 'third_party', name: 'demo', version: '1.0.0', license: 'MIT' }],
+      }))
+    }, (_root, res) => {
+      assert.equal(res.status, 1)
+      assert.match(res.stderr, new RegExp(`third_party/demo/nsh\\.json: "${key}"`, 'u'))
+    })
   }
+})
+
+test('case-insensitive package.json enforces own license and companion lockfile tracking', () => {
+  withSandbox((root) => {
+    writeFixture(root, 'tools/PACKAGE.JSON', JSON.stringify({ name: 'tool', license: 'MIT' }))
+  }, (_root, res) => {
+    assert.equal(res.status, 1)
+    assert.match(res.stderr, /tools\/PACKAGE\.JSON: "license" must be "LicenseRef-MITNC-1\.0"/u)
+  })
+
+  withSandbox((root) => {
+    writeFixture(root, 'tools/PACKAGE.JSON', JSON.stringify({
+      name: 'tool',
+      license: 'LicenseRef-MITNC-1.0',
+      dependencies: { ghost: '^1.0.0' },
+    }))
+  }, (_root, res) => {
+    assert.equal(res.status, 1)
+    assert.match(res.stderr, /tools\/PACKAGE\.JSON: declares npm dependencies.*without a companion/u)
+  })
+})
+
+test('pnpm-lock.yaml handles header comments, unquoted URL keys, inline compound license, inline licenses list, dual fields, and fail-closed lines', () => {
+  withSandbox((root) => {
+    writeFixture(root, 'app/pnpm-lock.yaml', 'lockfileVersion: "9.0"\npackages: # header comment\n  evil@1.0.0: {license: MIT OR GPL-3.0-only}\n')
+    writeFixture(root, 'scripts/governance/dependency-licenses.json', JSON.stringify({
+      ...DEFAULT_LEDGER,
+      dependencies: [{ ecosystem: 'npm', name: 'evil', version: '1.0.0', license: 'MIT' }],
+    }))
+  }, (_root, res) => {
+    assert.equal(res.status, 1)
+    assert.match(res.stderr, /GPL-3\.0-only.*rejected/u)
+  })
+
+  withSandbox((root) => {
+    writeFixture(root, 'app/pnpm-lock.yaml', 'lockfileVersion: "9.0"\npackages: # header comment\n  good@1.0.0: {resolution: {integrity: sha512-abc==}, license: MIT OR Apache-2.0, dev: true} # trailing comment\n')
+    writeFixture(root, 'scripts/governance/dependency-licenses.json', JSON.stringify({
+      ...DEFAULT_LEDGER,
+      dependencies: [{ ecosystem: 'npm', name: 'good', version: '1.0.0', license: 'MIT OR Apache-2.0' }],
+    }))
+  }, (_root, res) => {
+    assert.equal(res.status, 0, res.stderr)
+  })
+
+  withSandbox((root) => {
+    writeFixture(root, 'app/pnpm-lock.yaml', 'lockfileVersion: "9.0"\npackages:\n  evil@1.0.0: {licenses: [GPL-3.0-only]}\n')
+    writeFixture(root, 'scripts/governance/dependency-licenses.json', JSON.stringify({
+      ...DEFAULT_LEDGER,
+      dependencies: [{ ecosystem: 'npm', name: 'evil', version: '1.0.0', license: 'MIT' }],
+    }))
+  }, (_root, res) => {
+    assert.equal(res.status, 1)
+    assert.match(res.stderr, /GPL-3\.0-only.*rejected/u)
+  })
+
+  withSandbox((root) => {
+    writeFixture(root, 'app/pnpm-lock.yaml', 'lockfileVersion: "9.0"\npackages:\n  dual@1.0.0: {license: MIT, licenses: [GPL-3.0-only]}\n')
+    writeFixture(root, 'scripts/governance/dependency-licenses.json', JSON.stringify({
+      ...DEFAULT_LEDGER,
+      dependencies: [{ ecosystem: 'npm', name: 'dual', version: '1.0.0', license: 'MIT' }],
+    }))
+  }, (_root, res) => {
+    assert.equal(res.status, 1)
+    assert.match(res.stderr, /GPL-3\.0-only.*rejected/u)
+  })
+
+  withSandbox((root) => {
+    writeFixture(root, 'app/pnpm-lock.yaml', 'lockfileVersion: "9.0"\npackages:\n  dual@1.0.0:\n    license: MIT\n    licenses:\n      - Apache-2.0\n')
+    writeFixture(root, 'scripts/governance/dependency-licenses.json', JSON.stringify({
+      ...DEFAULT_LEDGER,
+      dependencies: [{ ecosystem: 'npm', name: 'dual', version: '1.0.0', license: 'MIT' }],
+    }))
+  }, (_root, res) => {
+    assert.equal(res.status, 1)
+    assert.match(res.stderr, /"Apache-2\.0" does not match ledger license "MIT"/u)
+  })
+
+  withSandbox((root) => {
+    writeFixture(root, 'app/pnpm-lock.yaml', 'lockfileVersion: "9.0"\npackages:\n  evil@1.0.0:\n    licenses:\n    - GPL-3.0-only\n')
+    writeFixture(root, 'scripts/governance/dependency-licenses.json', JSON.stringify({
+      ...DEFAULT_LEDGER,
+      dependencies: [{ ecosystem: 'npm', name: 'evil', version: '1.0.0', license: 'MIT' }],
+    }))
+  }, (_root, res) => {
+    assert.equal(res.status, 1)
+    assert.match(res.stderr, /GPL-3\.0-only.*rejected/u)
+  })
+
+  withSandbox((root) => {
+    writeFixture(root, 'app/pnpm-lock.yaml', 'lockfileVersion: "9.0"\npackages: # comment\n  evil@https://example.com/evil.tgz:\n    license: GPL-3.0-only\n')
+    writeFixture(root, 'scripts/governance/dependency-licenses.json', JSON.stringify({
+      ...DEFAULT_LEDGER,
+      dependencies: [{ ecosystem: 'npm', name: 'evil', version: 'https://example.com/evil.tgz', license: 'MIT' }],
+    }))
+  }, (_root, res) => {
+    assert.equal(res.status, 1)
+    assert.match(res.stderr, /evil@https:\/\/example\.com\/evil\.tgz.*GPL-3\.0-only.*rejected/u)
+  })
+
+  withSandbox((root) => {
+    writeFixture(root, 'app/pnpm-lock.yaml', 'lockfileVersion: "9.0"\npackages: # comment\n  good@https://example.com/good.tgz: {license: MIT}\n')
+    writeFixture(root, 'scripts/governance/dependency-licenses.json', JSON.stringify({
+      ...DEFAULT_LEDGER,
+      dependencies: [{ ecosystem: 'npm', name: 'good', version: 'https://example.com/good.tgz', license: 'MIT' }],
+    }))
+  }, (_root, res) => {
+    assert.equal(res.status, 0, res.stderr)
+  })
+
+  withSandbox((root) => {
+    writeFixture(root, 'app/pnpm-lock.yaml', 'lockfileVersion: "9.0"\npackages:\n  not-a-valid-yaml-mapping-line\n')
+  }, (_root, res) => {
+    assert.equal(res.status, 1)
+    assert.match(res.stderr, /unrecognized pnpm package entry/u)
+  })
+})
+
+test('package-lock.json validates both license and licenses when both are present', () => {
+  withSandbox((root) => {
+    writeFixture(root, 'app/package-lock.json', JSON.stringify({
+      lockfileVersion: 3,
+      packages: {
+        '': {},
+        'node_modules/dual': { version: '1.0.0', license: 'MIT', licenses: ['GPL-3.0-only'] },
+      },
+    }))
+    writeFixture(root, 'scripts/governance/dependency-licenses.json', JSON.stringify({
+      ...DEFAULT_LEDGER,
+      dependencies: [{ ecosystem: 'npm', name: 'dual', version: '1.0.0', license: 'MIT' }],
+    }))
+  }, (_root, res) => {
+    assert.equal(res.status, 1)
+    assert.match(res.stderr, /GPL-3\.0-only.*rejected/u)
+  })
+
+  withSandbox((root) => {
+    writeFixture(root, 'app/package-lock.json', JSON.stringify({
+      lockfileVersion: 3,
+      packages: {
+        '': {},
+        'node_modules/dual': { version: '1.0.0', license: 'MIT', licenses: ['Apache-2.0'] },
+      },
+    }))
+    writeFixture(root, 'scripts/governance/dependency-licenses.json', JSON.stringify({
+      ...DEFAULT_LEDGER,
+      dependencies: [{ ecosystem: 'npm', name: 'dual', version: '1.0.0', license: 'MIT' }],
+    }))
+  }, (_root, res) => {
+    assert.equal(res.status, 1)
+    assert.match(res.stderr, /"Apache-2\.0" does not match ledger license "MIT"/u)
+  })
+
+  withSandbox((root) => {
+    writeFixture(root, 'app/package-lock.json', JSON.stringify({
+      lockfileVersion: 3,
+      packages: {
+        '': {},
+        'node_modules/dual': { version: '1.0.0', license: 'MIT', licenses: ['MIT'] },
+      },
+    }))
+    writeFixture(root, 'scripts/governance/dependency-licenses.json', JSON.stringify({
+      ...DEFAULT_LEDGER,
+      dependencies: [{ ecosystem: 'npm', name: 'dual', version: '1.0.0', license: 'MIT' }],
+    }))
+  }, (_root, res) => {
+    assert.equal(res.status, 0, res.stderr)
+  })
+})
+
+test('package.json declared dependencies must exist in companion lockfile even if ledger has same name, and local links resolve relative to lockfile dir', () => {
+  withSandbox((root) => {
+    writeFixture(root, 'app/package.json', JSON.stringify({
+      name: 'lighthop-app',
+      license: 'LicenseRef-MITNC-1.0',
+      dependencies: { stale: '^2.0.0' },
+    }))
+    writeFixture(root, 'app/package-lock.json', JSON.stringify({ lockfileVersion: 3, packages: { '': {} } }))
+    writeFixture(root, 'scripts/governance/dependency-licenses.json', JSON.stringify({
+      ...DEFAULT_LEDGER,
+      dependencies: [{ ecosystem: 'npm', name: 'stale', version: '1.0.0', license: 'MIT' }],
+    }))
+  }, (_root, res) => {
+    assert.equal(res.status, 1)
+    assert.match(res.stderr, /declared npm dependency "stale" is not tracked in companion lockfile/u)
+  })
+
+  withSandbox((root) => {
+    writeFixture(root, 'shared/package.json', JSON.stringify({ name: 'shared', license: 'LicenseRef-MITNC-1.0' }))
+    writeFixture(root, 'app/package.json', JSON.stringify({
+      name: 'lighthop-app',
+      license: 'LicenseRef-MITNC-1.0',
+      dependencies: { shared: 'file:../shared' },
+    }))
+    writeFixture(root, 'app/package-lock.json', JSON.stringify({
+      lockfileVersion: 3,
+      packages: {
+        '': {},
+        'node_modules/shared': { link: true, resolved: '../shared' },
+      },
+    }))
+  }, (_root, res) => {
+    assert.equal(res.status, 0, res.stderr)
+  })
+
+  withSandbox((root) => {
+    writeFixture(root, 'shared/package.json', JSON.stringify({ name: 'shared', license: 'LicenseRef-MITNC-1.0' }))
+    writeFixture(root, 'app/package.json', JSON.stringify({
+      name: 'lighthop-app',
+      license: 'LicenseRef-MITNC-1.0',
+      dependencies: { shared: 'file:../shared' },
+    }))
+    writeFixture(root, 'app/package-lock.json', JSON.stringify({
+      lockfileVersion: 3,
+      packages: {
+        '': {},
+        'node_modules/shared': { link: true, resolved: 'file:../shared' },
+      },
+    }))
+  }, (_root, res) => {
+    assert.equal(res.status, 0, res.stderr)
+  })
+
+  withSandbox((root) => {
+    writeFixture(root, 'packages/shared/package.json', JSON.stringify({ name: 'shared', license: 'LicenseRef-MITNC-1.0' }))
+    writeFixture(root, 'app/package-lock.json', JSON.stringify({
+      lockfileVersion: 3,
+      packages: {
+        '': {},
+        'node_modules/shared': { link: true, resolved: 'packages/shared' },
+      },
+    }))
+  }, (_root, res) => {
+    assert.equal(res.status, 1)
+    assert.match(res.stderr, /shared@packages\/shared is not registered/u)
+  })
+
+  withSandbox((root) => {
+    writeFixture(root, 'app/package-lock.json', JSON.stringify({
+      lockfileVersion: 3,
+      packages: {
+        '': {},
+        'node_modules/escape': { link: true, resolved: '../../outside' },
+      },
+    }))
+  }, (_root, res) => {
+    assert.equal(res.status, 1)
+    assert.match(res.stderr, /escape@\.\.\/\.\.\/outside is not registered/u)
+  })
 })
 
 test('third_party excludes own-license checks, rejects bare files, and checks registered subdirs', () => {

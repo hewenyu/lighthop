@@ -210,6 +210,53 @@ void test_non_default_constructible_and_exception_safety(void) {
     CHECK(ex_table.size() == 2);
 }
 
+void test_bulk_insert_and_erase(void) {
+    lighthop::HandleTable<int> table;
+    constexpr std::size_t count = 20000;
+    std::vector<lighthop::HandleTable<int>::Handle> first_batch;
+    first_batch.reserve(count);
+
+    for (std::size_t i = 0; i < count; ++i) {
+        const auto handle = table.insert(static_cast<int>(i));
+        first_batch.push_back(handle);
+        CHECK(slot_of(handle) == static_cast<std::uint32_t>(i + 1u));
+        CHECK(generation_of(handle) == 1u);
+    }
+    CHECK(table.size() == count);
+
+    for (std::size_t i = 0; i < count; ++i) {
+        const auto value = table.get(first_batch[i]);
+        CHECK(value.has_value() && *value == static_cast<int>(i));
+    }
+
+    for (std::size_t i = 0; i < count; ++i) {
+        CHECK(table.erase(first_batch[i]));
+        CHECK(!table.erase(first_batch[i]));
+    }
+    CHECK(table.size() == 0);
+
+    std::vector<lighthop::HandleTable<int>::Handle> second_batch;
+    second_batch.reserve(count);
+    for (std::size_t i = 0; i < count; ++i) {
+        const auto handle = table.insert(static_cast<int>(count + i));
+        second_batch.push_back(handle);
+        CHECK(generation_of(handle) == 2u);
+        CHECK(slot_of(handle) >= 1u && slot_of(handle) <= static_cast<std::uint32_t>(count));
+    }
+    CHECK(table.size() == count);
+
+    for (std::size_t i = 0; i < count; ++i) {
+        CHECK(!table.get(first_batch[i]).has_value());
+        const auto value = table.get(second_batch[i]);
+        CHECK(value.has_value() && *value == static_cast<int>(count + i));
+    }
+
+    for (std::size_t i = 0; i < count; ++i) {
+        CHECK(table.erase(second_batch[i]));
+    }
+    CHECK(table.size() == 0);
+}
+
 void test_thread_safety(void) {
     lighthop::HandleTable<int> table;
     constexpr int thread_count = 4;
@@ -242,6 +289,7 @@ int main() {
     test_generation_retirement();
     test_invalid_initial_generation();
     test_non_default_constructible_and_exception_safety();
+    test_bulk_insert_and_erase();
     test_thread_safety();
 
     if (failures != 0) {
