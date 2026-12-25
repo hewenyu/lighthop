@@ -15,6 +15,13 @@ if(APPLE)
     enable_language(OBJCXX)
 endif()
 
+if(IOS OR ANDROID)
+    set(_lh_default_controller_only ON)
+else()
+    set(_lh_default_controller_only OFF)
+endif()
+option(LIGHTHOP_CONTROLLER_ONLY "Build controller-only client without host capture/injection/unattended modules" ${_lh_default_controller_only})
+
 add_library(lighthop_core STATIC
     src/audio_codec.cpp
     src/av_pipeline.cpp
@@ -28,6 +35,7 @@ add_library(lighthop_core STATIC
     src/ipc_server.cpp
     src/keystore.cpp
     src/mux.cpp
+    src/platform/platform_common.cpp
     src/stun.cpp
     src/transport.cpp
     src/wire.cpp
@@ -35,6 +43,9 @@ add_library(lighthop_core STATIC
 target_include_directories(lighthop_core PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include
 )
+if(LIGHTHOP_CONTROLLER_ONLY)
+    target_compile_definitions(lighthop_core PUBLIC LH_CONTROLLER_ONLY=1)
+endif()
 target_link_libraries(lighthop_core PRIVATE
     lighthop_sodium
     opus
@@ -47,6 +58,32 @@ elseif(APPLE)
     target_sources(lighthop_core PRIVATE src/platform/apple/apple_http_ws.mm)
     set_source_files_properties(src/platform/apple/apple_http_ws.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
     target_link_libraries(lighthop_core PRIVATE "-framework Foundation" "-framework CoreFoundation" "-framework Security")
+    if(NOT IOS)
+        set(_lh_macos_sources
+            src/platform/macos/macos_codec.mm
+            src/platform/macos/macos_session_window.mm
+            src/platform/macos/macos_input_clipboard.mm
+        )
+        if(NOT LIGHTHOP_CONTROLLER_ONLY)
+            list(APPEND _lh_macos_sources
+                src/platform/macos/macos_capture.mm
+                src/platform/macos/macos_unattended.mm
+            )
+            target_link_libraries(lighthop_core PRIVATE "-weak_framework ScreenCaptureKit" "-framework IOKit")
+        endif()
+        target_sources(lighthop_core PRIVATE ${_lh_macos_sources})
+        set_source_files_properties(${_lh_macos_sources} PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+        target_link_libraries(lighthop_core PRIVATE
+            "-framework AppKit"
+            "-framework Metal"
+            "-framework QuartzCore"
+            "-framework VideoToolbox"
+            "-framework CoreMedia"
+            "-framework CoreVideo"
+            "-framework AudioToolbox"
+            "-framework ApplicationServices"
+        )
+    endif()
 elseif(NOT ANDROID)
     find_package(OpenSSL REQUIRED)
     target_compile_definitions(lighthop_core PRIVATE LIGHTHOP_HAS_OPENSSL=1)
@@ -117,6 +154,10 @@ add_executable(av_pipeline_test tests/av_pipeline_test.cpp)
 target_link_libraries(av_pipeline_test PRIVATE lighthop_core)
 add_test(NAME av_pipeline_test COMMAND av_pipeline_test)
 
+add_executable(platform_state_test tests/platform_state_test.cpp)
+target_link_libraries(platform_state_test PRIVATE lighthop_core)
+add_test(NAME platform_state_test COMMAND platform_state_test)
+
 set(_lighthop_test_targets
     c_abi_smoke_test
     engine_abi_test
@@ -129,7 +170,16 @@ set(_lighthop_test_targets
     transport_migration_test
     mux_input_clipboard_test
     av_pipeline_test
+    platform_state_test
 )
+
+if(APPLE AND NOT IOS AND NOT LIGHTHOP_CONTROLLER_ONLY)
+    add_executable(macos_platform_test tests/macos_platform_test.mm)
+    set_source_files_properties(tests/macos_platform_test.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+    target_link_libraries(macos_platform_test PRIVATE lighthop_core "-framework AppKit" "-framework Foundation")
+    add_test(NAME macos_platform_test COMMAND macos_platform_test)
+    list(APPEND _lighthop_test_targets macos_platform_test)
+endif()
 if(MSVC)
     foreach(test_target ${_lighthop_test_targets})
         target_compile_options(${test_target} PRIVATE /W4)
