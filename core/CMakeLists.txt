@@ -17,13 +17,16 @@ endif()
 
 add_library(lighthop_core STATIC
     src/audio_codec.cpp
+    src/clipboard_sync.cpp
     src/control_client.cpp
     src/crypto.cpp
     src/e2ee.cpp
     src/engine.cpp
     src/http_ws.cpp
+    src/input_ledger.cpp
     src/ipc_server.cpp
     src/keystore.cpp
+    src/mux.cpp
     src/stun.cpp
     src/transport.cpp
     src/wire.cpp
@@ -105,6 +108,10 @@ if(WIN32)
 endif()
 add_test(NAME transport_migration_test COMMAND transport_migration_test)
 
+add_executable(mux_input_clipboard_test tests/mux_input_clipboard_test.cpp)
+target_link_libraries(mux_input_clipboard_test PRIVATE lighthop_core)
+add_test(NAME mux_input_clipboard_test COMMAND mux_input_clipboard_test)
+
 set(_lighthop_test_targets
     c_abi_smoke_test
     engine_abi_test
@@ -115,6 +122,7 @@ set(_lighthop_test_targets
     ipc_server_test
     e2ee_test
     transport_migration_test
+    mux_input_clipboard_test
 )
 if(MSVC)
     foreach(test_target ${_lighthop_test_targets})
