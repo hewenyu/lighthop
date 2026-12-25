@@ -1,0 +1,921 @@
+#include "lighthop/transport.hpp"
+#include "lighthop/crypto.hpp"
+#include "lighthop/wire.hpp"
+
+#include <cstring>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#else
+#include <arpa/inet.h>
+#include <fcntl.h>
+#include <netdb.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#endif
+
+namespace lighthop::transport {
+
+namespace {
+
+std::uint64_t steady_now_us() noexcept {
+    return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+
+void write_u16_be(std::uint8_t* dst, std::uint16_t v) noexcept {
+    dst[0] = static_cast<std::uint8_t>((v >> 8) & 0xFFu);
+    dst[1] = static_cast<std::uint8_t>(v & 0xFFu);
+}
+
+void write_u32_be(std::uint8_t* dst, std::uint32_t v) noexcept {
+    dst[0] = static_cast<std::uint8_t>((v >> 24) & 0xFFu);
+    dst[1] = static_cast<std::uint8_t>((v >> 16) & 0xFFu);
+    dst[2] = static_cast<std::uint8_t>((v >> 8) & 0xFFu);
+    dst[3] = static_cast<std::uint8_t>(v & 0xFFu);
+}
+
+void write_u64_be(std::uint8_t* dst, std::uint64_t v) noexcept {
+    for (int i = 7; i >= 0; --i) {
+        dst[i] = static_cast<std::uint8_t>(v & 0xFFu);
+        v >>= 8;
+    }
+}
+
+std::uint32_t read_u32_be(const std::uint8_t* src) noexcept {
+    return (static_cast<std::uint32_t>(src[0]) << 24)
+        | (static_cast<std::uint32_t>(src[1]) << 16)
+        | (static_cast<std::uint32_t>(src[2]) << 8)
+        | static_cast<std::uint32_t>(src[3]);
+}
+
+std::uint64_t read_u64_be(const std::uint8_t* src) noexcept {
+    std::uint64_t v = 0;
+    for (int i = 0; i < 8; ++i) {
+        v = (v << 8) | static_cast<std::uint64_t>(src[i]);
+    }
+    return v;
+}
+
+std::string resolve_ipv4(const std::string& host) {
+    struct addrinfo hints{};
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_DGRAM;
+    struct addrinfo* res = nullptr;
+    if (::getaddrinfo(host.c_str(), nullptr, &hints, &res) != 0 || res == nullptr) {
+        return host;
+    }
+    char buf[INET_ADDRSTRLEN]{};
+    const auto* sin = reinterpret_cast<const sockaddr_in*>(res->ai_addr);
+    const char* ok = ::inet_ntop(AF_INET, &sin->sin_addr, buf, sizeof(buf));
+    ::freeaddrinfo(res);
+    return ok != nullptr ? std::string(buf) : host;
+}
+
+int path_priority(PathKind k) noexcept {
+    switch (k) {
+        case PathKind::P2P: return 3;
+        case PathKind::UdpRelay: return 2;
+        case PathKind::WssRelay: return 1;
+        default: return 0;
+    }
+}
+
+}
+
+const char* path_kind_name(PathKind kind) noexcept {
+    switch (kind) {
+        case PathKind::P2P: return "P2P 直连";
+        case PathKind::UdpRelay: return "UDP Relay";
+        case PathKind::WssRelay: return "WSS Relay";
+        default: return "未连接";
+    }
+}
+
+UdpSocket::UdpSocket() = default;
+
+UdpSocket::~UdpSocket() {
+    close();
+}
+
+lh_error_t UdpSocket::bind_any(std::uint16_t port) {
+    close();
+#ifdef _WIN32
+    WSADATA wsa{};
+    (void)::WSAStartup(MAKEWORD(2, 2), &wsa);
+    SOCKET s = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (s == INVALID_SOCKET) return LH_ERR_IO;
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    addr.sin_port = htons(port);
+    if (::bind(s, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0) {
+        ::closesocket(s);
+        return LH_ERR_IO;
+    }
+    int len = sizeof(addr);
+    if (::getsockname(s, reinterpret_cast<sockaddr*>(&addr), &len) != 0) {
+        ::closesocket(s);
+        return LH_ERR_IO;
+    }
+    u_long nonblock = 1;
+    (void)::ioctlsocket(s, FIONBIO, &nonblock);
+    fd_ = static_cast<std::intptr_t>(s);
+    port_ = ntohs(addr.sin_port);
+    open_ = true;
+    return LH_OK;
+#else
+    int s = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (s < 0) return LH_ERR_IO;
+    (void)::fcntl(s, F_SETFD, FD_CLOEXEC);
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    addr.sin_port = htons(port);
+    if (::bind(s, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0) {
+        ::close(s);
+        return LH_ERR_IO;
+    }
+    socklen_t len = sizeof(addr);
+    if (::getsockname(s, reinterpret_cast<sockaddr*>(&addr), &len) != 0) {
+        ::close(s);
+        return LH_ERR_IO;
+    }
+    const int flags = ::fcntl(s, F_GETFL, 0);
+    if (flags >= 0) (void)::fcntl(s, F_SETFL, flags | O_NONBLOCK);
+    fd_ = static_cast<std::intptr_t>(s);
+    port_ = ntohs(addr.sin_port);
+    open_ = true;
+    return LH_OK;
+#endif
+}
+
+lh_error_t UdpSocket::send_to(const std::string& ip, std::uint16_t port, std::span<const std::uint8_t> data) {
+    if (!open_ || ip.empty() || port == 0u) return LH_ERR_IO;
+    sockaddr_in dst{};
+    dst.sin_family = AF_INET;
+    dst.sin_port = htons(port);
+    if (::inet_pton(AF_INET, ip.c_str(), &dst.sin_addr) != 1) return LH_ERR_INVALID_ARG;
+#ifdef _WIN32
+    const int n = ::sendto(static_cast<SOCKET>(fd_), reinterpret_cast<const char*>(data.data()),
+        static_cast<int>(data.size()), 0, reinterpret_cast<const sockaddr*>(&dst), sizeof(dst));
+    return (n == static_cast<int>(data.size())) ? LH_OK : LH_ERR_IO;
+#else
+    const ssize_t n = ::sendto(static_cast<int>(fd_), data.data(), data.size(), 0,
+        reinterpret_cast<const sockaddr*>(&dst), sizeof(dst));
+    return (n == static_cast<ssize_t>(data.size())) ? LH_OK : LH_ERR_IO;
+#endif
+}
+
+int UdpSocket::recv_from(std::uint8_t* buf, std::size_t cap, std::string& out_ip, std::uint16_t& out_port, int timeout_ms) {
+    if (!open_) return -1;
+#ifdef _WIN32
+    WSAPOLLFD pfd{static_cast<SOCKET>(fd_), POLLRDNORM, 0};
+    const int pr = ::WSAPoll(&pfd, 1, timeout_ms);
+    if (pr <= 0) return pr;
+    sockaddr_in src{};
+    int src_len = sizeof(src);
+    const int n = ::recvfrom(static_cast<SOCKET>(fd_), reinterpret_cast<char*>(buf), static_cast<int>(cap), 0,
+        reinterpret_cast<sockaddr*>(&src), &src_len);
+#else
+    struct pollfd pfd{static_cast<int>(fd_), POLLIN, 0};
+    const int pr = ::poll(&pfd, 1, timeout_ms);
+    if (pr <= 0) return pr;
+    sockaddr_in src{};
+    socklen_t src_len = sizeof(src);
+    const ssize_t n = ::recvfrom(static_cast<int>(fd_), buf, cap, 0,
+        reinterpret_cast<sockaddr*>(&src), &src_len);
+#endif
+    if (n <= 0) return 0;
+    char text[INET_ADDRSTRLEN]{};
+    if (::inet_ntop(AF_INET, &src.sin_addr, text, sizeof(text)) != nullptr) {
+        out_ip = text;
+    }
+    out_port = ntohs(src.sin_port);
+    return static_cast<int>(n);
+}
+
+void UdpSocket::close() noexcept {
+    if (!open_) return;
+#ifdef _WIN32
+    ::closesocket(static_cast<SOCKET>(fd_));
+#else
+    ::close(static_cast<int>(fd_));
+#endif
+    fd_ = -1;
+    port_ = 0;
+    open_ = false;
+}
+
+std::vector<std::uint8_t> build_bind_init_frame(
+    const std::array<std::uint8_t, 16>& session_id,
+    bool private_mode,
+    e2ee::Role role,
+    const std::array<std::uint8_t, 16>& nonce
+) {
+    wire::Frame f{};
+    f.header.type = wire::MessageType::BindInit;
+    f.header.session_tag = session_id;
+    f.payload.assign(96u, 0u);
+    f.payload[0] = private_mode ? 2u : 1u;
+    f.payload[1] = static_cast<std::uint8_t>(role);
+    std::copy(nonce.begin(), nonce.end(), f.payload.begin() + 2);
+    std::vector<std::uint8_t> out;
+    (void)wire::encode_frame(f, out);
+    return out;
+}
+
+std::vector<std::uint8_t> build_bind_proof_frame(
+    const std::array<std::uint8_t, 16>& session_id,
+    bool private_mode,
+    e2ee::Role role,
+    const std::array<std::uint8_t, 16>& nonce,
+    std::uint32_t ts_sec,
+    std::span<const std::uint8_t, 32> cookie,
+    const std::array<std::uint8_t, 16>& slot_secret,
+    std::string_view ticket
+) {
+    wire::Frame f{};
+    f.header.type = wire::MessageType::BindProof;
+    f.header.session_tag = session_id;
+    f.payload.assign(70u, 0u);
+    f.payload[0] = private_mode ? 2u : 1u;
+    f.payload[1] = static_cast<std::uint8_t>(role);
+    std::copy(nonce.begin(), nonce.end(), f.payload.begin() + 2);
+    write_u32_be(f.payload.data() + 18, ts_sec);
+    std::copy(cookie.begin(), cookie.end(), f.payload.begin() + 22);
+    std::copy(slot_secret.begin(), slot_secret.end(), f.payload.begin() + 54);
+    if (private_mode) {
+        std::uint8_t len_buf[2];
+        write_u16_be(len_buf, static_cast<std::uint16_t>(ticket.size()));
+        f.payload.push_back(len_buf[0]);
+        f.payload.push_back(len_buf[1]);
+        f.payload.insert(f.payload.end(), ticket.begin(), ticket.end());
+    }
+    std::vector<std::uint8_t> out;
+    (void)wire::encode_frame(f, out);
+    return out;
+}
+
+TransportSession::TransportSession(
+    TransportConfig cfg,
+    std::unique_ptr<e2ee::E2eeSession> e2ee,
+    std::unique_ptr<net::IWsClient> wss_client
+)
+    : cfg_(std::move(cfg)), e2ee_(std::move(e2ee)), wss_(std::move(wss_client)) {
+    bool all_zero = true;
+    for (auto b : cfg_.relay.slot_secret) {
+        if (b != 0u) { all_zero = false; break; }
+    }
+    if (all_zero) {
+        (void)crypto::random_bytes(cfg_.relay.slot_secret.data(), cfg_.relay.slot_secret.size());
+    }
+    if (!cfg_.relay.udp_host.empty()) {
+        relay_resolved_ip_ = resolve_ipv4(cfg_.relay.udp_host);
+    }
+}
+
+TransportSession::~TransportSession() {
+    close();
+}
+
+lh_error_t TransportSession::open_udp(std::uint16_t port) {
+    return udp_.bind_any(port);
+}
+
+void TransportSession::set_p2p_peer(std::string ip, std::uint16_t port) {
+    std::lock_guard<std::mutex> lock(mu_);
+    p2p_candidate_ip_ = std::move(ip);
+    p2p_candidate_port_ = port;
+}
+
+void TransportSession::clear_p2p_peer() {
+    std::lock_guard<std::mutex> lock(mu_);
+    p2p_candidate_ip_.clear();
+    p2p_candidate_port_ = 0;
+    p2p_active_ip_.clear();
+    p2p_active_port_ = 0;
+}
+
+void TransportSession::set_on_path_changed(std::function<void(PathKind)> cb) {
+    std::lock_guard<std::mutex> lock(mu_);
+    on_path_changed_ = std::move(cb);
+}
+
+TransportStats TransportSession::stats() const {
+    std::lock_guard<std::mutex> lock(mu_);
+    return TransportStats{
+        active_path_,
+        rtt_us_,
+        tx_p2p_,
+        tx_udp_relay_,
+        tx_wss_relay_,
+        rx_frames_,
+        ignored_spoofs_,
+        path_switches_,
+    };
+}
+
+PathKind TransportSession::active_path() const {
+    std::lock_guard<std::mutex> lock(mu_);
+    return active_path_;
+}
+
+bool TransportSession::is_ready() const noexcept {
+    return e2ee_ && e2ee_->is_ready();
+}
+
+void TransportSession::close() noexcept {
+    if (wss_) wss_->close();
+    udp_.close();
+    if (e2ee_) e2ee_->wipe();
+}
+
+lh_error_t TransportSession::discover_stun_endpoint(stun::Endpoint& out_mapped, int timeout_ms) {
+    if (!udp_.is_open() || relay_resolved_ip_.empty() || cfg_.relay.udp_port == 0u) {
+        return LH_ERR_INVALID_STATE;
+    }
+    std::array<std::uint8_t, 12> tx_id{};
+    (void)crypto::random_bytes(tx_id.data(), tx_id.size());
+    const auto req = stun::build_binding_request(tx_id);
+    if (udp_.send_to(relay_resolved_ip_, cfg_.relay.udp_port, req) != LH_OK) return LH_ERR_IO;
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    std::uint8_t buf[2048];
+    while (std::chrono::steady_clock::now() < deadline) {
+        std::string sip;
+        std::uint16_t sport = 0;
+        const int n = udp_.recv_from(buf, sizeof(buf), sip, sport, 50);
+        if (n <= 0) continue;
+        if (stun::parse_binding_response(std::span<const std::uint8_t>(buf, static_cast<std::size_t>(n)), tx_id, out_mapped)) {
+            return LH_OK;
+        }
+    }
+    return LH_ERR_TIMEOUT;
+}
+
+lh_error_t TransportSession::prewarm_udp_relay(int timeout_ms) {
+    if (!cfg_.relay.enabled || relay_resolved_ip_.empty() || cfg_.relay.udp_port == 0u) {
+        return LH_ERR_INVALID_STATE;
+    }
+    if (!udp_.is_open()) return LH_ERR_INVALID_STATE;
+
+    std::array<std::uint8_t, 16> nonce{};
+    (void)crypto::random_bytes(nonce.data(), nonce.size());
+    const auto init_frame = build_bind_init_frame(e2ee_->context().session_id, cfg_.relay.private_mode, cfg_.role, nonce);
+    if (udp_.send_to(relay_resolved_ip_, cfg_.relay.udp_port, init_frame) != LH_OK) return LH_ERR_IO;
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    std::uint8_t buf[2048];
+    bool sent_proof = false;
+    while (std::chrono::steady_clock::now() < deadline) {
+        std::string sip;
+        std::uint16_t sport = 0;
+        const int n = udp_.recv_from(buf, sizeof(buf), sip, sport, 50);
+        if (n <= 0) continue;
+        wire::Frame frame{};
+        if (wire::decode_frame(std::span<const std::uint8_t>(buf, static_cast<std::size_t>(n)), frame) != wire::WireError::Ok) {
+            continue;
+        }
+        if (frame.header.session_tag != e2ee_->context().session_id) continue;
+        if (frame.header.type == wire::MessageType::BindCookie && frame.payload.size() == 54u && !sent_proof) {
+            const std::uint32_t ts_sec = read_u32_be(frame.payload.data() + 18);
+            std::span<const std::uint8_t, 32> cookie(frame.payload.data() + 22, 32u);
+            const auto proof = build_bind_proof_frame(
+                e2ee_->context().session_id,
+                cfg_.relay.private_mode,
+                cfg_.role,
+                nonce,
+                ts_sec,
+                cookie,
+                cfg_.relay.slot_secret,
+                cfg_.relay.ticket);
+            if (udp_.send_to(relay_resolved_ip_, cfg_.relay.udp_port, proof) != LH_OK) return LH_ERR_IO;
+            sent_proof = true;
+        } else if (frame.header.type == wire::MessageType::BindAck && frame.payload.size() >= 2u) {
+            if (frame.payload[0] == 0u) {
+                std::lock_guard<std::mutex> lock(mu_);
+                udp_relay_bound_ = true;
+                return LH_OK;
+            }
+            return LH_ERR_AUTH_FAILED;
+        }
+    }
+    return LH_ERR_TIMEOUT;
+}
+
+lh_error_t TransportSession::prewarm_wss_relay(int timeout_ms) {
+    if (!cfg_.relay.enabled || cfg_.relay.wss_url.empty() || !wss_) {
+        return LH_ERR_INVALID_STATE;
+    }
+    if (!wss_->is_open()) {
+        net::TlsOptions tls = cfg_.relay.wss_tls;
+        tls.timeout_ms = timeout_ms;
+        const lh_error_t crc = wss_->connect(cfg_.relay.wss_url, {}, tls);
+        if (crc != LH_OK) return crc;
+    }
+    std::array<std::uint8_t, 16> nonce{};
+    std::array<std::uint8_t, 32> zero_cookie{};
+    const auto proof = build_bind_proof_frame(
+        e2ee_->context().session_id,
+        cfg_.relay.private_mode,
+        cfg_.role,
+        nonce,
+        0u,
+        zero_cookie,
+        cfg_.relay.slot_secret,
+        cfg_.relay.ticket);
+    if (wss_->send_binary(proof) != LH_OK) return LH_ERR_IO;
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    while (std::chrono::steady_clock::now() < deadline) {
+        net::WsMessage msg{};
+        const lh_error_t rrc = wss_->recv(msg, 100);
+        if (rrc == LH_ERR_TIMEOUT) continue;
+        if (rrc != LH_OK) return rrc;
+        if (msg.opcode != net::WsOpcode::Binary) continue;
+        wire::Frame frame{};
+        if (wire::decode_frame(msg.data, frame) != wire::WireError::Ok) continue;
+        if (frame.header.type == wire::MessageType::BindAck && frame.payload.size() >= 2u) {
+            if (frame.payload[0] == 0u) {
+                std::lock_guard<std::mutex> lock(mu_);
+                wss_relay_bound_ = true;
+                return LH_OK;
+            }
+            return LH_ERR_AUTH_FAILED;
+        }
+    }
+    return LH_ERR_TIMEOUT;
+}
+
+bool TransportSession::send_raw_on_path(PathKind kind, std::span<const std::uint8_t> frame) {
+    std::string dst_ip;
+    std::uint16_t dst_port = 0;
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (kind == PathKind::P2P) {
+            if (!p2p_active_ip_.empty() && p2p_active_port_ > 0u) {
+                dst_ip = p2p_active_ip_;
+                dst_port = p2p_active_port_;
+            } else {
+                dst_ip = p2p_candidate_ip_;
+                dst_port = p2p_candidate_port_;
+            }
+        } else if (kind == PathKind::UdpRelay) {
+            if (!udp_relay_bound_) return false;
+            dst_ip = relay_resolved_ip_;
+            dst_port = cfg_.relay.udp_port;
+        } else if (kind == PathKind::WssRelay) {
+            if (!wss_relay_bound_ || !wss_ || !wss_->is_open()) return false;
+        } else {
+            return false;
+        }
+    }
+
+    if (kind == PathKind::WssRelay) {
+        if (wss_->send_binary(frame) == LH_OK) {
+            std::lock_guard<std::mutex> lock(mu_);
+            ++tx_wss_relay_;
+            return true;
+        }
+        return false;
+    }
+    if (udp_.send_to(dst_ip, dst_port, frame) == LH_OK) {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (kind == PathKind::P2P) ++tx_p2p_;
+        else ++tx_udp_relay_;
+        return true;
+    }
+    return false;
+}
+
+bool TransportSession::is_known_relay_source(const std::string& ip, std::uint16_t port) const {
+    return !relay_resolved_ip_.empty() && ip == relay_resolved_ip_ && port == cfg_.relay.udp_port;
+}
+
+bool TransportSession::is_validated_p2p_source(const std::string& ip, std::uint16_t port) const {
+    return !p2p_active_ip_.empty() && ip == p2p_active_ip_ && port == p2p_active_port_;
+}
+
+std::function<void(PathKind)> TransportSession::promote_path_locked(PathKind new_path, std::uint64_t rtt_us, std::chrono::steady_clock::time_point now) {
+    if (new_path == PathKind::None) return {};
+    const PathKind old_path = active_path_;
+    if (old_path != new_path) {
+        if (old_path != PathKind::None) {
+            grace_path_ = old_path;
+            grace_until_ = now + cfg_.grace_window;
+        }
+        active_path_ = new_path;
+        ++path_switches_;
+    }
+    rtt_us_ = rtt_us;
+    last_rx_active_ = now;
+    if (on_path_changed_ && old_path != new_path) {
+        return on_path_changed_;
+    }
+    return {};
+}
+
+lh_error_t TransportSession::perform_handshake_controller(
+    crypto::IKeyStore& keystore,
+    crypto::TofuResult& tofu_out,
+    int timeout_ms
+) {
+    std::vector<std::uint8_t> msg1;
+    const lh_error_t m1rc = e2ee_->create_handshake_msg1(msg1);
+    if (m1rc != LH_OK) return m1rc;
+
+    const auto start = std::chrono::steady_clock::now();
+    const auto direct_deadline = start + cfg_.direct_first_window;
+    const auto overall_deadline = start + std::chrono::milliseconds(timeout_ms);
+
+    bool has_p2p = false;
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        has_p2p = !p2p_candidate_ip_.empty() && p2p_candidate_port_ > 0u;
+    }
+
+    if (has_p2p) {
+        (void)send_raw_on_path(PathKind::P2P, msg1);
+    }
+
+    bool fell_back_udp = false;
+    bool fell_back_wss = false;
+    auto last_retry = start;
+
+    std::uint8_t buf[2048];
+    while (std::chrono::steady_clock::now() < overall_deadline) {
+        const auto now = std::chrono::steady_clock::now();
+        if (!has_p2p || now >= direct_deadline) {
+            if (!fell_back_udp) {
+                bool bound = false;
+                { std::lock_guard<std::mutex> lock(mu_); bound = udp_relay_bound_; }
+                if (bound) {
+                    (void)send_raw_on_path(PathKind::UdpRelay, msg1);
+                    fell_back_udp = true;
+                    last_retry = now;
+                }
+            }
+            if (!fell_back_wss && (!fell_back_udp || now >= direct_deadline + std::chrono::milliseconds(250))) {
+                bool wbound = false;
+                { std::lock_guard<std::mutex> lock(mu_); wbound = wss_relay_bound_; }
+                if (wbound) {
+                    (void)send_raw_on_path(PathKind::WssRelay, msg1);
+                    fell_back_wss = true;
+                    last_retry = now;
+                }
+            }
+        }
+        if (now - last_retry >= std::chrono::milliseconds(150)) {
+            if (has_p2p && !fell_back_udp && !fell_back_wss) {
+                (void)send_raw_on_path(PathKind::P2P, msg1);
+            } else if (fell_back_wss) {
+                (void)send_raw_on_path(PathKind::WssRelay, msg1);
+            } else if (fell_back_udp) {
+                (void)send_raw_on_path(PathKind::UdpRelay, msg1);
+            }
+            last_retry = now;
+        }
+
+        auto handle_msg2 = [&](std::span<const std::uint8_t> raw, PathKind pk, const std::string& sip, std::uint16_t sport) -> std::optional<lh_error_t> {
+            wire::Header hdr{};
+            if (wire::validate_frame(raw, &hdr) != wire::WireError::Ok) return std::nullopt;
+            if (hdr.type != wire::MessageType::HandshakeMsg2 || hdr.session_tag != e2ee_->context().session_id) return std::nullopt;
+            std::vector<std::uint8_t> ready;
+            const lh_error_t rc = e2ee_->process_handshake_msg2(raw, keystore, tofu_out, ready, std::chrono::steady_clock::now());
+            if (rc != LH_OK) return rc;
+            std::function<void(PathKind)> cb;
+            {
+                std::lock_guard<std::mutex> lock(mu_);
+                if (pk == PathKind::P2P) {
+                    p2p_active_ip_ = sip;
+                    p2p_active_port_ = sport;
+                }
+                cb = promote_path_locked(pk, 0u, std::chrono::steady_clock::now());
+            }
+            if (cb) cb(pk);
+            (void)send_raw_on_path(pk, ready);
+            return LH_OK;
+        };
+
+        if (udp_.is_open()) {
+            std::string sip;
+            std::uint16_t sport = 0;
+            const int n = udp_.recv_from(buf, sizeof(buf), sip, sport, 20);
+            if (n > 0) {
+                const PathKind pk = is_known_relay_source(sip, sport) ? PathKind::UdpRelay : PathKind::P2P;
+                if (auto res = handle_msg2(std::span<const std::uint8_t>(buf, static_cast<std::size_t>(n)), pk, sip, sport)) {
+                    return *res;
+                }
+            }
+        }
+        bool wbound = false;
+        { std::lock_guard<std::mutex> lock(mu_); wbound = wss_relay_bound_; }
+        if (wbound && wss_ && wss_->is_open()) {
+            net::WsMessage msg{};
+            if (wss_->recv(msg, 20) == LH_OK && msg.opcode == net::WsOpcode::Binary) {
+                if (auto res = handle_msg2(msg.data, PathKind::WssRelay, {}, 0u)) {
+                    return *res;
+                }
+            }
+        }
+    }
+    return LH_ERR_TIMEOUT;
+}
+
+lh_error_t TransportSession::perform_handshake_host(e2ee::HostSessionAuthorizer& authorizer, int timeout_ms) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    std::uint8_t buf[2048];
+    bool msg2_sent = false;
+    std::vector<std::uint8_t> msg2;
+
+    while (std::chrono::steady_clock::now() < deadline) {
+        auto process_raw = [&](std::span<const std::uint8_t> raw, PathKind pk, const std::string& sip, std::uint16_t sport) -> std::optional<lh_error_t> {
+            wire::Header hdr{};
+            if (wire::validate_frame(raw, &hdr) != wire::WireError::Ok) return std::nullopt;
+            if (hdr.session_tag != e2ee_->context().session_id) return std::nullopt;
+            if (hdr.type == wire::MessageType::HandshakeMsg1) {
+                if (!msg2_sent) {
+                    const lh_error_t rc = e2ee_->accept_handshake_msg1_and_create_msg2(raw, authorizer, msg2, std::chrono::steady_clock::now());
+                    if (rc != LH_OK) return rc;
+                    msg2_sent = true;
+                }
+                if (pk == PathKind::P2P) {
+                    std::lock_guard<std::mutex> lock(mu_);
+                    p2p_active_ip_ = sip;
+                    p2p_active_port_ = sport;
+                    p2p_candidate_ip_ = sip;
+                    p2p_candidate_port_ = sport;
+                }
+                (void)send_raw_on_path(pk, msg2);
+                return std::nullopt;
+            }
+            if (hdr.type == wire::MessageType::E2eeData && e2ee_->handshake_complete()) {
+                e2ee::DecryptedFrame dec{};
+                const lh_error_t drc = e2ee_->decrypt_frame(raw, dec, std::chrono::steady_clock::now());
+                if (drc == LH_OK && dec.inner_type == e2ee::kInnerSessionReady) {
+                    std::function<void(PathKind)> cb;
+                    {
+                        std::lock_guard<std::mutex> lock(mu_);
+                        if (pk == PathKind::P2P) {
+                            p2p_active_ip_ = sip;
+                            p2p_active_port_ = sport;
+                        }
+                        cb = promote_path_locked(pk, 0u, std::chrono::steady_clock::now());
+                    }
+                    if (cb) cb(pk);
+                    return LH_OK;
+                }
+            }
+            return std::nullopt;
+        };
+
+        if (udp_.is_open()) {
+            std::string sip;
+            std::uint16_t sport = 0;
+            const int n = udp_.recv_from(buf, sizeof(buf), sip, sport, 20);
+            if (n > 0) {
+                const PathKind pk = is_known_relay_source(sip, sport) ? PathKind::UdpRelay : PathKind::P2P;
+                if (auto res = process_raw(std::span<const std::uint8_t>(buf, static_cast<std::size_t>(n)), pk, sip, sport)) {
+                    return *res;
+                }
+            }
+        }
+        bool wbound = false;
+        { std::lock_guard<std::mutex> lock(mu_); wbound = wss_relay_bound_; }
+        if (wbound && wss_ && wss_->is_open()) {
+            net::WsMessage msg{};
+            if (wss_->recv(msg, 20) == LH_OK && msg.opcode == net::WsOpcode::Binary) {
+                if (auto res = process_raw(msg.data, PathKind::WssRelay, {}, 0u)) {
+                    return *res;
+                }
+            }
+        }
+    }
+    return LH_ERR_TIMEOUT;
+}
+
+lh_error_t TransportSession::send_app_data(std::uint8_t inner_type, std::span<const std::uint8_t> payload) {
+    if (!e2ee_ || !e2ee_->handshake_complete()) return LH_ERR_INVALID_STATE;
+    std::vector<std::uint8_t> frame;
+    const lh_error_t rc = e2ee_->encrypt_inner(inner_type, payload, frame);
+    if (rc != LH_OK) return rc;
+    const PathKind active = active_path();
+    if (!send_raw_on_path(active, frame)) {
+        return LH_ERR_IO;
+    }
+    return LH_OK;
+}
+
+lh_error_t TransportSession::send_path_challenge(PathKind candidate_kind) {
+    if (!e2ee_ || !e2ee_->handshake_complete()) return LH_ERR_INVALID_STATE;
+    std::array<std::uint8_t, 8> nonce{};
+    (void)crypto::random_bytes(nonce.data(), nonce.size());
+    const std::uint64_t ts = steady_now_us();
+
+    std::uint8_t body[16];
+    std::copy(nonce.begin(), nonce.end(), body);
+    write_u64_be(body + 8, ts);
+
+    std::vector<std::uint8_t> frame;
+    const lh_error_t rc = e2ee_->encrypt_inner(e2ee::kInnerPathChallenge, body, frame);
+    if (rc != LH_OK) return rc;
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        pending_challenge_.active = true;
+        pending_challenge_.path = candidate_kind;
+        pending_challenge_.nonce = nonce;
+        pending_challenge_.sent_ts_us = ts;
+        if (candidate_kind == PathKind::P2P) {
+            pending_challenge_.source_ip = p2p_candidate_ip_;
+            pending_challenge_.source_port = p2p_candidate_port_;
+        } else {
+            pending_challenge_.source_ip.clear();
+            pending_challenge_.source_port = 0;
+        }
+    }
+    return send_raw_on_path(candidate_kind, frame) ? LH_OK : LH_ERR_IO;
+}
+
+void TransportSession::handle_incoming_frame(
+    std::span<const std::uint8_t> raw,
+    PathKind from_kind,
+    const std::string& src_ip,
+    std::uint16_t src_port,
+    const std::function<void(const e2ee::DecryptedFrame&, PathKind)>& on_app_frame
+) {
+    e2ee::DecryptedFrame dec{};
+    const auto now = std::chrono::steady_clock::now();
+    const lh_error_t rc = e2ee_->decrypt_frame(raw, dec, now);
+    if (rc != LH_OK) {
+        if (from_kind == PathKind::P2P) {
+            std::lock_guard<std::mutex> lock(mu_);
+            if (!is_validated_p2p_source(src_ip, src_port)) {
+                ++ignored_spoofs_;
+            }
+        }
+        return;
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        ++rx_frames_;
+        if (from_kind == active_path_) {
+            last_rx_active_ = now;
+        }
+    }
+
+    if (dec.inner_type == e2ee::kInnerPathChallenge && dec.payload.size() == 16u) {
+        std::vector<std::uint8_t> resp;
+        if (e2ee_->encrypt_inner(e2ee::kInnerPathResponse, dec.payload, resp) == LH_OK) {
+            if (from_kind == PathKind::P2P) {
+                (void)udp_.send_to(src_ip, src_port, resp);
+            } else {
+                (void)send_raw_on_path(from_kind, resp);
+            }
+        }
+        return;
+    }
+
+    if (dec.inner_type == e2ee::kInnerPathResponse && dec.payload.size() == 16u) {
+        bool promote = false;
+        std::uint64_t rtt = 0;
+        std::function<void(PathKind)> cb;
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            if (pending_challenge_.active &&
+                pending_challenge_.path == from_kind &&
+                std::memcmp(dec.payload.data(), pending_challenge_.nonce.data(), 8u) == 0) {
+                const std::uint64_t echoed_ts = read_u64_be(dec.payload.data() + 8);
+                const std::uint64_t now_us = steady_now_us();
+                rtt = (now_us >= echoed_ts) ? (now_us - echoed_ts) : 0u;
+                pending_challenge_.active = false;
+                if (from_kind == PathKind::P2P) {
+                    p2p_active_ip_ = src_ip;
+                    p2p_active_port_ = src_port;
+                }
+                if (path_priority(from_kind) >= path_priority(active_path_) || active_path_ == PathKind::None) {
+                    promote = true;
+                }
+            }
+            if (promote) {
+                cb = promote_path_locked(from_kind, rtt, now);
+            }
+        }
+        if (cb) cb(from_kind);
+        return;
+    }
+
+    if (dec.inner_type == e2ee::kInnerPing) {
+        std::vector<std::uint8_t> pong;
+        if (e2ee_->encrypt_inner(e2ee::kInnerPong, dec.payload, pong) == LH_OK) {
+            (void)send_raw_on_path(from_kind, pong);
+        }
+        return;
+    }
+
+    if (dec.inner_type == e2ee::kInnerPong && dec.payload.size() == 8u) {
+        const std::uint64_t sent_ts = read_u64_be(dec.payload.data());
+        const std::uint64_t now_us = steady_now_us();
+        std::lock_guard<std::mutex> lock(mu_);
+        if (now_us >= sent_ts) rtt_us_ = now_us - sent_ts;
+        last_rx_active_ = now;
+        return;
+    }
+
+    if (from_kind == PathKind::P2P) {
+        bool valid_source = false;
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            valid_source = is_validated_p2p_source(src_ip, src_port);
+            if (!valid_source) ++ignored_spoofs_;
+        }
+        if (!valid_source) return;
+    }
+
+    if (on_app_frame) {
+        on_app_frame(dec, from_kind);
+    }
+}
+
+void TransportSession::check_liveness_and_fallback(std::chrono::steady_clock::time_point now) {
+    PathKind active = PathKind::None;
+    bool need_ping = false;
+    bool timed_out = false;
+    PathKind fallback = PathKind::None;
+    std::function<void(PathKind)> cb;
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        active = active_path_;
+        if (grace_path_ != PathKind::None && now >= grace_until_) {
+            grace_path_ = PathKind::None;
+        }
+        if (active == PathKind::None) return;
+        if (last_rx_active_ == std::chrono::steady_clock::time_point{}) {
+            last_rx_active_ = now;
+        }
+        if (now - last_ping_sent_ >= cfg_.ping_interval) {
+            need_ping = true;
+            last_ping_sent_ = now;
+        }
+        if (now - last_rx_active_ >= cfg_.path_timeout) {
+            timed_out = true;
+            if (active == PathKind::P2P && udp_relay_bound_) fallback = PathKind::UdpRelay;
+            else if (active == PathKind::P2P && wss_relay_bound_) fallback = PathKind::WssRelay;
+            else if (active == PathKind::UdpRelay && wss_relay_bound_) fallback = PathKind::WssRelay;
+        }
+        if (timed_out && fallback != PathKind::None) {
+            cb = promote_path_locked(fallback, rtt_us_, now);
+        }
+    }
+    if (cb) cb(fallback);
+
+    if (need_ping && e2ee_ && e2ee_->handshake_complete()) {
+        std::uint8_t ts_buf[8];
+        write_u64_be(ts_buf, steady_now_us());
+        std::vector<std::uint8_t> ping;
+        if (e2ee_->encrypt_inner(e2ee::kInnerPing, ts_buf, ping) == LH_OK) {
+            (void)send_raw_on_path(active, ping);
+        }
+    }
+}
+
+lh_error_t TransportSession::poll_once(
+    std::function<void(const e2ee::DecryptedFrame&, PathKind)> on_app_frame,
+    int timeout_ms
+) {
+    const auto now = std::chrono::steady_clock::now();
+    check_liveness_and_fallback(now);
+
+    if (udp_.is_open()) {
+        std::uint8_t buf[2048];
+        for (int i = 0; i < 32; ++i) {
+            std::string sip;
+            std::uint16_t sport = 0;
+            const int n = udp_.recv_from(buf, sizeof(buf), sip, sport, i == 0 ? timeout_ms : 0);
+            if (n <= 0) break;
+            const PathKind pk = is_known_relay_source(sip, sport) ? PathKind::UdpRelay : PathKind::P2P;
+            handle_incoming_frame(std::span<const std::uint8_t>(buf, static_cast<std::size_t>(n)), pk, sip, sport, on_app_frame);
+        }
+    }
+
+    bool check_wss = false;
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        check_wss = wss_relay_bound_;
+    }
+    if (check_wss && wss_ && wss_->is_open()) {
+        net::WsMessage msg{};
+        if (wss_->recv(msg, 5) == LH_OK && msg.opcode == net::WsOpcode::Binary) {
+            handle_incoming_frame(msg.data, PathKind::WssRelay, {}, 0u, on_app_frame);
+        }
+    }
+    return LH_OK;
+}
+
+}

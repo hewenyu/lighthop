@@ -11,13 +11,21 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 find_package(Threads REQUIRED)
 include(cmake/dependencies.cmake)
 
+if(APPLE)
+    enable_language(OBJCXX)
+endif()
+
 add_library(lighthop_core STATIC
     src/audio_codec.cpp
+    src/control_client.cpp
     src/crypto.cpp
     src/e2ee.cpp
     src/engine.cpp
+    src/http_ws.cpp
     src/ipc_server.cpp
     src/keystore.cpp
+    src/stun.cpp
+    src/transport.cpp
     src/wire.cpp
 )
 target_include_directories(lighthop_core PUBLIC
@@ -29,9 +37,16 @@ target_link_libraries(lighthop_core PRIVATE
     Threads::Threads
 )
 if(WIN32)
-    target_link_libraries(lighthop_core PRIVATE ws2_32 advapi32 crypt32)
+    target_sources(lighthop_core PRIVATE src/platform/windows/win_http_ws.cpp)
+    target_link_libraries(lighthop_core PRIVATE ws2_32 advapi32 crypt32 winhttp iphlpapi)
 elseif(APPLE)
-    target_link_libraries(lighthop_core PRIVATE "-framework CoreFoundation" "-framework Security")
+    target_sources(lighthop_core PRIVATE src/platform/apple/apple_http_ws.mm)
+    set_source_files_properties(src/platform/apple/apple_http_ws.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+    target_link_libraries(lighthop_core PRIVATE "-framework Foundation" "-framework CoreFoundation" "-framework Security")
+elseif(NOT ANDROID)
+    find_package(OpenSSL REQUIRED)
+    target_compile_definitions(lighthop_core PRIVATE LIGHTHOP_HAS_OPENSSL=1)
+    target_link_libraries(lighthop_core PRIVATE OpenSSL::SSL OpenSSL::Crypto)
 endif()
 
 add_executable(lighthop_ipc_daemon src/ipc_daemon.cpp)
@@ -82,6 +97,14 @@ add_executable(e2ee_test tests/e2ee_test.cpp)
 target_link_libraries(e2ee_test PRIVATE lighthop_core)
 add_test(NAME e2ee_test COMMAND e2ee_test)
 
+add_executable(transport_migration_test tests/transport_migration_test.cpp)
+target_compile_definitions(transport_migration_test PRIVATE LIGHTHOP_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(transport_migration_test PRIVATE lighthop_core Threads::Threads)
+if(WIN32)
+    target_link_libraries(transport_migration_test PRIVATE ws2_32)
+endif()
+add_test(NAME transport_migration_test COMMAND transport_migration_test)
+
 set(_lighthop_test_targets
     c_abi_smoke_test
     engine_abi_test
@@ -91,6 +114,7 @@ set(_lighthop_test_targets
     session_lifecycle_test
     ipc_server_test
     e2ee_test
+    transport_migration_test
 )
 if(MSVC)
     foreach(test_target ${_lighthop_test_targets})
