@@ -12,6 +12,7 @@
 
 namespace lighthop {
 
+class ControlRuntime;
 class IpcServer;
 
 struct CallbackFrame {
@@ -77,6 +78,8 @@ struct lh_engine {
     std::mutex ipc_lifecycle_mu;
     std::mutex ipc_mu;
     std::shared_ptr<lighthop::IpcServer> ipc_server;
+    std::mutex control_mu;
+    std::unique_ptr<lighthop::ControlRuntime> control_runtime;
     std::atomic<std::uint64_t> event_seq{0};
     std::atomic<std::uint64_t> ipc_window_opens{0};
     std::atomic<std::uint64_t> ipc_window_closes{0};
@@ -86,6 +89,7 @@ struct lh_engine {
         return shutting_down;
     }
 
+    lighthop::ControlRuntime& ensure_control_runtime();
     std::size_t active_session_count() const;
     bool query_session_info(lh_handle_t session, std::uint32_t& out_state, bool& out_window_open) const;
     void broadcast_ipc_state(lh_handle_t session, std::uint32_t state, bool window_open);

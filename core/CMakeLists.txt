@@ -27,6 +27,7 @@ add_library(lighthop_core STATIC
     src/av_pipeline.cpp
     src/clipboard_sync.cpp
     src/control_client.cpp
+    src/control_runtime.cpp
     src/crypto.cpp
     src/e2ee.cpp
     src/engine.cpp

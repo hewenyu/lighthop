@@ -1,6 +1,7 @@
 import { expect, open, test } from "nsh/test";
 import {
   IpcRpcError,
+  parseEndpointConfig,
   readEndpointFromEnv,
   SessionBridge,
   type SessionEvent,
@@ -8,7 +9,7 @@ import {
 
 async function waitForCondition(
   predicate: () => boolean,
-  timeoutMs = 3000,
+  timeoutMs = 5000,
 ): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
@@ -132,3 +133,128 @@ test("App TSX UI drives live C++ Core session controls over authenticated IPC", 
   await app.press("id:destroy-session");
   await app.waitFor("会话已销毁");
 });
+
+export interface DualDaemonE2eConfig {
+  serverUrl: string;
+  ctrlEndpointRaw: string;
+  hostEndpointRaw: string;
+  busyEndpointRaw: string;
+  ctrlStateDir: string;
+  hostStateDir: string;
+  busyStateDir: string;
+}
+
+export function registerDualDaemonE2eTest(cfg: DualDaemonE2eConfig): void {
+  test("Live dual-daemon control plane covers connect, HUD controls, TOFU block/re-pin, busy/offline errors, and 20x stress", async () => {
+    const ctrl = await SessionBridge.connect(parseEndpointConfig(cfg.ctrlEndpointRaw), { requestTimeoutMs: 12000 });
+    const host = await SessionBridge.connect(parseEndpointConfig(cfg.hostEndpointRaw), { requestTimeoutMs: 12000 });
+    const busyCtrl = await SessionBridge.connect(parseEndpointConfig(cfg.busyEndpointRaw), { requestTimeoutMs: 12000 });
+
+    const ctrlEvents: SessionEvent[] = [];
+    const hostEvents: SessionEvent[] = [];
+    ctrl.onEvent((e) => ctrlEvents.push(e));
+    host.onEvent((e) => hostEvents.push(e));
+
+    await ctrl.configureServer({ url: cfg.serverUrl, allowInsecureHttp: true, stateDir: cfg.ctrlStateDir, deviceName: "Ctrl", canHost: false });
+    await host.configureServer({ url: cfg.serverUrl, allowInsecureHttp: true, stateDir: cfg.hostStateDir, deviceName: "Host", canHost: true });
+    await busyCtrl.configureServer({ url: cfg.serverUrl, allowInsecureHttp: true, stateDir: cfg.busyStateDir, deviceName: "BusyCtrl", canHost: false });
+
+    const hostReg = await host.authRegister("desktop-alice", "StrongPass!123");
+    const ctrlLogin = await ctrl.authLogin("desktop-alice", "StrongPass!123");
+    await busyCtrl.authLogin("desktop-alice", "StrongPass!123");
+    expect(hostReg.loggedIn).toBe(true);
+    expect(ctrlLogin.loggedIn).toBe(true);
+
+    const list = await ctrl.listDevices();
+    const hostEntry = list.devices.find((d) => d.id === hostReg.deviceId);
+    expect(hostEntry !== undefined && hostEntry.online).toBe(true);
+
+    let selfErr: unknown = null;
+    try {
+      await ctrl.connectDevice(ctrlLogin.deviceId, "office");
+    } catch (err) {
+      selfErr = err;
+    }
+    expect(selfErr instanceof IpcRpcError).toBe(true);
+
+    const metrics = await ctrl.connectDevice(hostReg.deviceId, "office");
+    expect(metrics.active).toBe(true);
+    expect(metrics.path).toBe("P2P 直连");
+
+    const updated = await ctrl.setSessionControls({ profile: "gaming", relativeMouse: true, muted: true });
+    expect(updated.profile).toBe("gaming");
+    expect(updated.relativeMouse).toBe(true);
+    expect(updated.muted).toBe(true);
+
+    await ctrl.sendClipboard("CLIPBOARD_E2E_OK");
+    await waitForCondition(() =>
+      hostEvents.some((e) => e.event === "clipboard.received" && e.text === "CLIPBOARD_E2E_OK"),
+    );
+
+    let busyErr: unknown = null;
+    try {
+      await busyCtrl.connectDevice(hostReg.deviceId, "office");
+    } catch (err) {
+      busyErr = err;
+    }
+    expect(busyErr instanceof IpcRpcError).toBe(true);
+    expect((busyErr as IpcRpcError).code).toBe(-15);
+
+    await host.disconnectRemoteSession();
+    await waitForCondition(() =>
+      ctrlEvents.some((e) => e.event === "session.metrics" && !e.active),
+    );
+
+    const fakeOldKey = "11".repeat(32);
+    await ctrl.resolveTofu(hostReg.deviceId, true, fakeOldKey);
+    ctrlEvents.length = 0;
+    let tofuErr: unknown = null;
+    try {
+      await ctrl.connectDevice(hostReg.deviceId, "office");
+    } catch (err) {
+      tofuErr = err;
+    }
+    expect(tofuErr instanceof IpcRpcError).toBe(true);
+    expect((tofuErr as IpcRpcError).code).toBe(-12);
+    await waitForCondition(() => ctrlEvents.some((e) => e.event === "session.tofu_mismatch"));
+    const mismatchEv = ctrlEvents.find((e) => e.event === "session.tofu_mismatch");
+    expect(mismatchEv !== undefined && mismatchEv.event === "session.tofu_mismatch").toBe(true);
+    const receivedKey = mismatchEv && mismatchEv.event === "session.tofu_mismatch" ? mismatchEv.receivedPubkeyHex : "";
+
+    await ctrl.resolveTofu(hostReg.deviceId, false, "");
+    let blockedAgain: unknown = null;
+    try {
+      await ctrl.connectDevice(hostReg.deviceId, "office");
+    } catch (err) {
+      blockedAgain = err;
+    }
+    expect(blockedAgain instanceof IpcRpcError).toBe(true);
+    expect((blockedAgain as IpcRpcError).code).toBe(-12);
+
+    await ctrl.resolveTofu(hostReg.deviceId, true, receivedKey);
+    const repinned = await ctrl.connectDevice(hostReg.deviceId, "office");
+    expect(repinned.active).toBe(true);
+    await ctrl.disconnectRemoteSession();
+
+    for (let i = 0; i < 20; i++) {
+      const m = await ctrl.connectDevice(hostReg.deviceId, i % 2 === 0 ? "office" : "gaming");
+      expect(m.active).toBe(true);
+      await ctrl.disconnectRemoteSession();
+    }
+    const stAfter = await ctrl.engineStatus();
+    expect(stAfter.activeSessions).toBe(0);
+
+    await host.authLogout();
+    let offErr: unknown = null;
+    try {
+      await ctrl.connectDevice(hostReg.deviceId, "office");
+    } catch (err) {
+      offErr = err;
+    }
+    expect(offErr instanceof IpcRpcError).toBe(true);
+
+    await ctrl.close();
+    await host.close();
+    await busyCtrl.close();
+  });
+}

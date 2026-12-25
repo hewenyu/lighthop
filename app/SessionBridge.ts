@@ -33,6 +33,65 @@ export interface SessionEmitEventResult {
   emitted: boolean;
 }
 
+export type RelayPolicy = "p2p_only" | "public_fallback" | "private_relay";
+export type QualityProfile = "office" | "gaming";
+
+export interface RuntimeStatusResult {
+  configured: boolean;
+  loggedIn: boolean;
+  insecureHttp: boolean;
+  serverUrl: string;
+  userId: string;
+  username: string;
+  deviceId: string;
+  deviceName: string;
+  canHost: boolean;
+  relayPolicy: RelayPolicy;
+}
+
+export interface DeviceEntry {
+  id: string;
+  name: string;
+  platform: string;
+  canHost: boolean;
+  identityPubkeyHex: string;
+  online: boolean;
+  busy: boolean;
+  isSelf: boolean;
+  lastSeenAtMs: number;
+}
+
+export interface DevicesListResult {
+  localDeviceId: string;
+  devices: DeviceEntry[];
+}
+
+export interface RelayPolicyResult {
+  policy: RelayPolicy;
+}
+
+export interface SessionMetricsSnapshot {
+  active: boolean;
+  role: string;
+  peerDeviceId: string;
+  path: string;
+  rttMs: number;
+  fps: number;
+  bitrateKbps: number;
+  profile: QualityProfile;
+  relativeMouse: boolean;
+  muted: boolean;
+}
+
+export interface TofuMismatchEvent {
+  v: 1;
+  event: "session.tofu_mismatch";
+  seq: string;
+  targetDeviceId: string;
+  expectedPubkeyHex: string;
+  receivedPubkeyHex: string;
+}
+
 export type SessionEvent =
   | {
       v: 1;
@@ -49,6 +108,44 @@ export type SessionEvent =
       handle: string;
       eventType: number;
       eventValue: string;
+    }
+  | {
+      v: 1;
+      event: "presence.updated";
+      seq: string;
+      handle?: string;
+      deviceId: string;
+      online: boolean;
+      busy: boolean;
+    }
+  | {
+      v: 1;
+      event: "auth.revoked";
+      seq: string;
+      handle?: string;
+      reason: string;
+    }
+  | (TofuMismatchEvent & { handle?: string })
+  | ({
+      v: 1;
+      event: "session.metrics";
+      seq: string;
+      handle?: string;
+    } & SessionMetricsSnapshot)
+  | {
+      v: 1;
+      event: "session.error";
+      seq: string;
+      handle?: string;
+      code: string;
+      targetDeviceId?: string;
+    }
+  | {
+      v: 1;
+      event: "clipboard.received";
+      seq: string;
+      handle?: string;
+      text: string;
     };
 
 export interface WebSocketTransport {
@@ -264,6 +361,92 @@ export class SessionBridge {
     });
   }
 
+  configureServer(params: {
+    url: string;
+    allowInsecureHttp?: boolean;
+    caCertPem?: string;
+    stateDir?: string;
+    deviceName?: string;
+    canHost?: boolean;
+  }): Promise<RuntimeStatusResult> {
+    return this.request<RuntimeStatusResult>("server.configure", params);
+  }
+
+  authRegister(username: string, password: string): Promise<RuntimeStatusResult> {
+    return this.request<RuntimeStatusResult>("auth.register", { username, password });
+  }
+
+  authLogin(username: string, password: string): Promise<RuntimeStatusResult> {
+    return this.request<RuntimeStatusResult>("auth.login", { username, password });
+  }
+
+  authStatus(): Promise<RuntimeStatusResult> {
+    return this.request<RuntimeStatusResult>("auth.status");
+  }
+
+  authLogout(): Promise<{ loggedIn: boolean }> {
+    return this.request<{ loggedIn: boolean }>("auth.logout");
+  }
+
+  listDevices(): Promise<DevicesListResult> {
+    return this.request<DevicesListResult>("devices.list");
+  }
+
+  getRelayPolicy(): Promise<RelayPolicyResult> {
+    return this.request<RelayPolicyResult>("relays.get_policy");
+  }
+
+  setRelayPolicy(policy: RelayPolicy): Promise<RelayPolicyResult> {
+    return this.request<RelayPolicyResult>("relays.set_policy", { policy });
+  }
+
+  connectDevice(
+    targetDeviceId: string,
+    profile: QualityProfile = "office",
+    options?: { p2pOverridePort?: number; disableP2p?: boolean },
+  ): Promise<SessionMetricsSnapshot> {
+    const params: Record<string, unknown> = { targetDeviceId, profile };
+    if (options?.p2pOverridePort !== undefined) {
+      params.p2pOverridePort = options.p2pOverridePort;
+    }
+    if (options?.disableP2p !== undefined) {
+      params.disableP2p = options.disableP2p;
+    }
+    return this.request<SessionMetricsSnapshot>("devices.connect", params, 10000);
+  }
+
+  sendClipboard(text: string): Promise<{ sent: boolean }> {
+    return this.request<{ sent: boolean }>("session.send_clipboard", { text });
+  }
+
+  probeP2p(ip = "", port = 0): Promise<{ probed: boolean }> {
+    return this.request<{ probed: boolean }>("session.probe_p2p", { ip, port });
+  }
+
+  resolveTofu(
+    targetDeviceId: string,
+    accept: boolean,
+    newPubkeyHex = "",
+  ): Promise<{ resolved: boolean; accepted: boolean }> {
+    return this.request<{ resolved: boolean; accepted: boolean }>("tofu.resolve", {
+      targetDeviceId,
+      accept,
+      newPubkeyHex,
+    });
+  }
+
+  setSessionControls(params: {
+    profile?: QualityProfile;
+    relativeMouse?: boolean;
+    muted?: boolean;
+  }): Promise<SessionMetricsSnapshot> {
+    return this.request<SessionMetricsSnapshot>("session.set_controls", params);
+  }
+
+  disconnectRemoteSession(): Promise<{ disconnected: boolean }> {
+    return this.request<{ disconnected: boolean }>("session.disconnect");
+  }
+
   async close(): Promise<void> {
     if (this.closed) {
       return;
@@ -331,10 +514,7 @@ export class SessionBridge {
       return;
     }
 
-    if (
-      message.v === 1 &&
-      (message.event === "session.state" || message.event === "session.custom")
-    ) {
+    if (message.v === 1 && typeof message.event === "string") {
       const event = message as unknown as SessionEvent;
       for (const listener of [...this.listeners]) {
         listener(event);

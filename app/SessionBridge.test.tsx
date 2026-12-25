@@ -334,3 +334,47 @@ test("isolates broadcast events across two concurrent session handles", async ()
   await bridgeA.close();
   await bridgeB.close();
 });
+
+test("forwards control-plane, TOFU, metrics, and clipboard events", async () => {
+  const transport = new MemoryTransport();
+  const bridge = await SessionBridge.connect(
+    { url: "ws://127.0.0.1:4245/ipc", token: "a".repeat(64) },
+    { connector: async () => transport },
+  );
+  const events: SessionEvent[] = [];
+  bridge.onEvent((e) => events.push(e));
+
+  const pClip = bridge.sendClipboard("hello");
+  const req = JSON.parse(transport.sent[0]) as { id: number; method: string; params: { text: string } };
+  expect(req.method).toBe("session.send_clipboard");
+  expect(req.params.text).toBe("hello");
+  transport.pushServerMessage(
+    JSON.stringify({ v: 1, id: req.id, result: { sent: true } }),
+  );
+  const res = await pClip;
+  expect(res.sent).toBe(true);
+
+  transport.pushServerMessage(
+    JSON.stringify({
+      v: 1,
+      event: "session.tofu_mismatch",
+      seq: "10",
+      targetDeviceId: "dev-h1",
+      expectedPubkeyHex: "aa".repeat(32),
+      receivedPubkeyHex: "bb".repeat(32),
+    }),
+  );
+  transport.pushServerMessage(
+    JSON.stringify({
+      v: 1,
+      event: "clipboard.received",
+      seq: "11",
+      text: "remote-text",
+    }),
+  );
+  await new Promise<void>((resolve) => setTimeout(resolve, 0));
+  expect(events.length).toBe(2);
+  expect(events[0].event).toBe("session.tofu_mismatch");
+  expect(events[1].event).toBe("clipboard.received");
+  await bridge.close();
+});

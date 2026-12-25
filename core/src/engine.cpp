@@ -1,3 +1,4 @@
+#include "control_runtime.hpp"
 #include "engine_internal.hpp"
 #include "ipc_server.hpp"
 #include "lighthop/crypto.hpp"
@@ -246,6 +247,21 @@ lh_error_t stop_ipc_serialized(lh_engine_t* engine) {
 
 }
 
+lighthop::ControlRuntime& lh_engine::ensure_control_runtime() {
+    std::lock_guard<std::mutex> lock(control_mu);
+    if (!control_runtime) {
+        control_runtime = std::make_unique<lighthop::ControlRuntime>([this](std::string payload) {
+            std::shared_ptr<lighthop::IpcServer> server;
+            {
+                std::lock_guard<std::mutex> ipc_lock(ipc_mu);
+                server = ipc_server;
+            }
+            if (server) server->broadcast_json(std::move(payload));
+        });
+    }
+    return *control_runtime;
+}
+
 std::size_t lh_engine::active_session_count() const {
     return sessions.size();
 }
@@ -338,6 +354,11 @@ lh_error_t lh_engine_destroy(lh_engine_t* engine) {
         {
             std::lock_guard<std::mutex> lock(engine->lifecycle_mu);
             engine->shutting_down = true;
+        }
+
+        {
+            std::lock_guard<std::mutex> ctrl_lock(engine->control_mu);
+            engine->control_runtime.reset();
         }
 
         const lh_error_t ipc_rc = lighthop::stop_ipc_serialized(engine);
