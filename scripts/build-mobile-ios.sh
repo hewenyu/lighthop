@@ -46,6 +46,8 @@ cmake -S "${ROOT_DIR}/core" -B "${CORE_BUILD}" -G "Unix Makefiles" \
   -DCMAKE_OSX_SYSROOT=iphonesimulator \
   -DCMAKE_OSX_ARCHITECTURES=arm64 \
   -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0 \
+  -DCMAKE_C_FLAGS="-target arm64-apple-ios15.0-simulator" \
+  -DCMAKE_CXX_FLAGS="-target arm64-apple-ios15.0-simulator" \
   -DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY \
   -DCMAKE_BUILD_TYPE=Release \
   -DLIGHTHOP_CONTROLLER_ONLY=ON
