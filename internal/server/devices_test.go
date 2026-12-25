@@ -318,6 +318,28 @@ func TestDevicePoPRegistrationSameUserACLAndTickets(t *testing.T) {
 				t.Fatalf("expected ERR_HOST_BUSY, got %+v", busyMsg)
 			}
 
+			// Host-initiated signal.bye must broadcast busy=false for the host so controllers see it go idle immediately.
+			sendSig(aliceHostWS, presence.SignalMessage{Type: "signal.bye", SessionID: sessID, TargetDeviceID: "alice-laptop"})
+			sawIdleUpdate := false
+			sawBye := false
+			for !(sawIdleUpdate && sawBye) {
+				msg := readSignal(t, aliceCtrlWS, 2*time.Second)
+				if msg.Type == "presence.update" && msg.DeviceID == "alice-win" && !msg.Busy {
+					sawIdleUpdate = true
+				} else if msg.Type == "signal.bye" && msg.SessionID == sessID {
+					sawBye = true
+				}
+			}
+			sessID3 := "2102030405060708090a0b0c0d0e0f33"
+			sendSig(aliceCtrlWS, presence.SignalMessage{Type: "signal.connect", SessionID: sessID3, TargetDeviceID: "alice-win"})
+			gotHost2 := readSignal(t, aliceHostWS, 2*time.Second)
+			for gotHost2.Type == "presence.update" {
+				gotHost2 = readSignal(t, aliceHostWS, 2*time.Second)
+			}
+			if gotHost2.Type != "signal.connect" || gotHost2.SessionID != sessID3 {
+				t.Fatalf("host did not receive subsequent signal.connect after bye: %+v", gotHost2)
+			}
+
 			// Network flap CAS test: reconnect alice-win; old connection closes 200ms later -> must NOT mark offline!
 			var offlineEvents int
 			var mu sync.Mutex

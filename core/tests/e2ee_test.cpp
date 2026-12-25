@@ -208,7 +208,8 @@ int test_negative_tamper_poison_replay_and_tofu() {
 
 int test_sealed_file_keystore_no_plaintext_seed() {
     const auto dir = std::filesystem::temp_directory_path() / ("lighthop-ks-test-" + crypto::random_hex(6));
-    std::filesystem::remove_all(dir);
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
 
     crypto::Ed25519KeyPair id1, id2;
     {
@@ -239,7 +240,7 @@ int test_sealed_file_keystore_no_plaintext_seed() {
         CHECK(std::string(loaded.begin(), loaded.end()) == "REFRESH_TOKEN_SECRET_XYZ_987");
     }
 
-    std::filesystem::remove_all(dir);
+    std::filesystem::remove_all(dir, ec);
     return 0;
 }
 

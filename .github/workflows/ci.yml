@@ -119,7 +119,7 @@ jobs:
         shell: bash
         run: |
           cmake -S core -B build/core -DCMAKE_BUILD_TYPE=Release
-          cmake --build build/core --config Release
+          cmake --build build/core --config Release --parallel
           ctest --test-dir build/core -C Release --output-on-failure --no-tests=error
 
       - name: NSH typecheck, headless tests and bytecode build
@@ -140,7 +140,7 @@ jobs:
         shell: bash
         run: |
           cmake -S core -B build/core-ctrl -DCMAKE_BUILD_TYPE=Release -DLIGHTHOP_CONTROLLER_ONLY=ON
-          cmake --build build/core-ctrl --config Release
+          cmake --build build/core-ctrl --config Release --parallel
           ctest --test-dir build/core-ctrl -C Release --output-on-failure --no-tests=error
 
       - name: Desktop full-chain fault and security E2E

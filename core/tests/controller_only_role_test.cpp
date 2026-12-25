@@ -189,7 +189,8 @@ int main() {
     close_sock(s);
     CHECK(lh_ipc_stop(engine) == LH_OK);
     CHECK(lh_engine_destroy(engine) == LH_OK);
-    std::filesystem::remove_all(tmp_dir);
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_dir, ec);
 #ifdef _WIN32
     ::WSACleanup();
 #endif

@@ -436,7 +436,7 @@ func (h *Hub) handleIncoming(sender *connEntry, payload []byte) {
 		return
 	}
 
-	target, errCode, errMsg := h.authorizeAndRouteSignal(sender, msg)
+	target, busyChanged, errCode, errMsg := h.authorizeAndRouteSignal(sender, msg)
 	if errCode != "" {
 		h.sendJSON(sender, SignalMessage{Type: "signal.error", SessionID: msg.SessionID, Code: errCode, Message: errMsg})
 		return
@@ -448,13 +448,13 @@ func (h *Hub) handleIncoming(sender *connEntry, payload []byte) {
 	forwarded.TargetDeviceID = target.deviceID
 	h.sendJSON(target, forwarded)
 
-	if msg.Type == "signal.connect" || msg.Type == "signal.bye" || msg.Type == "signal.reject" {
-		busy := msg.Type == "signal.connect"
-		h.broadcastBusyUpdate(sender.userID, target.deviceID, busy)
+	busy := msg.Type == "signal.connect"
+	for _, devID := range busyChanged {
+		h.broadcastBusyUpdate(sender.userID, devID, busy)
 	}
 }
 
-func (h *Hub) authorizeAndRouteSignal(sender *connEntry, msg SignalMessage) (*connEntry, string, string) {
+func (h *Hub) authorizeAndRouteSignal(sender *connEntry, msg SignalMessage) (*connEntry, []string, string, string) {
 	now := h.clock()
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -463,7 +463,7 @@ func (h *Hub) authorizeAndRouteSignal(sender *connEntry, msg SignalMessage) (*co
 	target := userSet[msg.TargetDeviceID]
 	if target == nil {
 		if anyOther := h.byDevice[msg.TargetDeviceID]; anyOther != nil {
-			return nil, ErrCodeForbidden, "target device belongs to another account"
+			return nil, nil, ErrCodeForbidden, "target device belongs to another account"
 		}
 		if h.store != nil {
 			h.mu.Unlock()
@@ -472,29 +472,31 @@ func (h *Hub) authorizeAndRouteSignal(sender *connEntry, msg SignalMessage) (*co
 			cancel()
 			h.mu.Lock()
 			if err == nil && dev.UserID != sender.userID {
-				return nil, ErrCodeForbidden, "target device belongs to another account"
+				return nil, nil, ErrCodeForbidden, "target device belongs to another account"
 			}
 			if err != nil && !errors.Is(err, store.ErrNotFound) {
-				return nil, ErrCodeDeviceOffline, "device lookup failed"
+				return nil, nil, ErrCodeDeviceOffline, "device lookup failed"
 			}
 		}
-		return nil, ErrCodeDeviceOffline, "target device is offline"
+		return nil, nil, ErrCodeDeviceOffline, "target device is offline"
 	}
 
+	var busyChanged []string
 	switch msg.Type {
 	case "signal.connect":
 		if !target.canHost {
-			return nil, ErrCodeUnsupportedRole, "target device cannot act as host"
+			return nil, nil, ErrCodeUnsupportedRole, "target device cannot act as host"
 		}
 		if target.busySessionID != "" && target.busySessionID != msg.SessionID {
 			if target.busyAccepted || now.Before(target.busyUntil) {
-				return nil, ErrCodeHostBusy, "target host is already in a session"
+				return nil, nil, ErrCodeHostBusy, "target host is already in a session"
 			}
 		}
 		target.busySessionID = msg.SessionID
 		target.busyPeerDeviceID = sender.deviceID
 		target.busyAccepted = false
 		target.busyUntil = now.Add(h.pendingBusyTTL)
+		busyChanged = append(busyChanged, target.deviceID)
 
 	case "signal.accept":
 		if sender.busySessionID == msg.SessionID && sender.busyPeerDeviceID == target.deviceID {
@@ -506,15 +508,19 @@ func (h *Hub) authorizeAndRouteSignal(sender *connEntry, msg SignalMessage) (*co
 			target.busySessionID = ""
 			target.busyPeerDeviceID = ""
 			target.busyAccepted = false
+			busyChanged = append(busyChanged, target.deviceID)
 		}
 		if sender.busySessionID == msg.SessionID {
 			sender.busySessionID = ""
 			sender.busyPeerDeviceID = ""
 			sender.busyAccepted = false
+			if sender.deviceID != target.deviceID {
+				busyChanged = append(busyChanged, sender.deviceID)
+			}
 		}
 	}
 
-	return target, "", ""
+	return target, busyChanged, "", ""
 }
 
 func (h *Hub) OnRevocation(_ context.Context, event auth.RevocationEvent) {

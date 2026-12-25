@@ -7,8 +7,12 @@
 #include <winhttp.h>
 #include <wincrypt.h>
 
+#include <chrono>
+#include <condition_variable>
 #include <cstring>
 #include <mutex>
+#include <queue>
+#include <thread>
 #include <vector>
 
 namespace lighthop::net {
@@ -169,15 +173,26 @@ public:
         if (!parse_url(url, parsed)) return LH_ERR_INVALID_ARG;
         if (!parsed.is_tls && !tls.allow_insecure_http) return LH_ERR_AUTH_FAILED;
 
-        session_ = ::WinHttpOpen(L"Lighthop/1.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, nullptr, nullptr, 0);
-        if (!session_) return LH_ERR_IO;
+        const int connect_tmo = tls.timeout_ms > 0 ? tls.timeout_ms : 5000;
+        HINTERNET sess = ::WinHttpOpen(L"Lighthop/1.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, nullptr, nullptr, 0);
+        if (!sess) return LH_ERR_IO;
+        (void)::WinHttpSetTimeouts(sess, connect_tmo, connect_tmo, connect_tmo, -1);
+
         const std::wstring whost = utf8_to_wide(parsed.host);
-        conn_ = ::WinHttpConnect(session_, whost.c_str(), parsed.port, 0);
-        if (!conn_) { close(); return LH_ERR_IO; }
+        HINTERNET conn = ::WinHttpConnect(sess, whost.c_str(), parsed.port, 0);
+        if (!conn) {
+            ::WinHttpCloseHandle(sess);
+            return LH_ERR_IO;
+        }
         const std::wstring wtarget = utf8_to_wide(parsed.target);
-        HINTERNET req = ::WinHttpOpenRequest(conn_, L"GET", wtarget.c_str(), nullptr, nullptr, nullptr,
+        HINTERNET req = ::WinHttpOpenRequest(conn, L"GET", wtarget.c_str(), nullptr, nullptr, nullptr,
             parsed.is_tls ? WINHTTP_FLAG_SECURE : 0u);
-        if (!req) { close(); return LH_ERR_IO; }
+        if (!req) {
+            ::WinHttpCloseHandle(conn);
+            ::WinHttpCloseHandle(sess);
+            return LH_ERR_IO;
+        }
+        (void)::WinHttpSetTimeouts(req, connect_tmo, connect_tmo, connect_tmo, connect_tmo);
 
         if (parsed.is_tls && !tls.ca_cert_pem.empty()) {
             DWORD sec_flags = SECURITY_FLAG_IGNORE_UNKNOWN_CA;
@@ -196,78 +211,157 @@ public:
             WINHTTP_NO_REQUEST_DATA, 0, 0, 0);
         if (!sent || !::WinHttpReceiveResponse(req, nullptr)) {
             ::WinHttpCloseHandle(req);
-            close();
+            ::WinHttpCloseHandle(conn);
+            ::WinHttpCloseHandle(sess);
             return LH_ERR_IO;
         }
         if (parsed.is_tls && !tls.ca_cert_pem.empty() && !verify_custom_ca_for_handle(req, tls.ca_cert_pem)) {
             ::WinHttpCloseHandle(req);
-            close();
+            ::WinHttpCloseHandle(conn);
+            ::WinHttpCloseHandle(sess);
             return LH_ERR_AUTH_FAILED;
         }
-        ws_ = ::WinHttpWebSocketCompleteUpgrade(req, 0);
+        DWORD inf = INFINITE;
+        (void)::WinHttpSetOption(req, WINHTTP_OPTION_RECEIVE_TIMEOUT, &inf, sizeof(inf));
+        HINTERNET ws_handle = ::WinHttpWebSocketCompleteUpgrade(req, 0);
         ::WinHttpCloseHandle(req);
-        if (!ws_) { close(); return LH_ERR_IO; }
+        if (!ws_handle) {
+            ::WinHttpCloseHandle(conn);
+            ::WinHttpCloseHandle(sess);
+            return LH_ERR_IO;
+        }
+        (void)::WinHttpSetOption(ws_handle, WINHTTP_OPTION_RECEIVE_TIMEOUT, &inf, sizeof(inf));
+
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            session_ = sess;
+            conn_ = conn;
+            ws_ = ws_handle;
+            open_ = true;
+            failed_ = false;
+            while (!inbox_.empty()) inbox_.pop();
+        }
+        rx_thread_ = std::thread([this, ws_handle]() { rx_loop(ws_handle); });
         return LH_OK;
     }
 
     lh_error_t send_text(std::string_view text) override {
-        std::lock_guard<std::mutex> lock(send_mu_);
-        if (!ws_) return LH_ERR_IO;
-        return ::WinHttpWebSocketSend(ws_, WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE,
+        std::lock_guard<std::mutex> send_lock(send_mu_);
+        HINTERNET ws_handle = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            if (!open_ || failed_ || ws_ == nullptr) return LH_ERR_IO;
+            ws_handle = ws_;
+        }
+        return ::WinHttpWebSocketSend(ws_handle, WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE,
             const_cast<char*>(text.data()), static_cast<DWORD>(text.size())) == ERROR_SUCCESS
             ? LH_OK : LH_ERR_IO;
     }
 
     lh_error_t send_binary(std::span<const std::uint8_t> data) override {
-        std::lock_guard<std::mutex> lock(send_mu_);
-        if (!ws_) return LH_ERR_IO;
-        return ::WinHttpWebSocketSend(ws_, WINHTTP_WEB_SOCKET_BINARY_MESSAGE_BUFFER_TYPE,
+        std::lock_guard<std::mutex> send_lock(send_mu_);
+        HINTERNET ws_handle = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            if (!open_ || failed_ || ws_ == nullptr) return LH_ERR_IO;
+            ws_handle = ws_;
+        }
+        return ::WinHttpWebSocketSend(ws_handle, WINHTTP_WEB_SOCKET_BINARY_MESSAGE_BUFFER_TYPE,
             const_cast<std::uint8_t*>(data.data()), static_cast<DWORD>(data.size())) == ERROR_SUCCESS
             ? LH_OK : LH_ERR_IO;
     }
 
     lh_error_t recv(WsMessage& out, int timeout_ms) override {
         out = {};
-        if (!ws_) return LH_ERR_IO;
-        const DWORD tmo = static_cast<DWORD>(timeout_ms > 0 ? timeout_ms : 250);
-        (void)::WinHttpSetTimeouts(ws_, static_cast<int>(tmo), static_cast<int>(tmo), static_cast<int>(tmo), static_cast<int>(tmo));
-        std::vector<std::uint8_t> buf(4096);
-        while (true) {
-            DWORD got = 0;
-            WINHTTP_WEB_SOCKET_BUFFER_TYPE btype{};
-            const DWORD err = ::WinHttpWebSocketReceive(ws_, buf.data(), static_cast<DWORD>(buf.size()), &got, &btype);
-            if (err == ERROR_WINHTTP_TIMEOUT) return LH_ERR_TIMEOUT;
-            if (err != ERROR_SUCCESS) return LH_ERR_IO;
-            if (btype == WINHTTP_WEB_SOCKET_CLOSE_BUFFER_TYPE) {
-                close();
-                return LH_ERR_IO;
-            }
-            out.data.insert(out.data.end(), buf.begin(), buf.begin() + static_cast<std::ptrdiff_t>(got));
-            if (btype == WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE ||
-                btype == WINHTTP_WEB_SOCKET_BINARY_MESSAGE_BUFFER_TYPE) {
-                out.opcode = (btype == WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE) ? WsOpcode::Text : WsOpcode::Binary;
-                return LH_OK;
+        std::unique_lock<std::mutex> lock(mu_);
+        if (inbox_.empty() && open_ && !failed_) {
+            const auto wait = std::chrono::milliseconds(timeout_ms > 0 ? timeout_ms : 100);
+            if (!cv_.wait_for(lock, wait, [this]() { return !inbox_.empty() || !open_ || failed_; })) {
+                return LH_ERR_TIMEOUT;
             }
         }
+        if (!inbox_.empty()) {
+            out = std::move(inbox_.front());
+            inbox_.pop();
+            return LH_OK;
+        }
+        return LH_ERR_IO;
     }
 
     void close() noexcept override {
-        if (ws_) {
-            (void)::WinHttpWebSocketClose(ws_, WINHTTP_WEB_SOCKET_SUCCESS_CLOSE_STATUS, nullptr, 0);
-            ::WinHttpCloseHandle(ws_);
+        std::lock_guard<std::mutex> send_lock(send_mu_);
+        HINTERNET ws = nullptr;
+        HINTERNET conn = nullptr;
+        HINTERNET sess = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            open_ = false;
+            ws = ws_;
+            conn = conn_;
+            sess = session_;
             ws_ = nullptr;
+            conn_ = nullptr;
+            session_ = nullptr;
         }
-        if (conn_) { ::WinHttpCloseHandle(conn_); conn_ = nullptr; }
-        if (session_) { ::WinHttpCloseHandle(session_); session_ = nullptr; }
+        cv_.notify_all();
+        if (ws != nullptr) ::WinHttpCloseHandle(ws);
+        if (conn != nullptr) ::WinHttpCloseHandle(conn);
+        if (sess != nullptr) ::WinHttpCloseHandle(sess);
+        if (rx_thread_.joinable()) rx_thread_.join();
     }
 
-    bool is_open() const noexcept override { return ws_ != nullptr; }
+    bool is_open() const noexcept override {
+        std::lock_guard<std::mutex> lock(mu_);
+        return open_ && !failed_;
+    }
 
 private:
+    void rx_loop(HINTERNET ws_handle) {
+        std::vector<std::uint8_t> buf(4096);
+        std::vector<std::uint8_t> accum;
+        while (true) {
+            DWORD got = 0;
+            WINHTTP_WEB_SOCKET_BUFFER_TYPE btype{};
+            const DWORD err = ::WinHttpWebSocketReceive(
+                ws_handle, buf.data(), static_cast<DWORD>(buf.size()), &got, &btype);
+            if (err != ERROR_SUCCESS || btype == WINHTTP_WEB_SOCKET_CLOSE_BUFFER_TYPE) {
+                {
+                    std::lock_guard<std::mutex> lock(mu_);
+                    open_ = false;
+                    if (err != ERROR_SUCCESS) failed_ = true;
+                }
+                cv_.notify_all();
+                return;
+            }
+            if (got > 0u) {
+                accum.insert(accum.end(), buf.begin(), buf.begin() + static_cast<std::ptrdiff_t>(got));
+            }
+            if (btype == WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE ||
+                btype == WINHTTP_WEB_SOCKET_BINARY_MESSAGE_BUFFER_TYPE) {
+                WsMessage wm{};
+                wm.opcode = (btype == WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE)
+                    ? WsOpcode::Text : WsOpcode::Binary;
+                wm.data = std::move(accum);
+                accum.clear();
+                {
+                    std::lock_guard<std::mutex> lock(mu_);
+                    inbox_.push(std::move(wm));
+                }
+                cv_.notify_all();
+            }
+        }
+    }
+
     std::mutex send_mu_;
+    mutable std::mutex mu_;
+    std::condition_variable cv_;
+    std::queue<WsMessage> inbox_;
+    std::thread rx_thread_;
     HINTERNET session_ = nullptr;
     HINTERNET conn_ = nullptr;
     HINTERNET ws_ = nullptr;
+    bool open_ = false;
+    bool failed_ = false;
 };
 
 }

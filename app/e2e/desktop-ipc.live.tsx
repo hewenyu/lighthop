@@ -8,12 +8,12 @@ import {
 } from "../SessionBridge";
 
 async function waitForCondition(
-  predicate: () => boolean,
+  predicate: () => boolean | Promise<boolean>,
   timeoutMs = 5000,
 ): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
-    if (predicate()) return;
+    if (await predicate()) return;
     await new Promise<void>((resolve) => {
       setTimeout(resolve, 20);
     });
@@ -200,10 +200,18 @@ export function registerDualDaemonE2eTest(cfg: DualDaemonE2eConfig): void {
     expect(busyErr instanceof IpcRpcError).toBe(true);
     expect((busyErr as IpcRpcError).code).toBe(-15);
 
+    const waitForHostIdle = () =>
+      waitForCondition(async () => {
+        const d = (await ctrl.listDevices()).devices.find((x) => x.id === hostReg.deviceId);
+        return Boolean(d && d.online && !d.busy);
+      });
+
+    ctrlEvents.length = 0;
     await host.disconnectRemoteSession();
     await waitForCondition(() =>
       ctrlEvents.some((e) => e.event === "session.metrics" && !e.active),
     );
+    await waitForHostIdle();
 
     const fakeOldKey = "11".repeat(32);
     await ctrl.resolveTofu(hostReg.deviceId, true, fakeOldKey);
@@ -220,6 +228,7 @@ export function registerDualDaemonE2eTest(cfg: DualDaemonE2eConfig): void {
     const mismatchEv = ctrlEvents.find((e) => e.event === "session.tofu_mismatch");
     expect(mismatchEv !== undefined && mismatchEv.event === "session.tofu_mismatch").toBe(true);
     const receivedKey = mismatchEv && mismatchEv.event === "session.tofu_mismatch" ? mismatchEv.receivedPubkeyHex : "";
+    await waitForHostIdle();
 
     await ctrl.resolveTofu(hostReg.deviceId, false, "");
     let blockedAgain: unknown = null;
@@ -230,20 +239,21 @@ export function registerDualDaemonE2eTest(cfg: DualDaemonE2eConfig): void {
     }
     expect(blockedAgain instanceof IpcRpcError).toBe(true);
     expect((blockedAgain as IpcRpcError).code).toBe(-12);
+    await waitForHostIdle();
 
     await ctrl.resolveTofu(hostReg.deviceId, true, receivedKey);
-    hostEvents.length = 0;
     const repinned = await ctrl.connectDevice(hostReg.deviceId, "office");
     expect(repinned.active).toBe(true);
+    hostEvents.length = 0;
     await ctrl.disconnectRemoteSession();
     await waitForCondition(() =>
       hostEvents.some((e) => e.event === "session.metrics" && !e.active),
     );
 
     for (let i = 0; i < 20; i++) {
-      hostEvents.length = 0;
       const m = await ctrl.connectDevice(hostReg.deviceId, i % 2 === 0 ? "office" : "gaming");
       expect(m.active).toBe(true);
+      hostEvents.length = 0;
       await ctrl.disconnectRemoteSession();
       await waitForCondition(() =>
         hostEvents.some((e) => e.event === "session.metrics" && !e.active),

@@ -361,7 +361,7 @@ lh_error_t ControlRuntime::set_relay_policy(std::string_view policy) {
 }
 
 void ControlRuntime::handle_signal_event(const control::SignalEvent& ev) {
-    if (ev.type == "presence.updated") {
+    if (ev.type == "presence.update" || ev.type == "presence.updated") {
         broadcast_event("presence.updated",
             "\"deviceId\":" + ipc_json::escape_string(ev.device_id)
             + ",\"online\":" + (ev.online ? "true" : "false")

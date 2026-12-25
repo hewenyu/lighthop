@@ -41,7 +41,7 @@ if [ ! -d "${SIM_FW_DIR}/NativeShell.framework" ]; then
   exit 1
 fi
 
-cmake -S "${ROOT_DIR}/core" -B "${CORE_BUILD}" \
+cmake -S "${ROOT_DIR}/core" -B "${CORE_BUILD}" -G "Unix Makefiles" \
   -DCMAKE_SYSTEM_NAME=iOS \
   -DCMAKE_OSX_SYSROOT=iphonesimulator \
   -DCMAKE_OSX_ARCHITECTURES=arm64 \

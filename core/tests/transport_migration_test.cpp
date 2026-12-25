@@ -545,7 +545,8 @@ int main() {
     ctrl_client.stop_presence_ws();
     server_proc.stop();
     relay_proc.stop();
-    std::filesystem::remove_all(tmp);
+    std::error_code ec;
+    std::filesystem::remove_all(tmp, ec);
     std::puts("transport_migration_test: ok");
     return 0;
 }
