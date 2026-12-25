@@ -712,6 +712,14 @@ std::string error_message_for_code(lh_error_t code) {
         case LH_ERR_IO: return "io error";
         case LH_ERR_CRYPTO: return "crypto error";
         case LH_ERR_CODEC: return "codec error";
+        case LH_ERR_PEER_KEY_MISMATCH: return "peer key mismatch";
+        case LH_ERR_REPLAY_DETECTED: return "replay detected";
+        case LH_ERR_HANDSHAKE_FAILED: return "handshake failed";
+        case LH_ERR_HOST_BUSY: return "host busy";
+        case LH_ERR_PERMISSION_DENIED: return "permission denied";
+        case LH_ERR_UNSUPPORTED_ROLE: return "unsupported role";
+        case LH_ERR_TIMEOUT: return "timeout";
+        case LH_ERR_CLIPBOARD_REJECTED: return "clipboard rejected";
         default: return "unknown error";
     }
 }

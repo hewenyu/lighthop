@@ -1,0 +1,648 @@
+#include "lighthop/keystore.hpp"
+#include "lighthop/crypto.hpp"
+
+#include <sodium.h>
+
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <sstream>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <wincrypt.h>
+#else
+#include <cerrno>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+
+#if defined(__APPLE__)
+#include <CoreFoundation/CoreFoundation.h>
+#include <Security/Security.h>
+#endif
+
+namespace lighthop::crypto {
+
+namespace {
+
+std::string pin_key(std::string_view server_origin, std::string_view host_device_id) {
+    std::string raw;
+    raw.reserve(server_origin.size() + 1u + host_device_id.size());
+    raw.append(server_origin);
+    raw.push_back('\n');
+    raw.append(host_device_id);
+    return blake2b_256_hex(std::span<const std::uint8_t>(
+        reinterpret_cast<const std::uint8_t*>(raw.data()), raw.size()));
+}
+
+std::string slot_hash_hex(std::string_view kind, std::string_view name) {
+    std::string raw;
+    raw.append(kind);
+    raw.push_back(':');
+    raw.append(name);
+    return blake2b_256_hex(std::span<const std::uint8_t>(
+        reinterpret_cast<const std::uint8_t*>(raw.data()), raw.size()));
+}
+
+bool write_file_owner_only(const std::string& path, std::span<const std::uint8_t> data) {
+#ifdef _WIN32
+    std::string tmp = path + "." + random_hex(6) + ".tmp";
+    HANDLE h = ::CreateFileA(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    DWORD written = 0;
+    const BOOL ok = data.empty() || ::WriteFile(h, data.data(), static_cast<DWORD>(data.size()), &written, nullptr);
+    ::CloseHandle(h);
+    if (!ok || written != static_cast<DWORD>(data.size())) {
+        ::DeleteFileA(tmp.c_str());
+        return false;
+    }
+    if (!::MoveFileExA(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        ::DeleteFileA(tmp.c_str());
+        return false;
+    }
+    return true;
+#else
+    const std::string tmp = path + "." + random_hex(6) + ".tmp";
+    const int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, static_cast<mode_t>(0600));
+    if (fd < 0) return false;
+    std::size_t off = 0;
+    while (off < data.size()) {
+        const ssize_t n = ::write(fd, data.data() + off, data.size() - off);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            ::close(fd);
+            ::unlink(tmp.c_str());
+            return false;
+        }
+        off += static_cast<std::size_t>(n);
+    }
+    if (::fsync(fd) != 0 || ::close(fd) != 0) {
+        ::unlink(tmp.c_str());
+        return false;
+    }
+    if (::rename(tmp.c_str(), path.c_str()) != 0) {
+        ::unlink(tmp.c_str());
+        return false;
+    }
+    return true;
+#endif
+}
+
+bool read_file_bytes(const std::string& path, std::vector<std::uint8_t>& out, bool& found) {
+    out.clear();
+    found = false;
+#ifdef _WIN32
+    HANDLE h = ::CreateFileA(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        if (::GetLastError() == ERROR_FILE_NOT_FOUND || ::GetLastError() == ERROR_PATH_NOT_FOUND) return true;
+        return false;
+    }
+    LARGE_INTEGER sz{};
+    if (!::GetFileSizeEx(h, &sz) || sz.QuadPart < 0 || sz.QuadPart > (16LL << 20)) {
+        ::CloseHandle(h);
+        return false;
+    }
+    out.resize(static_cast<std::size_t>(sz.QuadPart));
+    DWORD got = 0;
+    const BOOL ok = out.empty() || ::ReadFile(h, out.data(), static_cast<DWORD>(out.size()), &got, nullptr);
+    ::CloseHandle(h);
+    if (!ok || got != static_cast<DWORD>(out.size())) {
+        out.clear();
+        return false;
+    }
+    found = true;
+    return true;
+#else
+    const int fd = ::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) {
+        if (errno == ENOENT) return true;
+        return false;
+    }
+    struct stat st{};
+    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 || st.st_size > (16L << 20)) {
+        ::close(fd);
+        return false;
+    }
+    out.resize(static_cast<std::size_t>(st.st_size));
+    std::size_t off = 0;
+    while (off < out.size()) {
+        const ssize_t n = ::read(fd, out.data() + off, out.size() - off);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            ::close(fd);
+            out.clear();
+            return false;
+        }
+        if (n == 0) break;
+        off += static_cast<std::size_t>(n);
+    }
+    ::close(fd);
+    out.resize(off);
+    found = true;
+    return true;
+#endif
+}
+
+}
+
+Ed25519KeyPair::~Ed25519KeyPair() {
+    wipe();
+}
+
+Ed25519KeyPair::Ed25519KeyPair(Ed25519KeyPair&& other) noexcept
+    : pk(other.pk), sk(other.sk) {
+    other.wipe();
+}
+
+Ed25519KeyPair& Ed25519KeyPair::operator=(Ed25519KeyPair&& other) noexcept {
+    if (this != &other) {
+        wipe();
+        pk = other.pk;
+        sk = other.sk;
+        other.wipe();
+    }
+    return *this;
+}
+
+void Ed25519KeyPair::wipe() noexcept {
+    secure_zero(sk.data(), sk.size());
+}
+
+lh_error_t Ed25519KeyPair::generate(Ed25519KeyPair& out) noexcept {
+    if (!ensure_initialized()) return LH_ERR_CRYPTO;
+    if (crypto_sign_ed25519_keypair(out.pk.data(), out.sk.data()) != 0) {
+        out.wipe();
+        return LH_ERR_CRYPTO;
+    }
+    return LH_OK;
+}
+
+lh_error_t Ed25519KeyPair::from_seed(std::span<const std::uint8_t, 32> seed, Ed25519KeyPair& out) noexcept {
+    if (!ensure_initialized()) return LH_ERR_CRYPTO;
+    if (crypto_sign_ed25519_seed_keypair(out.pk.data(), out.sk.data(), seed.data()) != 0) {
+        out.wipe();
+        return LH_ERR_CRYPTO;
+    }
+    return LH_OK;
+}
+
+std::string Ed25519KeyPair::public_key_hex() const {
+    return bytes_to_hex(pk);
+}
+
+std::string Ed25519KeyPair::fingerprint_hex() const {
+    return blake2b_256_hex(pk).substr(0, 16);
+}
+
+lh_error_t Ed25519KeyPair::sign(
+    std::span<const std::uint8_t> message,
+    std::array<std::uint8_t, kEd25519SignatureBytes>& sig_out
+) const noexcept {
+    if (!ensure_initialized()) return LH_ERR_CRYPTO;
+    unsigned long long sig_len = 0;
+    if (crypto_sign_ed25519_detached(
+            sig_out.data(),
+            &sig_len,
+            message.empty() ? nullptr : message.data(),
+            static_cast<unsigned long long>(message.size()),
+            sk.data()) != 0) {
+        return LH_ERR_CRYPTO;
+    }
+    return LH_OK;
+}
+
+bool ed25519_verify(
+    std::span<const std::uint8_t, kEd25519PublicKeyBytes> pk,
+    std::span<const std::uint8_t> message,
+    std::span<const std::uint8_t, kEd25519SignatureBytes> sig
+) noexcept {
+    if (!ensure_initialized()) return false;
+    return crypto_sign_ed25519_verify_detached(
+               sig.data(),
+               message.empty() ? nullptr : message.data(),
+               static_cast<unsigned long long>(message.size()),
+               pk.data()) == 0;
+}
+
+std::string bytes_to_hex(std::span<const std::uint8_t> bytes) {
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string out;
+    out.resize(bytes.size() * 2u);
+    for (std::size_t i = 0; i < bytes.size(); ++i) {
+        out[i * 2u] = kHex[(bytes[i] >> 4) & 0x0Fu];
+        out[i * 2u + 1u] = kHex[bytes[i] & 0x0Fu];
+    }
+    return out;
+}
+
+bool hex_to_bytes(std::string_view hex, std::vector<std::uint8_t>& out) {
+    out.clear();
+    if ((hex.size() & 1u) != 0u) return false;
+    auto nibble = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        return -1;
+    };
+    out.reserve(hex.size() / 2u);
+    for (std::size_t i = 0; i < hex.size(); i += 2u) {
+        const int hi = nibble(hex[i]);
+        const int lo = nibble(hex[i + 1u]);
+        if (hi < 0 || lo < 0) {
+            out.clear();
+            return false;
+        }
+        out.push_back(static_cast<std::uint8_t>((hi << 4) | lo));
+    }
+    return true;
+}
+
+void blake2b_256(std::span<const std::uint8_t> data, std::array<std::uint8_t, kBlake2b256Bytes>& out) noexcept {
+    (void)ensure_initialized();
+    (void)crypto_generichash_blake2b(
+        out.data(),
+        out.size(),
+        data.empty() ? nullptr : data.data(),
+        static_cast<unsigned long long>(data.size()),
+        nullptr,
+        0);
+}
+
+std::string blake2b_256_hex(std::span<const std::uint8_t> data) {
+    std::array<std::uint8_t, kBlake2b256Bytes> hash{};
+    blake2b_256(data, hash);
+    return bytes_to_hex(hash);
+}
+
+lh_error_t InMemoryKeyStore::load_or_create_device_identity(std::string_view slot_name, Ed25519KeyPair& out) {
+    std::lock_guard<std::mutex> lock(mu_);
+    const std::string key = "id:" + std::string(slot_name);
+    auto it = blobs_.find(key);
+    if (it != blobs_.end() && it->second.size() == 32u) {
+        std::array<std::uint8_t, 32> seed{};
+        std::copy(it->second.begin(), it->second.end(), seed.begin());
+        const lh_error_t rc = Ed25519KeyPair::from_seed(seed, out);
+        secure_zero(seed.data(), seed.size());
+        return rc;
+    }
+    std::array<std::uint8_t, 32> seed{};
+    if (!random_bytes(seed.data(), seed.size())) return LH_ERR_CRYPTO;
+    const lh_error_t rc = Ed25519KeyPair::from_seed(seed, out);
+    if (rc == LH_OK) {
+        blobs_[key] = std::vector<std::uint8_t>(seed.begin(), seed.end());
+    }
+    secure_zero(seed.data(), seed.size());
+    return rc;
+}
+
+lh_error_t InMemoryKeyStore::save_secret_blob(std::string_view key, std::span<const std::uint8_t> data) {
+    std::lock_guard<std::mutex> lock(mu_);
+    blobs_["blob:" + std::string(key)] = std::vector<std::uint8_t>(data.begin(), data.end());
+    return LH_OK;
+}
+
+lh_error_t InMemoryKeyStore::load_secret_blob(std::string_view key, std::vector<std::uint8_t>& out, bool& found) {
+    std::lock_guard<std::mutex> lock(mu_);
+    auto it = blobs_.find("blob:" + std::string(key));
+    if (it == blobs_.end()) {
+        out.clear();
+        found = false;
+        return LH_OK;
+    }
+    out = it->second;
+    found = true;
+    return LH_OK;
+}
+
+lh_error_t InMemoryKeyStore::delete_secret_blob(std::string_view key) {
+    std::lock_guard<std::mutex> lock(mu_);
+    auto it = blobs_.find("blob:" + std::string(key));
+    if (it != blobs_.end()) {
+        if (!it->second.empty()) secure_zero(it->second.data(), it->second.size());
+        blobs_.erase(it);
+    }
+    return LH_OK;
+}
+
+lh_error_t InMemoryKeyStore::check_or_pin_peer(
+    std::string_view server_origin,
+    std::string_view host_device_id,
+    std::span<const std::uint8_t, kEd25519PublicKeyBytes> peer_pk,
+    TofuResult& out
+) {
+    std::lock_guard<std::mutex> lock(mu_);
+    const std::string k = pin_key(server_origin, host_device_id);
+    std::copy(peer_pk.begin(), peer_pk.end(), out.received_pk.begin());
+    auto it = pins_.find(k);
+    if (it == pins_.end()) {
+        std::array<std::uint8_t, kEd25519PublicKeyBytes> pinned{};
+        std::copy(peer_pk.begin(), peer_pk.end(), pinned.begin());
+        pins_[k] = pinned;
+        out.existing_pk = pinned;
+        out.status = TofuStatus::FirstUsePinned;
+        return LH_OK;
+    }
+    out.existing_pk = it->second;
+    if (sodium_memcmp(it->second.data(), peer_pk.data(), kEd25519PublicKeyBytes) == 0) {
+        out.status = TofuStatus::PinnedMatch;
+        return LH_OK;
+    }
+    out.status = TofuStatus::Mismatch;
+    return LH_ERR_PEER_KEY_MISMATCH;
+}
+
+lh_error_t InMemoryKeyStore::trust_new_peer_key(
+    std::string_view server_origin,
+    std::string_view host_device_id,
+    std::span<const std::uint8_t, kEd25519PublicKeyBytes> expected_new_pk
+) {
+    std::lock_guard<std::mutex> lock(mu_);
+    std::array<std::uint8_t, kEd25519PublicKeyBytes> pinned{};
+    std::copy(expected_new_pk.begin(), expected_new_pk.end(), pinned.begin());
+    pins_[pin_key(server_origin, host_device_id)] = pinned;
+    return LH_OK;
+}
+
+SealedFileKeyStore::SealedFileKeyStore(std::string directory_utf8, bool use_os_keychain)
+    : dir_(std::move(directory_utf8)), use_os_keychain_(use_os_keychain) {}
+
+std::string SealedFileKeyStore::blob_path(std::string_view kind, std::string_view name) const {
+    return (std::filesystem::path(dir_) / (slot_hash_hex(kind, name) + ".seal")).string();
+}
+
+lh_error_t SealedFileKeyStore::ensure_master_key_locked(std::array<std::uint8_t, 32>& key_out) {
+    if (key_loaded_) {
+        key_out = master_key_;
+        return LH_OK;
+    }
+    if (!ensure_initialized()) return LH_ERR_CRYPTO;
+    std::error_code ec;
+    std::filesystem::create_directories(dir_, ec);
+    if (ec) return LH_ERR_IO;
+#ifndef _WIN32
+    ::chmod(dir_.c_str(), static_cast<mode_t>(0700));
+#endif
+
+    const std::string key_file = (std::filesystem::path(dir_) / "master.key").string();
+    std::vector<std::uint8_t> raw;
+    bool found = false;
+
+#if defined(__APPLE__)
+    if (use_os_keychain_) {
+        const std::string account = "lighthop.master." + blake2b_256_hex(std::span<const std::uint8_t>(
+            reinterpret_cast<const std::uint8_t*>(dir_.data()), dir_.size())).substr(0, 16);
+        CFStringRef svc = CFStringCreateWithCString(nullptr, "io.github.hewenyu.lighthop.keystore", kCFStringEncodingUTF8);
+        CFStringRef acct = CFStringCreateWithCString(nullptr, account.c_str(), kCFStringEncodingUTF8);
+        const void* qkeys[] = {kSecClass, kSecAttrService, kSecAttrAccount, kSecReturnData, kSecMatchLimit};
+        const void* qvals[] = {kSecClassGenericPassword, svc, acct, kCFBooleanTrue, kSecMatchLimitOne};
+        CFDictionaryRef query = CFDictionaryCreate(nullptr, qkeys, qvals, 5, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+        CFTypeRef result = nullptr;
+        const OSStatus st = SecItemCopyMatching(query, &result);
+        CFRelease(query);
+        if (st == errSecSuccess && result != nullptr) {
+            CFDataRef data = static_cast<CFDataRef>(result);
+            if (CFDataGetLength(data) == 32) {
+                const auto* ptr = CFDataGetBytePtr(data);
+                std::copy(ptr, ptr + 32, master_key_.begin());
+                key_loaded_ = true;
+                key_out = master_key_;
+                CFRelease(result);
+                CFRelease(svc);
+                CFRelease(acct);
+                return LH_OK;
+            }
+            CFRelease(result);
+        }
+        if (!random_bytes(master_key_.data(), master_key_.size())) {
+            CFRelease(svc);
+            CFRelease(acct);
+            return LH_ERR_CRYPTO;
+        }
+        CFDataRef secret_data = CFDataCreate(nullptr, master_key_.data(), 32);
+        const void* akeys[] = {kSecClass, kSecAttrService, kSecAttrAccount, kSecValueData};
+        const void* avals[] = {kSecClassGenericPassword, svc, acct, secret_data};
+        CFDictionaryRef attrs = CFDictionaryCreate(nullptr, akeys, avals, 4, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+        const OSStatus add_st = SecItemAdd(attrs, nullptr);
+        CFRelease(attrs);
+        CFRelease(secret_data);
+        CFRelease(svc);
+        CFRelease(acct);
+        if (add_st == errSecSuccess) {
+            key_loaded_ = true;
+            key_out = master_key_;
+            return LH_OK;
+        }
+    }
+#else
+    (void)use_os_keychain_;
+#endif
+
+    if (!read_file_bytes(key_file, raw, found)) return LH_ERR_IO;
+    if (found && !raw.empty()) {
+#ifdef _WIN32
+        DATA_BLOB in_blob{static_cast<DWORD>(raw.size()), raw.data()};
+        DATA_BLOB out_blob{};
+        if (!::CryptUnprotectData(&in_blob, nullptr, nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &out_blob)) {
+            return LH_ERR_CRYPTO;
+        }
+        if (out_blob.cbData != 32u) {
+            secure_zero(out_blob.pbData, out_blob.cbData);
+            ::LocalFree(out_blob.pbData);
+            return LH_ERR_CRYPTO;
+        }
+        std::copy(out_blob.pbData, out_blob.pbData + 32, master_key_.begin());
+        secure_zero(out_blob.pbData, out_blob.cbData);
+        ::LocalFree(out_blob.pbData);
+#else
+        if (raw.size() != 32u) return LH_ERR_CRYPTO;
+        std::copy(raw.begin(), raw.end(), master_key_.begin());
+        secure_zero(raw.data(), raw.size());
+#endif
+        key_loaded_ = true;
+        key_out = master_key_;
+        return LH_OK;
+    }
+
+    if (!random_bytes(master_key_.data(), master_key_.size())) return LH_ERR_CRYPTO;
+#ifdef _WIN32
+    DATA_BLOB in_blob{32u, master_key_.data()};
+    DATA_BLOB out_blob{};
+    if (!::CryptProtectData(&in_blob, L"LighthopKeyStore", nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &out_blob)) {
+        secure_zero(master_key_.data(), master_key_.size());
+        return LH_ERR_CRYPTO;
+    }
+    const bool ok = write_file_owner_only(key_file, std::span<const std::uint8_t>(out_blob.pbData, out_blob.cbData));
+    ::LocalFree(out_blob.pbData);
+    if (!ok) {
+        secure_zero(master_key_.data(), master_key_.size());
+        return LH_ERR_IO;
+    }
+#else
+    if (!write_file_owner_only(key_file, master_key_)) {
+        secure_zero(master_key_.data(), master_key_.size());
+        return LH_ERR_IO;
+    }
+#endif
+    key_loaded_ = true;
+    key_out = master_key_;
+    return LH_OK;
+}
+
+lh_error_t SealedFileKeyStore::write_sealed_locked(const std::string& path, std::span<const std::uint8_t> plaintext) {
+    std::array<std::uint8_t, 32> key{};
+    const lh_error_t krc = ensure_master_key_locked(key);
+    if (krc != LH_OK) return krc;
+
+    std::array<std::uint8_t, crypto_aead_xchacha20poly1305_ietf_NPUBBYTES> nonce{};
+    if (!random_bytes(nonce.data(), nonce.size())) {
+        secure_zero(key.data(), key.size());
+        return LH_ERR_CRYPTO;
+    }
+    std::vector<std::uint8_t> sealed(nonce.size() + plaintext.size() + crypto_aead_xchacha20poly1305_ietf_ABYTES);
+    std::copy(nonce.begin(), nonce.end(), sealed.begin());
+    unsigned long long ct_len = 0;
+    const int rc = crypto_aead_xchacha20poly1305_ietf_encrypt(
+        sealed.data() + nonce.size(),
+        &ct_len,
+        plaintext.empty() ? nullptr : plaintext.data(),
+        static_cast<unsigned long long>(plaintext.size()),
+        nullptr,
+        0,
+        nullptr,
+        nonce.data(),
+        key.data());
+    secure_zero(key.data(), key.size());
+    if (rc != 0) return LH_ERR_CRYPTO;
+    sealed.resize(nonce.size() + static_cast<std::size_t>(ct_len));
+    return write_file_owner_only(path, sealed) ? LH_OK : LH_ERR_IO;
+}
+
+lh_error_t SealedFileKeyStore::read_sealed_locked(const std::string& path, std::vector<std::uint8_t>& out, bool& found) {
+    out.clear();
+    found = false;
+    std::vector<std::uint8_t> sealed;
+    if (!read_file_bytes(path, sealed, found)) return LH_ERR_IO;
+    if (!found) return LH_OK;
+    constexpr std::size_t kNonceLen = crypto_aead_xchacha20poly1305_ietf_NPUBBYTES;
+    constexpr std::size_t kTagLen = crypto_aead_xchacha20poly1305_ietf_ABYTES;
+    if (sealed.size() < kNonceLen + kTagLen) return LH_ERR_CRYPTO;
+
+    std::array<std::uint8_t, 32> key{};
+    const lh_error_t krc = ensure_master_key_locked(key);
+    if (krc != LH_OK) return krc;
+
+    out.resize(sealed.size() - kNonceLen - kTagLen);
+    unsigned long long pt_len = 0;
+    const int rc = crypto_aead_xchacha20poly1305_ietf_decrypt(
+        out.empty() ? nullptr : out.data(),
+        &pt_len,
+        nullptr,
+        sealed.data() + kNonceLen,
+        static_cast<unsigned long long>(sealed.size() - kNonceLen),
+        nullptr,
+        0,
+        sealed.data(),
+        key.data());
+    secure_zero(key.data(), key.size());
+    if (rc != 0) {
+        out.clear();
+        return LH_ERR_CRYPTO;
+    }
+    out.resize(static_cast<std::size_t>(pt_len));
+    return LH_OK;
+}
+
+lh_error_t SealedFileKeyStore::load_or_create_device_identity(std::string_view slot_name, Ed25519KeyPair& out) {
+    std::lock_guard<std::mutex> lock(mu_);
+    const std::string path = blob_path("id", slot_name);
+    std::vector<std::uint8_t> seed_vec;
+    bool found = false;
+    const lh_error_t rrc = read_sealed_locked(path, seed_vec, found);
+    if (rrc != LH_OK) return rrc;
+    if (found) {
+        if (seed_vec.size() != 32u) {
+            secure_zero(seed_vec.data(), seed_vec.size());
+            return LH_ERR_CRYPTO;
+        }
+        std::array<std::uint8_t, 32> seed{};
+        std::copy(seed_vec.begin(), seed_vec.end(), seed.begin());
+        secure_zero(seed_vec.data(), seed_vec.size());
+        const lh_error_t rc = Ed25519KeyPair::from_seed(seed, out);
+        secure_zero(seed.data(), seed.size());
+        return rc;
+    }
+    std::array<std::uint8_t, 32> seed{};
+    if (!random_bytes(seed.data(), seed.size())) return LH_ERR_CRYPTO;
+    const lh_error_t wrc = write_sealed_locked(path, seed);
+    if (wrc != LH_OK) {
+        secure_zero(seed.data(), seed.size());
+        return wrc;
+    }
+    const lh_error_t rc = Ed25519KeyPair::from_seed(seed, out);
+    secure_zero(seed.data(), seed.size());
+    return rc;
+}
+
+lh_error_t SealedFileKeyStore::save_secret_blob(std::string_view key, std::span<const std::uint8_t> data) {
+    std::lock_guard<std::mutex> lock(mu_);
+    return write_sealed_locked(blob_path("blob", key), data);
+}
+
+lh_error_t SealedFileKeyStore::load_secret_blob(std::string_view key, std::vector<std::uint8_t>& out, bool& found) {
+    std::lock_guard<std::mutex> lock(mu_);
+    return read_sealed_locked(blob_path("blob", key), out, found);
+}
+
+lh_error_t SealedFileKeyStore::delete_secret_blob(std::string_view key) {
+    std::lock_guard<std::mutex> lock(mu_);
+    const std::string path = blob_path("blob", key);
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+    return ec ? LH_ERR_IO : LH_OK;
+}
+
+lh_error_t SealedFileKeyStore::check_or_pin_peer(
+    std::string_view server_origin,
+    std::string_view host_device_id,
+    std::span<const std::uint8_t, kEd25519PublicKeyBytes> peer_pk,
+    TofuResult& out
+) {
+    std::lock_guard<std::mutex> lock(mu_);
+    const std::string path = blob_path("pin", pin_key(server_origin, host_device_id));
+    std::copy(peer_pk.begin(), peer_pk.end(), out.received_pk.begin());
+    std::vector<std::uint8_t> stored;
+    bool found = false;
+    const lh_error_t rrc = read_sealed_locked(path, stored, found);
+    if (rrc != LH_OK) return rrc;
+    if (!found) {
+        const lh_error_t wrc = write_sealed_locked(path, peer_pk);
+        if (wrc != LH_OK) return wrc;
+        std::copy(peer_pk.begin(), peer_pk.end(), out.existing_pk.begin());
+        out.status = TofuStatus::FirstUsePinned;
+        return LH_OK;
+    }
+    if (stored.size() != kEd25519PublicKeyBytes) return LH_ERR_CRYPTO;
+    std::copy(stored.begin(), stored.end(), out.existing_pk.begin());
+    if (sodium_memcmp(stored.data(), peer_pk.data(), kEd25519PublicKeyBytes) == 0) {
+        out.status = TofuStatus::PinnedMatch;
+        return LH_OK;
+    }
+    out.status = TofuStatus::Mismatch;
+    return LH_ERR_PEER_KEY_MISMATCH;
+}
+
+lh_error_t SealedFileKeyStore::trust_new_peer_key(
+    std::string_view server_origin,
+    std::string_view host_device_id,
+    std::span<const std::uint8_t, kEd25519PublicKeyBytes> expected_new_pk
+) {
+    std::lock_guard<std::mutex> lock(mu_);
+    return write_sealed_locked(blob_path("pin", pin_key(server_origin, host_device_id)), expected_new_pk);
+}
+
+}

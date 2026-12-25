@@ -14,8 +14,10 @@ include(cmake/dependencies.cmake)
 add_library(lighthop_core STATIC
     src/audio_codec.cpp
     src/crypto.cpp
+    src/e2ee.cpp
     src/engine.cpp
     src/ipc_server.cpp
+    src/keystore.cpp
     src/wire.cpp
 )
 target_include_directories(lighthop_core PUBLIC
@@ -27,7 +29,9 @@ target_link_libraries(lighthop_core PRIVATE
     Threads::Threads
 )
 if(WIN32)
-    target_link_libraries(lighthop_core PRIVATE ws2_32 advapi32)
+    target_link_libraries(lighthop_core PRIVATE ws2_32 advapi32 crypt32)
+elseif(APPLE)
+    target_link_libraries(lighthop_core PRIVATE "-framework CoreFoundation" "-framework Security")
 endif()
 
 add_executable(lighthop_ipc_daemon src/ipc_daemon.cpp)
@@ -74,6 +78,10 @@ if(WIN32)
 endif()
 add_test(NAME ipc_server_test COMMAND ipc_server_test)
 
+add_executable(e2ee_test tests/e2ee_test.cpp)
+target_link_libraries(e2ee_test PRIVATE lighthop_core)
+add_test(NAME e2ee_test COMMAND e2ee_test)
+
 set(_lighthop_test_targets
     c_abi_smoke_test
     engine_abi_test
@@ -82,6 +90,7 @@ set(_lighthop_test_targets
     crypto_audio_test
     session_lifecycle_test
     ipc_server_test
+    e2ee_test
 )
 if(MSVC)
     foreach(test_target ${_lighthop_test_targets})
