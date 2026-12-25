@@ -495,6 +495,15 @@ func (s *Service) handleMe(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (s *Service) AuthenticateRequest(r *http.Request) (store.AuthSession, store.User, error) {
+	token, ok := extractBearerToken(r)
+	if !ok {
+		return store.AuthSession{}, store.User{}, store.ErrNotFound
+	}
+	nowMs := s.clock().UTC().UnixMilli()
+	return s.store.LookupActiveAccessSession(r.Context(), HashToken(token), nowMs)
+}
+
 func extractBearerToken(r *http.Request) (string, bool) {
 	if q := r.URL.Query(); q.Has("token") || q.Has("access_token") {
 		return "", false

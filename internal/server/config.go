@@ -28,14 +28,26 @@ type AdminConfig struct {
 	RuntimeDir string `json:"runtime_dir,omitempty"`
 }
 
+type RelayDirectoryEntry struct {
+	ID      string `json:"id"`
+	Name    string `json:"name"`
+	UDPAddr string `json:"udp_addr,omitempty"`
+	WSSURL  string `json:"wss_url,omitempty"`
+	Mode    string `json:"mode"`
+	Enabled bool   `json:"enabled"`
+	MaxBps  int64  `json:"max_bps,omitempty"`
+}
+
 type Config struct {
-	ListenAddr  string       `json:"listen_addr"`
-	PublicURL   string       `json:"public_url"`
-	TLSCertFile string       `json:"tls_cert_file,omitempty"`
-	TLSKeyFile  string       `json:"tls_key_file,omitempty"`
-	Database    store.Config `json:"database"`
-	Auth        AuthConfig   `json:"auth"`
-	Admin       AdminConfig  `json:"admin,omitempty"`
+	ListenAddr           string                `json:"listen_addr"`
+	PublicURL            string                `json:"public_url"`
+	TLSCertFile          string                `json:"tls_cert_file,omitempty"`
+	TLSKeyFile           string                `json:"tls_key_file,omitempty"`
+	Database             store.Config          `json:"database"`
+	Auth                 AuthConfig            `json:"auth"`
+	Admin                AdminConfig           `json:"admin,omitempty"`
+	TicketSigningSeedHex string                `json:"ticket_signing_seed_hex,omitempty"`
+	Relays               []RelayDirectoryEntry `json:"relays,omitempty"`
 }
 
 func DefaultConfig() Config {
@@ -105,6 +117,29 @@ func (c Config) Validate() error {
 	}
 	if _, err := c.TrustedProxyPrefixes(); err != nil {
 		return err
+	}
+	if seed := strings.TrimSpace(c.TicketSigningSeedHex); seed != "" {
+		raw, err := hex.DecodeString(seed)
+		if err != nil || len(raw) != 32 {
+			return errors.New("ticket_signing_seed_hex must be 64 hex characters (32 bytes)")
+		}
+	}
+	seenRelays := make(map[string]struct{}, len(c.Relays))
+	for i, r := range c.Relays {
+		id := strings.TrimSpace(r.ID)
+		if id == "" {
+			return fmt.Errorf("relays[%d].id is required", i)
+		}
+		if _, dup := seenRelays[id]; dup {
+			return fmt.Errorf("relays[%d].id %q is duplicated", i, id)
+		}
+		seenRelays[id] = struct{}{}
+		if r.Mode != "public" && r.Mode != "private" {
+			return fmt.Errorf("relays[%d].mode %q must be public or private", i, r.Mode)
+		}
+		if r.MaxBps < 0 {
+			return fmt.Errorf("relays[%d].max_bps must be non-negative", i)
+		}
 	}
 	return nil
 }

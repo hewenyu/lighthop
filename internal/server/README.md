@@ -24,3 +24,9 @@
 
 - **CLI 入口**：支持 `--version`、`--validate-config`、`--config <path>`、`serve` 与 `user <create|list|passwd|disable|enable>`；严禁命令行密码参数（未知参数错误仅输出参数名，不回显值），非 TTY 必须显式传入 `--password-stdin`。
 - **即时吊销与扩展接口**：`Server` 实例通过 `SubscribeRevocations(auth.RevocationObserver)` 暴露无全局单例的吊销订阅点（承载 `user.revoked` 与 `family.revoked`）。`user disable` 与 `user passwd` 在事务内递增 `auth_version` 并吊销该用户全部未吊销会话，提交后访问令牌鉴权（如 `/api/v1/auth/me`）通过 `auth_sessions JOIN users` 核对未禁用与 `auth_version` 一致，刷新（`/api/v1/auth/refresh`）与登出（`/api/v1/auth/logout`）写事务在锁定 `users` 与会话家族后校验 `disabled_at_ms IS NULL` 及 `user_auth_version == users.auth_version`，均立即返 `401`；同时向本地 Admin 端点（POSIX 为 `0700` 属主校验目录内的 `0600` Unix Socket；Windows 为受保护 DACL 凭证文件保护的 `127.0.0.1` Bearer HTTP 端点）发送通知，由运行中 `Server` 查库核实后触发 `RevocationObserver`。`user enable` 仅恢复登录并递增 `auth_version`，不复活历史已吊销令牌。
+
+## 设备注册、在线状态、信令与签票
+
+- **迁移与持钥注册**：追加式迁移 `0002_devices.sql` 维护设备表与身份公钥唯一约束；`POST /api/v1/devices/register` 校验 `Ed25519` PoP 签名与 `±5min` 时间戳，禁止覆盖既有 `device_id` 公钥，并强制拒绝 `ios`/`android` 声明 `can_host=true`。
+- **同账号边界与 CAS 在线状态机**：`GET /api/v1/devices`、`DELETE /api/v1/devices/{id}`、`GET /api/v1/relays`、`POST /api/v1/relays/tickets` 与 `GET /api/v1/ws` 均要求有效 Bearer Token 并校验 `caller.user_id == target.user_id` 且禁止自连；`internal/server/presence` 以单调递增 `conn_id` 执行 Compare-And-Delete，防止网络闪断重连时旧连接延迟关闭触发假离线，并维护单被控端忙态（`ERR_HOST_BUSY`）与吊销实时踢线（`session.terminated`）。
+- **无状态中继签票**：`internal/ticket` 使用 Server 配置的 `ticket_signing_seed_hex`（或启动随机种子）签发 `lht1.<payload>.<sig>` `Ed25519` 短期票据，绑定 `relay_id`、`session_id`、`role`、`user_hash`、`exp_ms` 与 `max_bps`。
