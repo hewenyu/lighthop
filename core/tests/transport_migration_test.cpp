@@ -238,8 +238,21 @@ private:
 };
 
 std::string find_go_binary(const char* env_name, const std::string& bin_name, const std::string& pkg_path) {
-    if (const char* env = std::getenv(env_name); env != nullptr && env[0] != '\0' && std::filesystem::exists(env)) {
-        return env;
+    std::string env_val;
+#ifdef _MSC_VER
+    char* raw_env = nullptr;
+    std::size_t raw_len = 0;
+    if (_dupenv_s(&raw_env, &raw_len, env_name) == 0 && raw_env != nullptr) {
+        env_val = raw_env;
+        std::free(raw_env);
+    }
+#else
+    if (const char* env = std::getenv(env_name); env != nullptr) {
+        env_val = env;
+    }
+#endif
+    if (!env_val.empty() && std::filesystem::exists(env_val)) {
+        return env_val;
     }
     const auto repo_root = std::filesystem::path(LIGHTHOP_SOURCE_DIR).parent_path();
 #ifdef _WIN32

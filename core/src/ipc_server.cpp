@@ -733,7 +733,9 @@ struct IpcServer::Impl {
         std::chrono::steady_clock::time_point connected_at = std::chrono::steady_clock::now();
         bool upgraded = false;
         bool close_after_write = false;
+        bool half_closed = false;
         bool closed = false;
+        std::chrono::steady_clock::time_point close_deadline{};
         std::string read_buf;
         std::string write_buf;
         bool fragment_active = false;
@@ -903,6 +905,17 @@ struct IpcServer::Impl {
         conn.close_after_write = true;
     }
 
+    void drain_half_closed(Connection& conn) noexcept {
+        char discard[4096];
+        while (true) {
+            const std::ptrdiff_t n = socket_recv(conn.sock, discard, sizeof(discard));
+            if (n > 0) continue;
+            if (n < 0 && last_error_would_block()) break;
+            conn.closed = true;
+            break;
+        }
+    }
+
     void flush_connection(Connection& conn) noexcept {
         while (!conn.write_buf.empty() && !conn.closed) {
             const std::ptrdiff_t sent = socket_send(conn.sock, conn.write_buf.data(), conn.write_buf.size());
@@ -915,8 +928,16 @@ struct IpcServer::Impl {
                 break;
             }
         }
-        if (conn.close_after_write && conn.write_buf.empty()) {
-            conn.closed = true;
+        if (conn.close_after_write && conn.write_buf.empty() && !conn.half_closed) {
+#ifdef _WIN32
+            (void)::shutdown(conn.sock, SD_SEND);
+#else
+            (void)::shutdown(conn.sock, SHUT_WR);
+#endif
+            conn.half_closed = true;
+            conn.read_buf.clear();
+            conn.close_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(150);
+            drain_half_closed(conn);
         }
     }
 
@@ -1770,6 +1791,15 @@ lh_error_t IpcServer::start(const char* endpoint_file_utf8, std::uint16_t* out_p
                         timeout_ms = std::min(timeout_ms, std::max(1, rem));
                     }
                 }
+                if (conn.half_closed && !conn.closed) {
+                    if (now >= conn.close_deadline) {
+                        conn.closed = true;
+                    } else {
+                        const int rem = static_cast<int>(
+                            std::chrono::duration_cast<std::chrono::milliseconds>(conn.close_deadline - now).count());
+                        timeout_ms = std::min(timeout_ms, std::max(1, rem));
+                    }
+                }
             }
 
             impl_->connections.erase(
@@ -1790,7 +1820,7 @@ lh_error_t IpcServer::start(const char* endpoint_file_utf8, std::uint16_t* out_p
             pfds.push_back(WSAPOLLFD{impl_->wake_read, POLLRDNORM, 0});
             pfds.push_back(WSAPOLLFD{impl_->listen_sock, POLLRDNORM, 0});
             for (const auto& conn : impl_->connections) {
-                SHORT events = conn.close_after_write ? 0 : POLLRDNORM;
+                SHORT events = (!conn.close_after_write || conn.half_closed) ? POLLRDNORM : 0;
                 if (!conn.write_buf.empty()) events |= POLLWRNORM;
                 pfds.push_back(WSAPOLLFD{conn.sock, events, 0});
             }
@@ -1804,7 +1834,7 @@ lh_error_t IpcServer::start(const char* endpoint_file_utf8, std::uint16_t* out_p
             pfds.push_back(pollfd{impl_->wake_read, POLLIN, 0});
             pfds.push_back(pollfd{impl_->listen_sock, POLLIN, 0});
             for (const auto& conn : impl_->connections) {
-                short events = conn.close_after_write ? 0 : POLLIN;
+                short events = (!conn.close_after_write || conn.half_closed) ? POLLIN : 0;
                 if (!conn.write_buf.empty()) events |= POLLOUT;
                 pfds.push_back(pollfd{conn.sock, events, 0});
             }
@@ -1854,6 +1884,10 @@ lh_error_t IpcServer::start(const char* endpoint_file_utf8, std::uint16_t* out_p
                 auto& conn = impl_->connections[i];
                 const auto revents = pfds[2u + i].revents;
 
+                if ((revents & kReadMask) != 0 && conn.half_closed && !conn.closed) {
+                    impl_->drain_half_closed(conn);
+                    continue;
+                }
                 if ((revents & kReadMask) != 0 && !conn.closed && !conn.close_after_write) {
                     char chunk[4096];
                     bool peer_eof = false;
