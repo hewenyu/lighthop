@@ -223,6 +223,10 @@ func TestBlindRelayPublicUDPZeroAmplificationAndSTUN(t *testing.T) {
 	if !ok || !bytes.Equal(got.Payload, cipher) {
 		t.Fatalf("blind forward mismatch ok=%v", ok)
 	}
+	deadline := time.Now().Add(500 * time.Millisecond)
+	for srv.Stats().ForwardedBusinessBytes != uint64(len(f)) && time.Now().Before(deadline) {
+		time.Sleep(2 * time.Millisecond)
+	}
 	if srv.Stats().ForwardedBusinessBytes != uint64(len(f)) {
 		t.Fatalf("forwarded bytes=%d, want %d", srv.Stats().ForwardedBusinessBytes, len(f))
 	}
