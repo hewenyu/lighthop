@@ -1,0 +1,174 @@
+#include "lighthop/platform.hpp"
+
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+
+#include <cstring>
+#include <string>
+
+namespace lighthop::platform {
+
+namespace {
+
+std::wstring utf8_to_wide(std::string_view s) {
+    if (s.empty()) return {};
+    const int n = ::MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
+    if (n <= 0) return {};
+    std::wstring out(static_cast<std::size_t>(n), L'\0');
+    (void)::MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), out.data(), n);
+    return out;
+}
+
+std::string wide_to_utf8(const wchar_t* s) {
+    if (!s || s[0] == L'\0') return {};
+    const int n = ::WideCharToMultiByte(CP_UTF8, 0, s, -1, nullptr, 0, nullptr, nullptr);
+    if (n <= 1) return {};
+    std::string out(static_cast<std::size_t>(n - 1), '\0');
+    (void)::WideCharToMultiByte(CP_UTF8, 0, s, -1, out.data(), n, nullptr, nullptr);
+    return out;
+}
+
+#if !defined(LH_CONTROLLER_ONLY) || !LH_CONTROLLER_ONLY
+class WinInputInjector final : public IInputInjector {
+public:
+    PermissionDiagnostic check_permissions() const override {
+        return {true, true, false, "windows sendinput"};
+    }
+
+    lh_error_t inject_key(std::uint16_t hid_usage, bool pressed) override {
+        bool ext = false;
+        const auto sc = hid_to_win_scancode(hid_usage, ext);
+        if (!sc.has_value()) return LH_ERR_INVALID_ARG;
+        INPUT in{};
+        in.type = INPUT_KEYBOARD;
+        in.ki.wScan = *sc;
+        in.ki.dwFlags = KEYEVENTF_SCANCODE | (ext ? KEYEVENTF_EXTENDEDKEY : 0u) | (pressed ? 0u : KEYEVENTF_KEYUP);
+        return (::SendInput(1, &in, sizeof(in)) == 1u) ? LH_OK : LH_ERR_PERMISSION_DENIED;
+    }
+
+    lh_error_t inject_mouse_button(std::uint8_t button_bit, bool pressed) override {
+        INPUT in{};
+        in.type = INPUT_MOUSE;
+        if (button_bit == input::kMouseRight) {
+            in.mi.dwFlags = pressed ? MOUSEEVENTF_RIGHTDOWN : MOUSEEVENTF_RIGHTUP;
+        } else if (button_bit == input::kMouseMiddle) {
+            in.mi.dwFlags = pressed ? MOUSEEVENTF_MIDDLEDOWN : MOUSEEVENTF_MIDDLEUP;
+        } else {
+            in.mi.dwFlags = pressed ? MOUSEEVENTF_LEFTDOWN : MOUSEEVENTF_LEFTUP;
+        }
+        return (::SendInput(1, &in, sizeof(in)) == 1u) ? LH_OK : LH_ERR_PERMISSION_DENIED;
+    }
+
+    lh_error_t inject_mouse_motion(std::int32_t dx, std::int32_t dy, bool is_absolute, std::uint16_t abs_x, std::uint16_t abs_y) override {
+        INPUT in{};
+        in.type = INPUT_MOUSE;
+        if (is_absolute) {
+            in.mi.dx = static_cast<LONG>(abs_x);
+            in.mi.dy = static_cast<LONG>(abs_y);
+            in.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE;
+        } else {
+            in.mi.dx = static_cast<LONG>(dx);
+            in.mi.dy = static_cast<LONG>(dy);
+            in.mi.dwFlags = MOUSEEVENTF_MOVE;
+        }
+        return (::SendInput(1, &in, sizeof(in)) == 1u) ? LH_OK : LH_ERR_PERMISSION_DENIED;
+    }
+
+    lh_error_t inject_scroll(std::int32_t wheel_x, std::int32_t wheel_y) override {
+        if (wheel_y != 0) {
+            INPUT in{};
+            in.type = INPUT_MOUSE;
+            in.mi.dwFlags = MOUSEEVENTF_WHEEL;
+            in.mi.mouseData = static_cast<DWORD>(wheel_y);
+            if (::SendInput(1, &in, sizeof(in)) != 1u) return LH_ERR_PERMISSION_DENIED;
+        }
+        if (wheel_x != 0) {
+            INPUT in{};
+            in.type = INPUT_MOUSE;
+            in.mi.dwFlags = MOUSEEVENTF_HWHEEL;
+            in.mi.mouseData = static_cast<DWORD>(wheel_x);
+            if (::SendInput(1, &in, sizeof(in)) != 1u) return LH_ERR_PERMISSION_DENIED;
+        }
+        return LH_OK;
+    }
+};
+#endif
+
+class WinClipboardProvider final : public IClipboardProvider {
+public:
+    lh_error_t read_text(std::string& out_utf8, std::uint64_t& out_seq, bool& out_sensitive) override {
+        out_utf8.clear();
+        out_sensitive = false;
+        out_seq = static_cast<std::uint64_t>(::GetClipboardSequenceNumber());
+        if (!::OpenClipboard(nullptr)) return LH_ERR_IO;
+
+        const UINT excl_fmt = ::RegisterClipboardFormatA("ExcludeClipboardContentFromMonitorProcessing");
+        const UINT ignore_fmt = ::RegisterClipboardFormatA("Clipboard Viewer Ignore");
+        const UINT hist_fmt = ::RegisterClipboardFormatA("CanIncludeInClipboardHistory");
+        if ((excl_fmt != 0u && ::IsClipboardFormatAvailable(excl_fmt)) ||
+            (ignore_fmt != 0u && ::IsClipboardFormatAvailable(ignore_fmt))) {
+            out_sensitive = true;
+            (void)::CloseClipboard();
+            return LH_OK;
+        }
+        if (hist_fmt != 0u && ::IsClipboardFormatAvailable(hist_fmt)) {
+            HANDLE hh = ::GetClipboardData(hist_fmt);
+            if (hh != nullptr) {
+                const auto* val = static_cast<const DWORD*>(::GlobalLock(hh));
+                if (val != nullptr && *val == 0u) {
+                    out_sensitive = true;
+                }
+                (void)::GlobalUnlock(hh);
+                if (out_sensitive) {
+                    (void)::CloseClipboard();
+                    return LH_OK;
+                }
+            }
+        }
+        HANDLE h = ::GetClipboardData(CF_UNICODETEXT);
+        if (h != nullptr) {
+            const auto* ws = static_cast<const wchar_t*>(::GlobalLock(h));
+            if (ws != nullptr) out_utf8 = wide_to_utf8(ws);
+            (void)::GlobalUnlock(h);
+        }
+        (void)::CloseClipboard();
+        return LH_OK;
+    }
+
+    lh_error_t write_text(std::string_view utf8, std::uint64_t& out_seq) override {
+        if (!::OpenClipboard(nullptr)) return LH_ERR_IO;
+        (void)::EmptyClipboard();
+        const std::wstring w = utf8_to_wide(utf8);
+        const std::size_t bytes = (w.size() + 1u) * sizeof(wchar_t);
+        HGLOBAL hg = ::GlobalAlloc(GMEM_MOVEABLE, bytes);
+        if (hg != nullptr) {
+            void* dst = ::GlobalLock(hg);
+            if (dst != nullptr) {
+                std::memcpy(dst, w.c_str(), bytes);
+                (void)::GlobalUnlock(hg);
+                (void)::SetClipboardData(CF_UNICODETEXT, hg);
+            } else {
+                ::GlobalFree(hg);
+            }
+        }
+        (void)::CloseClipboard();
+        out_seq = static_cast<std::uint64_t>(::GetClipboardSequenceNumber());
+        return LH_OK;
+    }
+};
+
+}
+
+#if !defined(LH_CONTROLLER_ONLY) || !LH_CONTROLLER_ONLY
+std::unique_ptr<IInputInjector> create_platform_input_injector() {
+    return std::make_unique<WinInputInjector>();
+}
+#endif
+
+std::unique_ptr<IClipboardProvider> create_platform_clipboard_provider() {
+    return std::make_unique<WinClipboardProvider>();
+}
+
+}

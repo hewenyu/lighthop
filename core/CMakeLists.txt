@@ -52,8 +52,23 @@ target_link_libraries(lighthop_core PRIVATE
     Threads::Threads
 )
 if(WIN32)
-    target_sources(lighthop_core PRIVATE src/platform/windows/win_http_ws.cpp)
-    target_link_libraries(lighthop_core PRIVATE ws2_32 advapi32 crypt32 winhttp iphlpapi)
+    target_sources(lighthop_core PRIVATE
+        src/platform/windows/win_http_ws.cpp
+        src/platform/windows/win_codec.cpp
+        src/platform/windows/win_session_window.cpp
+        src/platform/windows/win_input_clipboard.cpp
+    )
+    target_link_libraries(lighthop_core PRIVATE
+        ws2_32 advapi32 crypt32 winhttp iphlpapi
+        d3d11 dxgi mfplat mfreadwrite mfuuid ole32 user32 gdi32
+    )
+    if(NOT LIGHTHOP_CONTROLLER_ONLY)
+        target_sources(lighthop_core PRIVATE
+            src/platform/windows/win_capture.cpp
+            src/platform/windows/win_unattended_pipe.cpp
+        )
+        target_link_libraries(lighthop_core PRIVATE mmdevapi wtsapi32)
+    endif()
 elseif(APPLE)
     target_sources(lighthop_core PRIVATE src/platform/apple/apple_http_ws.mm)
     set_source_files_properties(src/platform/apple/apple_http_ws.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
@@ -179,6 +194,12 @@ if(APPLE AND NOT IOS AND NOT LIGHTHOP_CONTROLLER_ONLY)
     target_link_libraries(macos_platform_test PRIVATE lighthop_core "-framework AppKit" "-framework Foundation")
     add_test(NAME macos_platform_test COMMAND macos_platform_test)
     list(APPEND _lighthop_test_targets macos_platform_test)
+endif()
+if(WIN32 AND NOT LIGHTHOP_CONTROLLER_ONLY)
+    add_executable(windows_platform_test tests/windows_platform_test.cpp)
+    target_link_libraries(windows_platform_test PRIVATE lighthop_core advapi32)
+    add_test(NAME windows_platform_test COMMAND windows_platform_test)
+    list(APPEND _lighthop_test_targets windows_platform_test)
 endif()
 if(MSVC)
     foreach(test_target ${_lighthop_test_targets})
