@@ -17,6 +17,7 @@ endif()
 
 add_library(lighthop_core STATIC
     src/audio_codec.cpp
+    src/av_pipeline.cpp
     src/clipboard_sync.cpp
     src/control_client.cpp
     src/crypto.cpp
@@ -112,6 +113,10 @@ add_executable(mux_input_clipboard_test tests/mux_input_clipboard_test.cpp)
 target_link_libraries(mux_input_clipboard_test PRIVATE lighthop_core)
 add_test(NAME mux_input_clipboard_test COMMAND mux_input_clipboard_test)
 
+add_executable(av_pipeline_test tests/av_pipeline_test.cpp)
+target_link_libraries(av_pipeline_test PRIVATE lighthop_core)
+add_test(NAME av_pipeline_test COMMAND av_pipeline_test)
+
 set(_lighthop_test_targets
     c_abi_smoke_test
     engine_abi_test
@@ -123,6 +128,7 @@ set(_lighthop_test_targets
     e2ee_test
     transport_migration_test
     mux_input_clipboard_test
+    av_pipeline_test
 )
 if(MSVC)
     foreach(test_target ${_lighthop_test_targets})
