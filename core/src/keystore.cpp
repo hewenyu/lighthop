@@ -22,6 +22,7 @@
 #endif
 
 #if defined(__APPLE__)
+#include <TargetConditionals.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <Security/Security.h>
 #endif
@@ -424,9 +425,15 @@ lh_error_t SealedFileKeyStore::ensure_master_key_locked(std::array<std::uint8_t,
             return LH_ERR_CRYPTO;
         }
         CFDataRef secret_data = CFDataCreate(nullptr, master_key_.data(), 32);
+#if defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE
+        const void* akeys[] = {kSecClass, kSecAttrService, kSecAttrAccount, kSecValueData, kSecAttrAccessible};
+        const void* avals[] = {kSecClassGenericPassword, svc, acct, secret_data, kSecAttrAccessibleWhenUnlockedThisDeviceOnly};
+        CFDictionaryRef attrs = CFDictionaryCreate(nullptr, akeys, avals, 5, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+#else
         const void* akeys[] = {kSecClass, kSecAttrService, kSecAttrAccount, kSecValueData};
         const void* avals[] = {kSecClassGenericPassword, svc, acct, secret_data};
         CFDictionaryRef attrs = CFDictionaryCreate(nullptr, akeys, avals, 4, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+#endif
         const OSStatus add_st = SecItemAdd(attrs, nullptr);
         CFRelease(attrs);
         CFRelease(secret_data);

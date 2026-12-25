@@ -402,12 +402,17 @@ void ControlRuntime::handle_signal_event(const control::SignalEvent& ev) {
         return;
     }
     if (ev.type == "signal.bye") {
-        std::string cur_sid;
+        bool should_stop = false;
         {
             std::lock_guard<std::mutex> lock(session_mu_);
-            cur_sid = active_session_id_hex_;
+            if (!active_session_id_hex_.empty() && ev.session_id == active_session_id_hex_) {
+                should_stop = true;
+            } else if (!ev.session_id.empty()) {
+                if (early_bye_sids_.size() >= 64u) early_bye_sids_.erase(early_bye_sids_.begin());
+                early_bye_sids_.push_back(ev.session_id);
+            }
         }
-        if (!cur_sid.empty() && ev.session_id == cur_sid) {
+        if (should_stop) {
             stop_active_session(false);
         }
     }
@@ -516,16 +521,31 @@ void ControlRuntime::handle_incoming_offer(const control::SignalEvent& ev) {
     }
 
     const std::uint64_t gen = session_gen_.fetch_add(1u) + 1u;
+    bool cancelled = false;
+    SessionMetrics inactive_snap{};
     {
         std::lock_guard<std::mutex> lock(session_mu_);
-        active_session_id_hex_ = ev.session_id;
-        metrics_.active = true;
-        metrics_.role = "host";
-        metrics_.peer_device_id = ev.from_device_id;
-        metrics_.path = transport::path_kind_name(host_t->active_path());
-        metrics_.profile = (profile == "gaming") ? "gaming" : "office";
-        metrics_.fps = (metrics_.profile == "gaming") ? 60u : 15u;
-        metrics_.bitrate_kbps = (metrics_.profile == "gaming") ? 8000u : 4000u;
+        auto it = std::find(early_bye_sids_.begin(), early_bye_sids_.end(), ev.session_id);
+        if (it != early_bye_sids_.end()) {
+            early_bye_sids_.erase(it);
+            cancelled = true;
+            inactive_snap = metrics_;
+            inactive_snap.active = false;
+        } else {
+            active_session_id_hex_ = ev.session_id;
+            metrics_.active = true;
+            metrics_.role = "host";
+            metrics_.peer_device_id = ev.from_device_id;
+            metrics_.path = transport::path_kind_name(host_t->active_path());
+            metrics_.profile = (profile == "gaming") ? "gaming" : "office";
+            metrics_.fps = (metrics_.profile == "gaming") ? 60u : 15u;
+            metrics_.bitrate_kbps = (metrics_.profile == "gaming") ? 8000u : 4000u;
+        }
+    }
+    if (cancelled) {
+        host_t->close();
+        broadcast_metrics_snapshot(inactive_snap);
+        return;
     }
     start_session_pump(host_t, "host", ev.from_device_id, gen);
 #endif
@@ -935,6 +955,19 @@ lh_error_t ControlRuntime::probe_p2p(std::string_view ip, std::uint16_t port) {
         t->set_p2p_peer(std::string(ip), port);
     }
     return t->send_path_challenge(transport::PathKind::P2P);
+}
+
+lh_error_t ControlRuntime::start_hosting() {
+    const lh_error_t role_rc = platform::check_role_supported(LH_ROLE_HOST);
+    if (role_rc != LH_OK) return role_rc;
+    std::lock_guard<std::mutex> lock(mu_);
+    if (!can_host_) return LH_ERR_UNSUPPORTED_ROLE;
+    return LH_OK;
+}
+
+lh_error_t ControlRuntime::reset_input_state() {
+    broadcast_event("session.input_reset", "\"reason\":\"client_reset\"");
+    return LH_OK;
 }
 
 lh_error_t ControlRuntime::disconnect_session() {

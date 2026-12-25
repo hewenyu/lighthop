@@ -11,6 +11,7 @@ scripts/governance/   文档、笔记、链接、边界与许可证治理脚本
 protocol/             外层线协议契约与共享测试向量
 core/                 C++20 核心与纯 C ABI v1
 app/                  纯 TSX NSH 桌面控制面
+mobile/               iOS/Android 主控专用薄宿主
 internal/ cmd/        Go 控制服务端与中继源码及入口
 .github/workflows/    治理与三端 CI 门禁
 ```

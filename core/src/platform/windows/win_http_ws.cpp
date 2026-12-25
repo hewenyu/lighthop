@@ -273,10 +273,12 @@ private:
 }
 
 std::unique_ptr<IHttpClient> create_default_http_client() {
+    if (auto custom = try_create_registered_http_client()) return custom;
     return std::make_unique<WinHttpClient>();
 }
 
 std::unique_ptr<IWsClient> create_default_ws_client() {
+    if (auto custom = try_create_registered_ws_client()) return custom;
     return std::make_unique<WinWsClient>();
 }
 

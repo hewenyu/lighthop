@@ -1,16 +1,32 @@
-import { mount, signal, Text, View } from "nsh";
+import { host, mount, signal, Text, View } from "nsh";
 import { Input } from "nsh/base";
+import { MobileSessionView } from "./MobileSessionView";
 import {
   IpcRpcError,
+  parseEndpointConfig,
   readEndpointFromEnv,
   SessionBridge,
   type DeviceEntry,
+  type IpcEndpointConfig,
   type QualityProfile,
   type RelayPolicy,
   type SessionEvent,
   type SessionMetricsSnapshot,
   type TofuMismatchEvent,
 } from "./SessionBridge";
+
+function readEffectiveEndpoint(): IpcEndpointConfig | null {
+  const fromEnv = readEndpointFromEnv();
+  if (fromEnv) return fromEnv;
+  if (typeof host.params.LH_ENDPOINT === "string" && host.params.LH_ENDPOINT.trim().length > 0) {
+    try {
+      return parseEndpointConfig(host.params.LH_ENDPOINT);
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
 
 const defaultServer = "https://lighthop.local";
 const paths = ["P2P 直连", "盲转发中继"] as const;
@@ -40,7 +56,12 @@ function shortFingerprint(hex: string): string {
 }
 
 function App() {
-  const endpoint = readEndpointFromEnv();
+  const endpoint = readEffectiveEndpoint();
+  const isControllerOnly = Boolean(host.params.controllerOnly);
+  const bgToken = signal(0);
+  host.on("app.backgrounded", () => {
+    bgToken.set(bgToken() + 1);
+  });
   const draftServer = signal(defaultServer);
   const savedServer = signal(defaultServer);
   const allowInsecureHttp = signal(false);
@@ -716,6 +737,16 @@ function App() {
               <Text class="text-primary-foreground">销毁桌面会话</Text>
             </View>
           </View>
+        </If>
+        <If when={isControllerOnly && hudMetrics().active}>
+          <MobileSessionView
+            sessionId={hudMetrics().peerDeviceId}
+            profile={hudMetrics().profile}
+            backgroundToken={bgToken}
+            onDisconnect={() => {
+              void disconnectRemote();
+            }}
+          />
         </If>
       </View>
     </View>

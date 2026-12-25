@@ -1152,6 +1152,32 @@ function checkThirdParty(files, ledger, failures) {
   }
 }
 
+const FORBIDDEN_MOBILE_TOKENS = [
+  'FOREGROUND_SERVICE_MEDIA_PROJECTION',
+  'BIND_ACCESSIBILITY_SERVICE',
+  'RPBroadcastSampleHandler',
+]
+
+function checkMobileControllerOnlyBoundaries(root, files, failures) {
+  for (const path of files) {
+    if (!path.startsWith('mobile/')) continue
+    const full = join(root, path)
+    let text
+    try {
+      const st = statSync(full)
+      if (st.size > 2 * 1024 * 1024) continue
+      text = readFileSync(full, 'utf8')
+    } catch {
+      continue
+    }
+    for (const token of FORBIDDEN_MOBILE_TOKENS) {
+      if (text.includes(token)) {
+        failures.push(`${path}: forbidden host permission/extension token "${token}" in mobile controller-only host`)
+      }
+    }
+  }
+}
+
 function main() {
   const options = parseArgs(process.argv.slice(2))
   if (options.help) {
@@ -1179,6 +1205,7 @@ function main() {
   checkNpmDependencies(root, files, ledger, failures)
   checkCmakeDependencies(root, files, ledger, failures)
   checkThirdParty(files, ledger, failures)
+  checkMobileControllerOnlyBoundaries(root, files, failures)
   if (failures.length > 0) {
     console.error(`verify-boundaries failed (${failures.length} violation(s)):`)
     for (const failure of failures) console.error(`  ${failure}`)

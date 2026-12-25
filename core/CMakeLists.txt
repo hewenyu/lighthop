@@ -35,6 +35,7 @@ add_library(lighthop_core STATIC
     src/input_ledger.cpp
     src/ipc_server.cpp
     src/keystore.cpp
+    src/mobile_touch.cpp
     src/mux.cpp
     src/platform/platform_common.cpp
     src/stun.cpp
@@ -106,14 +107,13 @@ elseif(NOT ANDROID)
     target_link_libraries(lighthop_core PRIVATE OpenSSL::SSL OpenSSL::Crypto)
 endif()
 
+if(NOT IOS AND NOT ANDROID)
 add_executable(lighthop_ipc_daemon src/ipc_daemon.cpp)
 target_link_libraries(lighthop_ipc_daemon PRIVATE lighthop_core Threads::Threads)
 
 if(MSVC)
-    target_compile_options(lighthop_core PRIVATE /W4)
     target_compile_options(lighthop_ipc_daemon PRIVATE /W4)
 else()
-    target_compile_options(lighthop_core PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion)
     target_compile_options(lighthop_ipc_daemon PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion)
 endif()
 
@@ -174,6 +174,17 @@ add_executable(platform_state_test tests/platform_state_test.cpp)
 target_link_libraries(platform_state_test PRIVATE lighthop_core)
 add_test(NAME platform_state_test COMMAND platform_state_test)
 
+add_executable(mobile_touch_test tests/mobile_touch_test.cpp)
+target_link_libraries(mobile_touch_test PRIVATE lighthop_core)
+add_test(NAME mobile_touch_test COMMAND mobile_touch_test)
+
+add_executable(controller_only_role_test tests/controller_only_role_test.cpp)
+target_link_libraries(controller_only_role_test PRIVATE lighthop_core Threads::Threads)
+if(WIN32)
+    target_link_libraries(controller_only_role_test PRIVATE ws2_32)
+endif()
+add_test(NAME controller_only_role_test COMMAND controller_only_role_test)
+
 set(_lighthop_test_targets
     c_abi_smoke_test
     engine_abi_test
@@ -187,6 +198,8 @@ set(_lighthop_test_targets
     mux_input_clipboard_test
     av_pipeline_test
     platform_state_test
+    mobile_touch_test
+    controller_only_role_test
 )
 
 if(APPLE AND NOT IOS AND NOT LIGHTHOP_CONTROLLER_ONLY)
@@ -210,4 +223,11 @@ else()
     foreach(test_target ${_lighthop_test_targets})
         target_compile_options(${test_target} PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion)
     endforeach()
+endif()
+endif()
+
+if(MSVC)
+    target_compile_options(lighthop_core PRIVATE /W4)
+else()
+    target_compile_options(lighthop_core PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion)
 endif()

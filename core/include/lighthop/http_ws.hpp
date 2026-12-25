@@ -3,6 +3,7 @@
 #include "lighthop_core.h"
 
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <span>
@@ -69,6 +70,13 @@ struct ParsedUrl {
     std::string target;
     bool is_tls = false;
 };
+
+using HttpClientFactory = std::function<std::unique_ptr<IHttpClient>()>;
+using WsClientFactory = std::function<std::unique_ptr<IWsClient>()>;
+
+void set_platform_http_ws_factories(HttpClientFactory http_factory, WsClientFactory ws_factory);
+std::unique_ptr<IHttpClient> try_create_registered_http_client();
+std::unique_ptr<IWsClient> try_create_registered_ws_client();
 
 bool parse_url(std::string_view url, ParsedUrl& out);
 

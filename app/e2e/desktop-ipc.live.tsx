@@ -232,14 +232,22 @@ export function registerDualDaemonE2eTest(cfg: DualDaemonE2eConfig): void {
     expect((blockedAgain as IpcRpcError).code).toBe(-12);
 
     await ctrl.resolveTofu(hostReg.deviceId, true, receivedKey);
+    hostEvents.length = 0;
     const repinned = await ctrl.connectDevice(hostReg.deviceId, "office");
     expect(repinned.active).toBe(true);
     await ctrl.disconnectRemoteSession();
+    await waitForCondition(() =>
+      hostEvents.some((e) => e.event === "session.metrics" && !e.active),
+    );
 
     for (let i = 0; i < 20; i++) {
+      hostEvents.length = 0;
       const m = await ctrl.connectDevice(hostReg.deviceId, i % 2 === 0 ? "office" : "gaming");
       expect(m.active).toBe(true);
       await ctrl.disconnectRemoteSession();
+      await waitForCondition(() =>
+        hostEvents.some((e) => e.event === "session.metrics" && !e.active),
+      );
     }
     const stAfter = await ctrl.engineStatus();
     expect(stAfter.activeSessions).toBe(0);

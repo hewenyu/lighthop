@@ -627,12 +627,55 @@ bool parse_url(std::string_view url, ParsedUrl& out) {
     return !out.host.empty() && out.port > 0u;
 }
 
+namespace {
+std::mutex& factory_mutex() {
+    static std::mutex mu;
+    return mu;
+}
+
+HttpClientFactory& registered_http_factory() {
+    static HttpClientFactory fn;
+    return fn;
+}
+
+WsClientFactory& registered_ws_factory() {
+    static WsClientFactory fn;
+    return fn;
+}
+}
+
+void set_platform_http_ws_factories(HttpClientFactory http_factory, WsClientFactory ws_factory) {
+    std::lock_guard<std::mutex> lock(factory_mutex());
+    registered_http_factory() = std::move(http_factory);
+    registered_ws_factory() = std::move(ws_factory);
+}
+
+std::unique_ptr<IHttpClient> try_create_registered_http_client() {
+    HttpClientFactory fn;
+    {
+        std::lock_guard<std::mutex> lock(factory_mutex());
+        fn = registered_http_factory();
+    }
+    return fn ? fn() : nullptr;
+}
+
+std::unique_ptr<IWsClient> try_create_registered_ws_client() {
+    WsClientFactory fn;
+    {
+        std::lock_guard<std::mutex> lock(factory_mutex());
+        fn = registered_ws_factory();
+    }
+    return fn ? fn() : nullptr;
+}
+
 #if !defined(__APPLE__) && !defined(_WIN32)
 std::unique_ptr<IHttpClient> create_default_http_client() {
+    if (auto custom = try_create_registered_http_client()) return custom;
     return std::make_unique<PortableHttpClient>();
 }
 
 std::unique_ptr<IWsClient> create_default_ws_client() {
+    if (auto custom = try_create_registered_ws_client()) return custom;
     return std::make_unique<PortableWsClient>();
 }
 #endif

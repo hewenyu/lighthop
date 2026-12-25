@@ -1455,6 +1455,16 @@ struct IpcServer::Impl {
             } else {
                 reply = make_result_json(id_json, "{\"probed\":true}");
             }
+        } else if (method == "host.start") {
+            const lh_error_t rc = engine->ensure_control_runtime().start_hosting();
+            if (rc != LH_OK) {
+                reply = make_error_json(id_json, rc, rc == LH_ERR_UNSUPPORTED_ROLE ? "ERR_UNSUPPORTED_ROLE" : error_message_for_code(rc));
+            } else {
+                reply = make_result_json(id_json, "{\"hosting\":true}");
+            }
+        } else if (method == "input.reset") {
+            (void)engine->ensure_control_runtime().reset_input_state();
+            reply = make_result_json(id_json, "{\"reset\":true}");
         } else if (method == "session.disconnect") {
             (void)engine->ensure_control_runtime().disconnect_session();
             reply = make_result_json(id_json, "{\"disconnected\":true}");

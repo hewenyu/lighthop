@@ -67,3 +67,4 @@ flowchart LR
 - [双数据库存储、Argon2id 鉴权与本地即时吊销通道](../.agents/notes/implemented/architecture/2026-12-23-dual-driver-storage-argon2id-auth-and-instant-revocation.md)
 - [优先级多路复用、音画同步与反卡键输入账本](../.agents/notes/implemented/architecture/2026-12-25-priority-mux-av-sync-and-anti-stuck-input.md)
 - [桌面原生宿主适配器与无人值守权限拆分](../.agents/notes/implemented/architecture/2026-12-25-desktop-native-host-and-unattended-privilege-split.md)
+- [移动端主控专用薄宿主与二进制隔离门禁](../.agents/notes/implemented/architecture/2026-12-25-mobile-controller-only-embed-hosts.md)

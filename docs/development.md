@@ -88,6 +88,19 @@ node scripts/verify-desktop-full-e2e.mjs --self-test-canary
 node scripts/verify-desktop-full-e2e.mjs --require-postgres
 ```
 
+## 移动端主控专用薄宿主
+
+```sh
+bash scripts/build-mobile-android.sh
+bash scripts/build-mobile-ios.sh
+node scripts/verify-mobile-isolation.mjs \
+  --self-test build/core/liblighthop_core.a \
+  --lib build/mobile-android/cmake-arm64-v8a/core/liblighthop_core.a \
+  --lib build/mobile-android/cmake-arm64-v8a/liblighthop_jni.so
+```
+
+详见 [mobile/README.md](../mobile/README.md)。
+
 ## CI
 
-[.github/workflows/ci.yml](../.github/workflows/ci.yml) 在 `ubuntu-latest`、`macos-latest`、`windows-latest` 上依次执行治理脚本、Go 构建与测试、C++20 CMake 构建与 CTest、NSH 静态检查/无头测试/字节码构建、`verify-desktop-ipc-e2e.mjs` 与 `verify-desktop-full-e2e.mjs`；[.github/workflows/governance.yml](../.github/workflows/governance.yml) 执行基于变更基线的治理门禁。
+[.github/workflows/ci.yml](../.github/workflows/ci.yml) 在 `ubuntu-latest`、`macos-latest`、`windows-latest` 上依次执行治理脚本、Go 构建与测试、C++20 CMake 构建与 CTest（含 `-DLIGHTHOP_CONTROLLER_ONLY=ON`）、NSH 静态检查/无头测试/字节码构建、`verify-desktop-ipc-e2e.mjs`、`verify-desktop-full-e2e.mjs`，并在 Linux 与 macOS 分别构建验证 Android APK 与 iOS Simulator `.app` 及符号隔离门禁；[.github/workflows/governance.yml](../.github/workflows/governance.yml) 执行基于变更基线的治理门禁。

@@ -1441,3 +1441,28 @@ test('Relay is isolated from SQL database and password hashing stacks', () => {
     assert.match(res.stderr, /Relay dependency isolation broken: database\/sql/u)
   })
 })
+
+test('mobile controller-only hosts reject forbidden host permissions and ReplayKit extensions', () => {
+  withSandbox((root) => {
+    writeFixture(root, 'mobile/android/AndroidManifest.xml', '<manifest><uses-permission android:name="android.permission.INTERNET" /></manifest>\n')
+    writeFixture(root, 'mobile/ios/App.swift', 'import UIKit\n')
+  }, (_root, res) => {
+    assert.equal(res.status, 0, res.stderr)
+  })
+
+  withSandbox((root) => {
+    writeFixture(root, 'mobile/android/AndroidManifest.xml', '<manifest><uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" /></manifest>\n')
+    writeFixture(root, 'mobile/ios/Broadcast.swift', 'class SampleHandler: RPBroadcastSampleHandler {}\n')
+  }, (_root, res) => {
+    assert.equal(res.status, 1)
+    assert.match(res.stderr, /FOREGROUND_SERVICE_MEDIA_PROJECTION/u)
+    assert.match(res.stderr, /RPBroadcastSampleHandler/u)
+  })
+
+  withSandbox((root) => {
+    writeFixture(root, 'mobile/android/AndroidManifest.xml', '<service android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE" />\n')
+  }, (_root, res) => {
+    assert.equal(res.status, 1)
+    assert.match(res.stderr, /BIND_ACCESSIBILITY_SERVICE/u)
+  })
+})
