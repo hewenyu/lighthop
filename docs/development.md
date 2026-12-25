@@ -39,7 +39,7 @@ node --test scripts/governance/verify-boundaries.test.mjs
 - `verify-doc-budgets.mjs`：按 [doc-budgets.manifest.json](../scripts/governance/doc-budgets.manifest.json) 校验常驻文档字数上限；`--list` 打印各文档用量与占比，`--base origin/main` 阻止无理由抬高上限。
 - `verify-agent-notes.mjs`：校验 `.agents/notes/` 的路径与格式；`--base origin/main` 冻结 `archived/` 与 `rejected/` 笔记。
 - `verify-md-links.mjs`：校验仓内 Markdown 相对链接与锚点。
-- `verify-boundaries.mjs`：校验单一根 `go.mod`（模块路径、Server / Relay / Wire 双向依赖隔离，以及 Relay 禁止依赖 `database/sql`、SQL 驱动与 `argon2`）、零业务 Rust（含全仓 `nsh.json`）、自有许可证一致性（`LicenseRef-MITNC-1.0`），以及第三方依赖许可证白名单台账 [dependency-licenses.json](../scripts/governance/dependency-licenses.json)。台账每条依赖登记 `ecosystem`（`go` / `npm` / `cmake` / `third_party`）、`name`、`version`、`license`，`allowed_spdx` 限定允许的宽松 SPDX 集合；含依赖的 `package.json`（含 `third_party/`）仅接受标准 JSON `package-lock.json`（拒绝 `pnpm-lock.yaml`、`pnpm-workspace.yaml`、`yarn.lock`、`bun.lock`、`bun.lockb`、`npm-shrinkwrap.json` 及指向禁用锁文件/受检清单/Rust/`third_party/` 的符号链接）。回归测试位于 `scripts/governance/verify-boundaries.test.mjs`，设计取舍见[门禁与多平台 CI 决策笔记](../.agents/notes/proposed/process/2026-12-23-mechanical-boundary-license-gates-and-multi-os-ci.md)。
+- `verify-boundaries.mjs`：校验单一根 `go.mod`（模块路径、Server / Relay / Wire 双向依赖隔离，以及 Relay 禁止依赖 `database/sql`、SQL 驱动与 `argon2`）、零业务 Rust（含全仓 `nsh.json`）、自有许可证一致性（`LicenseRef-MITNC-1.0`），以及第三方依赖许可证白名单台账 [dependency-licenses.json](../scripts/governance/dependency-licenses.json)。台账每条依赖登记 `ecosystem`（`go` / `npm` / `cmake` / `third_party`）、`name`、`version`、`license`，`allowed_spdx` 限定允许的宽松 SPDX 集合；含依赖的 `package.json`（含 `third_party/`）仅接受标准 JSON `package-lock.json`（拒绝 `pnpm-lock.yaml`、`pnpm-workspace.yaml`、`yarn.lock`、`bun.lock`、`bun.lockb`、`npm-shrinkwrap.json` 及指向禁用锁文件/受检清单/Rust/`third_party/` 的符号链接）。回归测试位于 `scripts/governance/verify-boundaries.test.mjs`，设计取舍见[门禁与多平台 CI 决策笔记](../.agents/notes/implemented/process/2026-12-23-mechanical-boundary-license-gates-and-multi-os-ci.md)。
 
 4 个脚本均支持 `--root <dir>`、`--help`、`--version`，退出码 `0` 通过、`1` 违规、`2` 用法或环境错误。
 
@@ -84,8 +84,10 @@ nsh build
 
 ```sh
 node scripts/verify-desktop-ipc-e2e.mjs
+node scripts/verify-desktop-full-e2e.mjs --self-test-canary
+node scripts/verify-desktop-full-e2e.mjs --require-postgres
 ```
 
 ## CI
 
-[.github/workflows/ci.yml](../.github/workflows/ci.yml) 在 `ubuntu-latest`、`macos-latest`、`windows-latest` 上依次执行治理脚本、Go 构建与测试、C++20 CMake 构建与 CTest、NSH 静态检查/无头测试/字节码构建，以及 `verify-desktop-ipc-e2e.mjs` 跨进程端到端验证；[.github/workflows/governance.yml](../.github/workflows/governance.yml) 执行基于变更基线的治理门禁。
+[.github/workflows/ci.yml](../.github/workflows/ci.yml) 在 `ubuntu-latest`、`macos-latest`、`windows-latest` 上依次执行治理脚本、Go 构建与测试、C++20 CMake 构建与 CTest、NSH 静态检查/无头测试/字节码构建、`verify-desktop-ipc-e2e.mjs` 与 `verify-desktop-full-e2e.mjs`；[.github/workflows/governance.yml](../.github/workflows/governance.yml) 执行基于变更基线的治理门禁。

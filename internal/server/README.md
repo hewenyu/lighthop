@@ -1,6 +1,6 @@
 # `internal/server` 控制服务端契约
 
-本包实现 `lighthop-server` 控制面服务端（入口 [cmd/lighthop-server/main.go](../../cmd/lighthop-server/main.go)），覆盖双数据库持久化、本地账号密码鉴权 HTTP API、账号管理 CLI 以及跨平台本地即时吊销通道。架构选型理由见 [双驱动存储、Argon2id 鉴权与即时吊销决策笔记](../../.agents/notes/proposed/architecture/2026-12-23-dual-driver-storage-argon2id-auth-and-instant-revocation.md)。
+本包实现 `lighthop-server` 控制面服务端（入口 [cmd/lighthop-server/main.go](../../cmd/lighthop-server/main.go)），覆盖双数据库持久化、本地账号密码鉴权 HTTP API、账号管理 CLI 以及跨平台本地即时吊销通道。架构选型理由见 [双驱动存储、Argon2id 鉴权与即时吊销决策笔记](../../.agents/notes/implemented/architecture/2026-12-23-dual-driver-storage-argon2id-auth-and-instant-revocation.md)。
 
 ## 子包边界
 

@@ -135,3 +135,9 @@ jobs:
         shell: bash
         run: |
           node scripts/verify-desktop-ipc-e2e.mjs
+
+      - name: Desktop full-chain fault and security E2E
+        shell: bash
+        run: |
+          node scripts/verify-desktop-full-e2e.mjs --self-test-canary
+          node scripts/verify-desktop-full-e2e.mjs --require-postgres

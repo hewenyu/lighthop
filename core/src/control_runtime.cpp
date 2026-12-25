@@ -493,10 +493,11 @@ void ControlRuntime::handle_incoming_offer(const control::SignalEvent& ev) {
     auto host_t = std::make_shared<transport::TransportSession>(
         tcfg, std::make_unique<e2ee::E2eeSession>(e2ee::Role::Host, sctx, id_copy));
     if (host_t->open_udp() != LH_OK) return;
+    bool udp_relay_ok = false;
     if (tcfg.relay.enabled && !tcfg.relay.udp_host.empty() && tcfg.relay.udp_port > 0u) {
-        (void)host_t->prewarm_udp_relay();
+        udp_relay_ok = (host_t->prewarm_udp_relay() == LH_OK);
     }
-    if (tcfg.relay.enabled && !tcfg.relay.wss_url.empty()) {
+    if (tcfg.relay.enabled && !udp_relay_ok && !tcfg.relay.wss_url.empty()) {
         (void)host_t->prewarm_wss_relay();
     }
     if (!ctrl_ip.empty() && ctrl_port > 0u) {
@@ -733,10 +734,11 @@ lh_error_t ControlRuntime::connect_device(
     auto ctrl_t = std::make_shared<transport::TransportSession>(
         tcfg, std::make_unique<e2ee::E2eeSession>(e2ee::Role::Controller, sctx, id_copy));
     if (ctrl_t->open_udp() != LH_OK) return LH_ERR_IO;
+    bool udp_relay_ok = false;
     if (tcfg.relay.enabled && !tcfg.relay.udp_host.empty() && tcfg.relay.udp_port > 0u) {
-        (void)ctrl_t->prewarm_udp_relay();
+        udp_relay_ok = (ctrl_t->prewarm_udp_relay() == LH_OK);
     }
-    if (tcfg.relay.enabled && !tcfg.relay.wss_url.empty()) {
+    if (tcfg.relay.enabled && !udp_relay_ok && !tcfg.relay.wss_url.empty()) {
         (void)ctrl_t->prewarm_wss_relay();
     }
 

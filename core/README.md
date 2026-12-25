@@ -19,8 +19,13 @@
 ## 内部组件
 
 - `include/lighthop/handle_table.hpp`：线程安全代际句柄表 `HandleTable<T>`；会话槽位存放堆分配 `std::shared_ptr<SessionControl>`，避免扩容悬垂。
-- `include/lighthop/crypto.hpp`、`src/crypto.cpp`：`libsodium` AEAD、随机熵与常量时间工具封装。
-- `include/lighthop/audio_codec.hpp`、`src/audio_codec.cpp`：`libopus` 48kHz 低延迟编解码封装。
+- `include/lighthop/crypto.hpp`、`src/crypto.cpp`、`include/lighthop/keystore.hpp`、`src/keystore.cpp`：`libsodium` AEAD、Ed25519 密钥对、TOFU 钉扎与加密本地存储。
+- `include/lighthop/e2ee.hpp`、`src/e2ee.cpp`：端到端加密握手、密钥重协商与 4096-bit 防重放窗口。
+- `include/lighthop/control_client.hpp`、`src/control_client.cpp`、`src/control_runtime.{hpp,cpp}`：无头控制面客户端、在线信令运行时与引擎内会话控制。
+- `include/lighthop/transport.hpp`、`src/transport.cpp`、`include/lighthop/stun.hpp`、`src/stun.cpp`：P2P UDP 打洞与盲中继（UDP/WSS）无缝热迁移。
+- `include/lighthop/mux.hpp`、`src/mux.cpp`、`include/lighthop/input_ledger.hpp`、`src/input_ledger.cpp`、`include/lighthop/clipboard_sync.hpp`、`src/clipboard_sync.cpp`：优先级多路复用、反卡键账本与纯文本剪贴板同步。
+- `include/lighthop/audio_codec.hpp`、`src/audio_codec.cpp`、`include/lighthop/av_pipeline.hpp`、`src/av_pipeline.cpp`：`libopus` 48kHz 编解码与音画同步双档位（`LH_PROFILE_OFFICE` / `LH_PROFILE_GAMING`）。
+- `include/lighthop/platform.hpp`、`src/platform/`：macOS（ScreenCaptureKit / VideoToolbox / Metal / CGEvent / Launchd）与 Windows（DXGI / WGC / MediaFoundation / D3D11 / WASAPI / Session 0 Named Pipe）适配器；`LIGHTHOP_CONTROLLER_ONLY=ON` 时裁剪全部被控端实现。
 - `src/ipc_server.cpp`、`src/ipc_daemon.cpp`：跨平台非阻塞 `poll`/`WSAPoll` RFC 6455 WebSocket 鉴权 IPC 服务与独立守护进程。
 - `include/lighthop/wire.hpp`、`src/wire.cpp`：Wire v1 头部编解码、整帧校验与同端口 STUN 分流。
 
@@ -32,4 +37,4 @@ cmake --build build/core --config Release
 ctest --test-dir build/core -C Release --output-on-failure --no-tests=error
 ```
 
-测试包括 `c_abi_smoke_test`、`engine_abi_test`、`handle_table_test`、`wire_test`、`crypto_audio_test`、`session_lifecycle_test` 与 `ipc_server_test`，全部通过返回码报告结果，在 Release 与 ASan/UBSan 构建下保持完整校验。工程命令见 [docs/development.md](../docs/development.md)。
+测试覆盖 `c_abi_smoke_test`、`engine_abi_test`、`handle_table_test`、`wire_test`、`crypto_audio_test`、`session_lifecycle_test`、`ipc_server_test`、`e2ee_test`、`transport_migration_test`、`mux_input_clipboard_test`、`av_pipeline_test`、`platform_state_test` 以及对应平台的 `macos_platform_test` / `windows_platform_test`。工程命令见 [docs/development.md](../docs/development.md)。
