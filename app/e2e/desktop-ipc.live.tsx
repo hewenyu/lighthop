@@ -173,7 +173,12 @@ export function registerDualDaemonE2eTest(cfg: DualDaemonE2eConfig): void {
     await mobile.type("id:auth-username", "desktop-alice");
     await mobile.type("id:auth-password", "StrongPass!123");
     await mobile.press("id:auth-login");
-    await mobile.waitFor("Host");
+    let showedEmptyList = false;
+    await mobile.waitUntil(() => {
+      showedEmptyList ||= mobile.shows("id:empty-devices");
+      return mobile.texts().includes("Host");
+    });
+    expect(showedEmptyList).toBe(false);
     await mobile.waitFor("Ctrl");
     expect(mobile.texts()).toContain("仅作为主控端");
     await mobile.setViewport(720, 350);

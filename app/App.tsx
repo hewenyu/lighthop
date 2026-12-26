@@ -65,7 +65,7 @@ function App() {
   const canShare = signal(!mobile && platform.os !== "linux");
   const username = signal("");
   const account = signal<string | null>(null);
-  const devices = signal<DeviceEntry[]>([]);
+  const devices = signal<DeviceEntry[] | null>(null);
   const syncError = signal("");
   const connecting = signal("");
   const alert = signal<TofuMismatchEvent | null>(null);
@@ -107,8 +107,9 @@ function App() {
   });
 
   function signOut() {
+    latestRefresh++;
     account.set(null);
-    devices.set([]);
+    devices.set(null);
     syncError.set("");
     metrics.set(idle);
     alert.set(null);
@@ -136,9 +137,9 @@ function App() {
   function onEvent(event: SessionEvent) {
     switch (event.event) {
       case "presence.updated":
-        if ((event.online && !event.busy) || !devices().some((d) => d.id === event.deviceId)) void refresh();
-        devices.update((list) => list.map((d) => d.id === event.deviceId
-          ? { ...d, online: event.online, busy: event.busy } : d));
+        if ((event.online && !event.busy) || !devices()?.some((d) => d.id === event.deviceId)) void refresh();
+        devices.update((list) => list?.map((d) => d.id === event.deviceId
+          ? { ...d, online: event.online, busy: event.busy } : d) ?? null);
         return;
       case "auth.revoked":
         signOut();
@@ -343,7 +344,7 @@ function App() {
     let renamed = false;
     await run(async (client) => {
       const result = await client.renameDevice(name);
-      devices.update(list => list.map(d => d.isSelf ? { ...d, name: result.name } : d));
+      devices.update(list => list?.map(d => d.isSelf ? { ...d, name: result.name } : d) ?? null);
       renamed = true;
       await Storage.setItem("lighthop.deviceName", result.name).catch(() => {
         notice.set("本次已改名，但无法将名称保存在本机");
@@ -379,7 +380,7 @@ function App() {
           <View class="flex-1 bg-background">
             <If when={settings()}>
               <Settings back={() => settings.set(false)} username={account()} server={saved()}
-                deviceName={devices().find(d => d.isSelf)?.name} rename={renameDevice}
+                deviceName={devices()?.find(d => d.isSelf)?.name} rename={renameDevice}
                 status={status()} online={!!core()} retry={connectCore} busy={busy()} notice={notice()}
                 logout={() => run(async (client) => {
                   await client.authLogout();
@@ -408,7 +409,7 @@ function App() {
             </If>
             <If when={inSession()}>
               <MobileSessionView sessionId={metrics().peerDeviceId} profile={metrics().profile}
-                name={devices().find((d) => d.id === metrics().peerDeviceId)?.name}
+                name={devices()?.find((d) => d.id === metrics().peerDeviceId)?.name}
                 network={metrics().path + " · " + metrics().rttMs + " ms · " + metrics().fps + " fps"}
                 notice={notice()} onProfile={cycleProfile}
                 backgroundToken={backgroundToken} onDisconnect={disconnect}

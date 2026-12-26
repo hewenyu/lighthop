@@ -1,4 +1,4 @@
-import { Image, platform, Scroll, signal, Text, View, windowSize } from "nsh";
+import { Image, platform, Scroll, signal, Text, View, windowSize, type JSX } from "nsh";
 import { Action, Icon, IconButton, Notice, Panel, Status, Wordmark } from "./Design";
 import type { DeviceEntry, SessionMetricsSnapshot, TofuMismatchEvent } from "./SessionBridge";
 import beacon from "./assets/beacon.svg";
@@ -51,6 +51,19 @@ function DeviceRow(props: {
   );
 }
 
+function DeviceBanner(props: { children: JSX.Element }) {
+  return (
+    <View class="relative rounded-2xl bg-[#103267] overflow-hidden">
+      <Image src={beacon} fadeDuration={0} class="absolute top-0 right-0 h-full"
+        style={{ width: windowSize().width < 600 ? "80%" : "66%", objectFit: "cover", objectPosition: "center 47%" }} />
+      <View class="absolute inset-0" style={{
+        backgroundImage: "linear-gradient(90deg, #103267 0%, #103267 34%, #103267da 47%, #10326700 80%)",
+      }} />
+      {props.children}
+    </View>
+  );
+}
+
 function LocalDevice(props: {
   device: DeviceEntry;
   stale: boolean;
@@ -60,12 +73,7 @@ function LocalDevice(props: {
   compact: boolean;
 }) {
   return (
-    <View class="relative rounded-2xl bg-[#103267] overflow-hidden">
-      <Image src={beacon} fadeDuration={0} class="absolute top-0 right-0 h-full"
-        style={{ width: windowSize().width < 600 ? "80%" : "66%", objectFit: "cover", objectPosition: "center 47%" }} />
-      <View class="absolute inset-0" style={{
-        backgroundImage: "linear-gradient(90deg, #103267 0%, #103267 34%, #103267da 47%, #10326700 80%)",
-      }} />
+    <DeviceBanner>
       <View class={props.compact ? "px-5 py-3 gap-1" : "px-5 py-5 gap-2"} style={{ width: "75%" }}>
         <View class="flex-row gap-2 items-center">
           <View class={!props.stale && props.device.online ? "size-2 rounded-full bg-[#58efcb]" : "size-2 rounded-full bg-[#ffc483]"} />
@@ -89,7 +97,7 @@ function LocalDevice(props: {
           <Text class="text-sm text-[#d5e7ff]">{props.device.canHost ? "允许远程控制" : "仅作为主控端"}</Text>
         </If>
       </View>
-    </View>
+    </DeviceBanner>
   );
 }
 
@@ -132,7 +140,7 @@ export function Devices(props: {
   username: string;
   sharing: boolean;
   toggleHost?: () => void;
-  devices: DeviceEntry[];
+  devices: DeviceEntry[] | null;
   syncError: string;
   metrics: SessionMetricsSnapshot;
   notice: string;
@@ -148,7 +156,9 @@ export function Devices(props: {
 }) {
   const short = () => windowSize().height < 500;
   const narrow = () => windowSize().width < 440;
-  const others = () => props.devices.filter((d) => !d.isSelf).sort((a, b) =>
+  const loading = () => props.devices === null && !props.syncError;
+  const devices = () => props.devices ?? [];
+  const others = () => devices().filter((d) => !d.isSelf).sort((a, b) =>
     Number(b.online && b.canHost) - Number(a.online && a.canHost) || Number(b.online) - Number(a.online));
   const peer = () => others().find((d) => d.id === props.metrics.peerDeviceId);
   const sharing = () => props.metrics.role === "host";
@@ -197,25 +207,36 @@ export function Devices(props: {
               </If>
             </View>
           </If>
-          {props.devices.filter((d) => d.isSelf).map((d) => (
+          <If when={loading()}>
+            <DeviceBanner>
+              <View testID="sync-devices" class="flex-row items-center gap-3 px-5"
+                style={{ height: short() ? 76 : props.toggleHost ? 150 : 118 }}>
+                <Icon name="refresh" size={22} color="#58efcb" />
+                <Text class="text-base font-semibold text-white">正在同步设备…</Text>
+              </View>
+            </DeviceBanner>
+          </If>
+          {devices().filter((d) => d.isSelf).map((d) => (
             <LocalDevice device={d} stale={!!props.syncError} enabled={props.sharing} toggle={props.toggleHost} compact={short()}
               disabled={props.busy || (props.metrics.active && !sharing())} />
           ))}
-          <View class="flex-row items-center justify-between gap-3" style={{ marginTop: short() ? 0 : 12 }}>
-            <Text class="text-xl text-foreground font-bold">{!props.devices.length && props.syncError ? "设备列表" : "其他设备"}</Text>
-            <If when={!props.syncError}>
-              <IconButton id="refresh-devices" label="刷新设备" icon="refresh" press={props.refresh} />
-            </If>
-            <If when={!!props.syncError}>
-              <Action id="refresh-devices" label={props.busy ? "同步中" : "刷新"} icon="refresh" disabled={props.busy} press={props.refresh} />
-            </If>
-          </View>
-          <If when={!props.syncError && others().length === 0}>
-            <View class="items-center gap-3 rounded-2xl border border-border bg-card py-10 px-6">
+          <If when={!loading()}>
+            <View class="flex-row items-center justify-between gap-3" style={{ marginTop: short() ? 0 : 12 }}>
+              <Text class="text-xl text-foreground font-bold">{!devices().length && props.syncError ? "设备列表" : "其他设备"}</Text>
+              <If when={!props.syncError}>
+                <IconButton id="refresh-devices" label="刷新设备" icon="refresh" press={props.refresh} />
+              </If>
+              <If when={!!props.syncError}>
+                <Action id="refresh-devices" label={props.busy ? "同步中" : "刷新"} icon="refresh" disabled={props.busy} press={props.refresh} />
+              </If>
+            </View>
+          </If>
+          <If when={!loading() && !props.syncError && others().length === 0}>
+            <View testID="empty-devices" class="items-center gap-3 rounded-2xl border border-border bg-card py-10 px-6">
               <View class="rounded-full bg-muted size-16 justify-center items-center">
                 <Icon name="link" size={30} />
               </View>
-              <Text class="text-lg text-foreground font-semibold">{props.busy ? "正在同步设备…" : "添加另一台设备"}</Text>
+              <Text class="text-lg text-foreground font-semibold">添加另一台设备</Text>
               <Text class="text-sm text-muted-foreground text-center">
                 在另一台电脑上登录同一账号，允许远程控制后即可连接。
               </Text>
