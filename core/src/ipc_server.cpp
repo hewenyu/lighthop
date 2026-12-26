@@ -1,5 +1,6 @@
 #include "ipc_server.hpp"
 
+#include "control_runtime.hpp"
 #include "engine_internal.hpp"
 #include "ipc_json.hpp"
 #include "lighthop/crypto.hpp"
@@ -712,6 +713,14 @@ std::string error_message_for_code(lh_error_t code) {
         case LH_ERR_IO: return "io error";
         case LH_ERR_CRYPTO: return "crypto error";
         case LH_ERR_CODEC: return "codec error";
+        case LH_ERR_PEER_KEY_MISMATCH: return "peer key mismatch";
+        case LH_ERR_REPLAY_DETECTED: return "replay detected";
+        case LH_ERR_HANDSHAKE_FAILED: return "handshake failed";
+        case LH_ERR_HOST_BUSY: return "host busy";
+        case LH_ERR_PERMISSION_DENIED: return "permission denied";
+        case LH_ERR_UNSUPPORTED_ROLE: return "unsupported role";
+        case LH_ERR_TIMEOUT: return "timeout";
+        case LH_ERR_CLIPBOARD_REJECTED: return "clipboard rejected";
         default: return "unknown error";
     }
 }
@@ -724,7 +733,9 @@ struct IpcServer::Impl {
         std::chrono::steady_clock::time_point connected_at = std::chrono::steady_clock::now();
         bool upgraded = false;
         bool close_after_write = false;
+        bool half_closed = false;
         bool closed = false;
+        std::chrono::steady_clock::time_point close_deadline{};
         std::string read_buf;
         std::string write_buf;
         bool fragment_active = false;
@@ -894,6 +905,17 @@ struct IpcServer::Impl {
         conn.close_after_write = true;
     }
 
+    void drain_half_closed(Connection& conn) noexcept {
+        char discard[4096];
+        while (true) {
+            const std::ptrdiff_t n = socket_recv(conn.sock, discard, sizeof(discard));
+            if (n > 0) continue;
+            if (n < 0 && last_error_would_block()) break;
+            conn.closed = true;
+            break;
+        }
+    }
+
     void flush_connection(Connection& conn) noexcept {
         while (!conn.write_buf.empty() && !conn.closed) {
             const std::ptrdiff_t sent = socket_send(conn.sock, conn.write_buf.data(), conn.write_buf.size());
@@ -906,8 +928,16 @@ struct IpcServer::Impl {
                 break;
             }
         }
-        if (conn.close_after_write && conn.write_buf.empty()) {
-            conn.closed = true;
+        if (conn.close_after_write && conn.write_buf.empty() && !conn.half_closed) {
+#ifdef _WIN32
+            (void)::shutdown(conn.sock, SD_SEND);
+#else
+            (void)::shutdown(conn.sock, SHUT_WR);
+#endif
+            conn.half_closed = true;
+            conn.read_buf.clear();
+            conn.close_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(150);
+            drain_half_closed(conn);
         }
     }
 
@@ -1229,10 +1259,271 @@ struct IpcServer::Impl {
                     );
                 }
             }
+        } else if (method == "server.configure") {
+            const auto* url_v = params ? params->find("url") : nullptr;
+            if (!url_v || !url_v->is_string()) {
+                reply = make_error_json(id_json, LH_ERR_INVALID_ARG, "missing url");
+            } else {
+                ControlRuntimeConfig cfg{};
+                cfg.server_url = url_v->as_string();
+                if (const auto* v = params->find("allowInsecureHttp"); v && v->is_bool()) cfg.allow_insecure_http = v->as_bool();
+                if (const auto* v = params->find("caCertPem"); v && v->is_string()) cfg.ca_cert_pem = v->as_string();
+                if (const auto* v = params->find("stateDir"); v && v->is_string()) cfg.state_dir = v->as_string();
+                if (const auto* v = params->find("deviceName"); v && v->is_string()) cfg.device_name = v->as_string();
+                if (const auto* v = params->find("canHost"); v && v->is_bool()) cfg.can_host = v->as_bool();
+                RuntimeStatus st{};
+                const lh_error_t rc = engine->ensure_control_runtime().configure_server(cfg, st);
+                if (rc != LH_OK) {
+                    reply = make_error_json(id_json, rc, error_message_for_code(rc));
+                } else {
+                    reply = make_result_json(id_json,
+                        "{\"configured\":true,\"loggedIn\":" + std::string(st.logged_in ? "true" : "false")
+                        + ",\"insecureHttp\":" + std::string(st.insecure_http ? "true" : "false")
+                        + ",\"serverUrl\":" + ipc_json::escape_string(st.server_url)
+                        + ",\"userId\":" + ipc_json::escape_string(st.user_id)
+                        + ",\"username\":" + ipc_json::escape_string(st.username)
+                        + ",\"deviceId\":" + ipc_json::escape_string(st.device_id)
+                        + ",\"deviceName\":" + ipc_json::escape_string(st.device_name)
+                        + ",\"canHost\":" + std::string(st.can_host ? "true" : "false")
+                        + ",\"relayPolicy\":" + ipc_json::escape_string(st.relay_policy) + "}");
+                }
+            }
+        } else if (method == "auth.register" || method == "auth.login") {
+            const auto* user_v = params ? params->find("username") : nullptr;
+            const auto* pass_v = params ? params->find("password") : nullptr;
+            if (!user_v || !user_v->is_string() || !pass_v || !pass_v->is_string()) {
+                reply = make_error_json(id_json, LH_ERR_INVALID_ARG, "username and password required");
+            } else {
+                RuntimeStatus st{};
+                auto& rt = engine->ensure_control_runtime();
+                const lh_error_t rc = (method == "auth.register")
+                    ? rt.auth_register(user_v->as_string(), pass_v->as_string(), st)
+                    : rt.auth_login(user_v->as_string(), pass_v->as_string(), st);
+                if (rc != LH_OK) {
+                    reply = make_error_json(id_json, rc, error_message_for_code(rc));
+                } else {
+                    reply = make_result_json(id_json,
+                        "{\"configured\":true,\"loggedIn\":" + std::string(st.logged_in ? "true" : "false")
+                        + ",\"insecureHttp\":" + std::string(st.insecure_http ? "true" : "false")
+                        + ",\"serverUrl\":" + ipc_json::escape_string(st.server_url)
+                        + ",\"userId\":" + ipc_json::escape_string(st.user_id)
+                        + ",\"username\":" + ipc_json::escape_string(st.username)
+                        + ",\"deviceId\":" + ipc_json::escape_string(st.device_id)
+                        + ",\"deviceName\":" + ipc_json::escape_string(st.device_name)
+                        + ",\"canHost\":" + std::string(st.can_host ? "true" : "false")
+                        + ",\"relayPolicy\":" + ipc_json::escape_string(st.relay_policy) + "}");
+                }
+            }
+        } else if (method == "auth.status") {
+            RuntimeStatus st{};
+            (void)engine->ensure_control_runtime().auth_status(st);
+            reply = make_result_json(id_json,
+                "{\"configured\":" + std::string(st.configured ? "true" : "false")
+                + ",\"loggedIn\":" + std::string(st.logged_in ? "true" : "false")
+                + ",\"insecureHttp\":" + std::string(st.insecure_http ? "true" : "false")
+                + ",\"serverUrl\":" + ipc_json::escape_string(st.server_url)
+                + ",\"userId\":" + ipc_json::escape_string(st.user_id)
+                + ",\"username\":" + ipc_json::escape_string(st.username)
+                + ",\"deviceId\":" + ipc_json::escape_string(st.device_id)
+                + ",\"deviceName\":" + ipc_json::escape_string(st.device_name)
+                + ",\"canHost\":" + std::string(st.can_host ? "true" : "false")
+                + ",\"relayPolicy\":" + ipc_json::escape_string(st.relay_policy) + "}");
+        } else if (method == "auth.logout") {
+            (void)engine->ensure_control_runtime().auth_logout();
+            reply = make_result_json(id_json, "{\"loggedIn\":false}");
+        } else if (method == "devices.list") {
+            std::string local_id;
+            std::vector<control::DeviceInfo> list;
+            const lh_error_t rc = engine->ensure_control_runtime().list_devices(local_id, list);
+            if (rc != LH_OK) {
+                reply = make_error_json(id_json, rc, error_message_for_code(rc));
+            } else {
+                std::string arr = "[";
+                for (std::size_t i = 0; i < list.size(); ++i) {
+                    const auto& d = list[i];
+                    if (i > 0u) arr.push_back(',');
+                    arr += "{\"id\":" + ipc_json::escape_string(d.id)
+                        + ",\"name\":" + ipc_json::escape_string(d.name)
+                        + ",\"platform\":" + ipc_json::escape_string(d.platform)
+                        + ",\"canHost\":" + std::string(d.can_host ? "true" : "false")
+                        + ",\"identityPubkeyHex\":" + ipc_json::escape_string(d.identity_pubkey_hex)
+                        + ",\"online\":" + std::string(d.online ? "true" : "false")
+                        + ",\"busy\":" + std::string(d.busy ? "true" : "false")
+                        + ",\"isSelf\":" + std::string(d.id == local_id ? "true" : "false")
+                        + ",\"lastSeenAtMs\":" + std::to_string(d.last_seen_at_ms) + "}";
+                }
+                arr.push_back(']');
+                reply = make_result_json(id_json,
+                    "{\"localDeviceId\":" + ipc_json::escape_string(local_id) + ",\"devices\":" + arr + "}");
+            }
+        } else if (method == "relays.get_policy") {
+            const std::string pol = engine->ensure_control_runtime().get_relay_policy();
+            reply = make_result_json(id_json, "{\"policy\":" + ipc_json::escape_string(pol) + "}");
+        } else if (method == "relays.set_policy") {
+            const auto* pol_v = params ? params->find("policy") : nullptr;
+            if (!pol_v || !pol_v->is_string()) {
+                reply = make_error_json(id_json, LH_ERR_INVALID_ARG, "missing policy");
+            } else {
+                const lh_error_t rc = engine->ensure_control_runtime().set_relay_policy(pol_v->as_string());
+                if (rc != LH_OK) {
+                    reply = make_error_json(id_json, rc, error_message_for_code(rc));
+                } else {
+                    reply = make_result_json(id_json, "{\"policy\":" + ipc_json::escape_string(pol_v->as_string()) + "}");
+                }
+            }
+        } else if (method == "devices.connect") {
+            const auto* tid_v = params ? params->find("targetDeviceId") : nullptr;
+            if (!tid_v || !tid_v->is_string()) {
+                reply = make_error_json(id_json, LH_ERR_INVALID_ARG, "missing targetDeviceId");
+            } else {
+                const auto* prof_v = params->find("profile");
+                const std::string prof = (prof_v && prof_v->is_string()) ? prof_v->as_string() : "office";
+                std::uint16_t override_port = 0u;
+                if (const auto* ov = params->find("p2pOverridePort"); ov && ov->is_int() && ov->as_int() > 0 && ov->as_int() <= 65535) {
+                    override_port = static_cast<std::uint16_t>(ov->as_int());
+                }
+                bool disable_p2p = false;
+                if (const auto* dp = params->find("disableP2p"); dp && dp->is_bool()) {
+                    disable_p2p = dp->as_bool();
+                }
+                SessionMetrics m{};
+                std::string err_code;
+                const lh_error_t rc = engine->ensure_control_runtime().connect_device(
+                    tid_v->as_string(), prof, m, err_code, override_port, disable_p2p);
+                if (rc != LH_OK) {
+                    reply = make_error_json(id_json, rc, err_code.empty() ? error_message_for_code(rc) : err_code);
+                } else {
+                    reply = make_result_json(id_json,
+                        "{\"active\":" + std::string(m.active ? "true" : "false")
+                        + ",\"role\":" + ipc_json::escape_string(m.role)
+                        + ",\"peerDeviceId\":" + ipc_json::escape_string(m.peer_device_id)
+                        + ",\"path\":" + ipc_json::escape_string(m.path)
+                        + ",\"rttMs\":" + std::to_string(m.rtt_ms)
+                        + ",\"fps\":" + std::to_string(m.fps)
+                        + ",\"bitrateKbps\":" + std::to_string(m.bitrate_kbps)
+                        + ",\"profile\":" + ipc_json::escape_string(m.profile)
+                        + ",\"relativeMouse\":" + std::string(m.relative_mouse ? "true" : "false")
+                        + ",\"muted\":" + std::string(m.muted ? "true" : "false") + "}");
+                }
+            }
+        } else if (method == "tofu.resolve") {
+            const auto* tid_v = params ? params->find("targetDeviceId") : nullptr;
+            const auto* acc_v = params ? params->find("accept") : nullptr;
+            if (!tid_v || !tid_v->is_string() || !acc_v || !acc_v->is_bool()) {
+                reply = make_error_json(id_json, LH_ERR_INVALID_ARG, "targetDeviceId and accept required");
+            } else {
+                const auto* pk_v = params->find("newPubkeyHex");
+                const std::string pk = (pk_v && pk_v->is_string()) ? pk_v->as_string() : "";
+                const lh_error_t rc = engine->ensure_control_runtime().resolve_tofu(tid_v->as_string(), acc_v->as_bool(), pk);
+                if (rc != LH_OK) {
+                    reply = make_error_json(id_json, rc, error_message_for_code(rc));
+                } else {
+                    reply = make_result_json(id_json,
+                        "{\"resolved\":true,\"accepted\":" + std::string(acc_v->as_bool() ? "true" : "false") + "}");
+                }
+            }
+        } else if (method == "session.set_controls") {
+            std::optional<std::string_view> prof;
+            std::string prof_storage;
+            std::optional<bool> rel;
+            std::optional<bool> muted;
+            if (params) {
+                if (const auto* v = params->find("profile"); v && v->is_string()) {
+                    prof_storage = v->as_string();
+                    prof = prof_storage;
+                }
+                if (const auto* v = params->find("relativeMouse"); v && v->is_bool()) rel = v->as_bool();
+                if (const auto* v = params->find("muted"); v && v->is_bool()) muted = v->as_bool();
+            }
+            SessionMetrics m{};
+            const lh_error_t rc = engine->ensure_control_runtime().set_session_controls(prof, rel, muted, m);
+            if (rc != LH_OK) {
+                reply = make_error_json(id_json, rc, error_message_for_code(rc));
+            } else {
+                reply = make_result_json(id_json,
+                    "{\"active\":" + std::string(m.active ? "true" : "false")
+                    + ",\"role\":" + ipc_json::escape_string(m.role)
+                    + ",\"peerDeviceId\":" + ipc_json::escape_string(m.peer_device_id)
+                    + ",\"path\":" + ipc_json::escape_string(m.path)
+                    + ",\"rttMs\":" + std::to_string(m.rtt_ms)
+                    + ",\"fps\":" + std::to_string(m.fps)
+                    + ",\"bitrateKbps\":" + std::to_string(m.bitrate_kbps)
+                    + ",\"profile\":" + ipc_json::escape_string(m.profile)
+                    + ",\"relativeMouse\":" + std::string(m.relative_mouse ? "true" : "false")
+                    + ",\"muted\":" + std::string(m.muted ? "true" : "false") + "}");
+            }
+        } else if (method == "session.send_clipboard") {
+            const auto* text_v = params ? params->find("text") : nullptr;
+            if (!text_v || !text_v->is_string()) {
+                reply = make_error_json(id_json, LH_ERR_INVALID_ARG, "missing text");
+            } else {
+                const lh_error_t rc = engine->ensure_control_runtime().send_clipboard_text(text_v->as_string());
+                if (rc != LH_OK) {
+                    reply = make_error_json(id_json, rc, error_message_for_code(rc));
+                } else {
+                    reply = make_result_json(id_json, "{\"sent\":true}");
+                }
+            }
+        } else if (method == "session.probe_p2p") {
+            const auto* ip_v = params ? params->find("ip") : nullptr;
+            const auto* port_v = params ? params->find("port") : nullptr;
+            const std::string ip = (ip_v && ip_v->is_string()) ? ip_v->as_string() : "";
+            const std::uint16_t port = (port_v && port_v->is_int() && port_v->as_int() > 0 && port_v->as_int() <= 65535)
+                ? static_cast<std::uint16_t>(port_v->as_int()) : 0u;
+            const lh_error_t rc = engine->ensure_control_runtime().probe_p2p(ip, port);
+            if (rc != LH_OK) {
+                reply = make_error_json(id_json, rc, error_message_for_code(rc));
+            } else {
+                reply = make_result_json(id_json, "{\"probed\":true}");
+            }
+        } else if (method == "host.start") {
+            const lh_error_t rc = engine->ensure_control_runtime().start_hosting();
+            if (rc != LH_OK) {
+                reply = make_error_json(id_json, rc, rc == LH_ERR_UNSUPPORTED_ROLE ? "ERR_UNSUPPORTED_ROLE" : error_message_for_code(rc));
+            } else {
+                reply = make_result_json(id_json, "{\"hosting\":true}");
+            }
+        } else if (method == "input.reset") {
+            (void)engine->ensure_control_runtime().reset_input_state();
+            reply = make_result_json(id_json, "{\"reset\":true}");
+        } else if (method == "input.key") {
+            const auto* hid_v = params ? params->find("hidUsage") : nullptr;
+            const auto* pressed_v = params ? params->find("pressed") : nullptr;
+            if (!hid_v || !hid_v->is_int() || hid_v->as_int() < 1 || hid_v->as_int() > 65535
+                || !pressed_v || !pressed_v->is_bool()) {
+                reply = make_error_json(id_json, LH_ERR_INVALID_ARG, "hidUsage (1..65535) and pressed required");
+            } else {
+                std::uint8_t mod_mask = 0u;
+                if (const auto* m_v = params->find("modifierMask"); m_v && m_v->is_int()) {
+                    if (m_v->as_int() < 0 || m_v->as_int() > 255) {
+                        reply = make_error_json(id_json, LH_ERR_INVALID_ARG, "modifierMask must be 0..255");
+                        goto send_reply;
+                    }
+                    mod_mask = static_cast<std::uint8_t>(m_v->as_int());
+                }
+                const lh_error_t rc = engine->ensure_control_runtime().send_key_event(
+                    static_cast<std::uint16_t>(hid_v->as_int()), pressed_v->as_bool(), mod_mask);
+                if (rc != LH_OK) {
+                    reply = make_error_json(id_json, rc, error_message_for_code(rc));
+                } else {
+                    reply = make_result_json(id_json, "{\"sent\":true}");
+                }
+            }
+        } else if (method == "input.ctrl_alt_del") {
+            const lh_error_t rc = engine->ensure_control_runtime().send_ctrl_alt_del();
+            if (rc != LH_OK) {
+                reply = make_error_json(id_json, rc, error_message_for_code(rc));
+            } else {
+                reply = make_result_json(id_json, "{\"sent\":true}");
+            }
+        } else if (method == "session.disconnect") {
+            (void)engine->ensure_control_runtime().disconnect_session();
+            reply = make_result_json(id_json, "{\"disconnected\":true}");
         } else {
             reply = make_error_json(id_json, LH_ERR_INVALID_ARG, "unknown method");
         }
 
+send_reply:
         std::string frame;
         append_ws_frame(frame, 0x1u, reply);
         queue_send(conn, frame);
@@ -1531,6 +1822,15 @@ lh_error_t IpcServer::start(const char* endpoint_file_utf8, std::uint16_t* out_p
                         timeout_ms = std::min(timeout_ms, std::max(1, rem));
                     }
                 }
+                if (conn.half_closed && !conn.closed) {
+                    if (now >= conn.close_deadline) {
+                        conn.closed = true;
+                    } else {
+                        const int rem = static_cast<int>(
+                            std::chrono::duration_cast<std::chrono::milliseconds>(conn.close_deadline - now).count());
+                        timeout_ms = std::min(timeout_ms, std::max(1, rem));
+                    }
+                }
             }
 
             impl_->connections.erase(
@@ -1551,7 +1851,7 @@ lh_error_t IpcServer::start(const char* endpoint_file_utf8, std::uint16_t* out_p
             pfds.push_back(WSAPOLLFD{impl_->wake_read, POLLRDNORM, 0});
             pfds.push_back(WSAPOLLFD{impl_->listen_sock, POLLRDNORM, 0});
             for (const auto& conn : impl_->connections) {
-                SHORT events = conn.close_after_write ? 0 : POLLRDNORM;
+                SHORT events = (!conn.close_after_write || conn.half_closed) ? POLLRDNORM : 0;
                 if (!conn.write_buf.empty()) events |= POLLWRNORM;
                 pfds.push_back(WSAPOLLFD{conn.sock, events, 0});
             }
@@ -1565,7 +1865,7 @@ lh_error_t IpcServer::start(const char* endpoint_file_utf8, std::uint16_t* out_p
             pfds.push_back(pollfd{impl_->wake_read, POLLIN, 0});
             pfds.push_back(pollfd{impl_->listen_sock, POLLIN, 0});
             for (const auto& conn : impl_->connections) {
-                short events = conn.close_after_write ? 0 : POLLIN;
+                short events = (!conn.close_after_write || conn.half_closed) ? POLLIN : 0;
                 if (!conn.write_buf.empty()) events |= POLLOUT;
                 pfds.push_back(pollfd{conn.sock, events, 0});
             }
@@ -1615,6 +1915,10 @@ lh_error_t IpcServer::start(const char* endpoint_file_utf8, std::uint16_t* out_p
                 auto& conn = impl_->connections[i];
                 const auto revents = pfds[2u + i].revents;
 
+                if ((revents & kReadMask) != 0 && conn.half_closed && !conn.closed) {
+                    impl_->drain_half_closed(conn);
+                    continue;
+                }
                 if ((revents & kReadMask) != 0 && !conn.closed && !conn.close_after_write) {
                     char chunk[4096];
                     bool peer_eof = false;

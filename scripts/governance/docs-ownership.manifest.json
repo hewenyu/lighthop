@@ -1,0 +1,88 @@
+{
+  "version": 1,
+  "roles": {
+    "doc-steward": ["AGENTS.md", "docs/AGENTS.md", ".agents/notes/README.md"]
+  },
+  "owners": [
+    {
+      "id": "wire-protocol",
+      "paths": ["protocol/**", "internal/wire/**"],
+      "docs": ["protocol/README.md", "docs/architecture.md"],
+      "read": [
+        ".agents/notes/implemented/architecture/2026-12-23-fixed-32b-outer-wire-header-and-stun-demux.md"
+      ]
+    },
+    {
+      "id": "control-server",
+      "paths": [
+        "cmd/lighthop-server/**",
+        "internal/server/**",
+        "internal/ticket/**",
+        "internal/ws/**"
+      ],
+      "docs": [
+        "internal/server/README.md",
+        "docs/cookbook/deploy-server.md",
+        "docs/architecture.md"
+      ],
+      "read": [
+        ".agents/notes/implemented/architecture/2026-12-23-decoupled-control-plane-and-blind-e2ee-relay.md",
+        ".agents/notes/implemented/architecture/2026-12-23-dual-driver-storage-argon2id-auth-and-instant-revocation.md"
+      ]
+    },
+    {
+      "id": "blind-relay",
+      "paths": ["cmd/lighthop-relay/**", "internal/relay/**"],
+      "docs": [
+        "internal/relay/README.md",
+        "docs/cookbook/deploy-relay.md",
+        "docs/architecture.md"
+      ],
+      "read": [
+        ".agents/notes/implemented/architecture/2026-12-23-decoupled-control-plane-and-blind-e2ee-relay.md"
+      ]
+    },
+    {
+      "id": "cpp-core",
+      "paths": ["core/**"],
+      "docs": [
+        "core/README.md",
+        "docs/cookbook/desktop-unattended.md",
+        "docs/architecture.md"
+      ],
+      "read": [
+        ".agents/notes/implemented/architecture/2026-12-23-loopback-websocket-ipc-and-callback-drain-barrier.md",
+        ".agents/notes/implemented/architecture/2026-12-25-priority-mux-av-sync-and-anti-stuck-input.md",
+        ".agents/notes/implemented/architecture/2026-12-25-desktop-native-host-and-unattended-privilege-split.md"
+      ]
+    },
+    {
+      "id": "nsh-app",
+      "paths": ["app/**"],
+      "docs": ["app/README.md", "docs/architecture.md"],
+      "read": [
+        ".agents/notes/implemented/architecture/2026-12-23-pure-tsx-nsh-and-cpp-core-boundary.md"
+      ]
+    },
+    {
+      "id": "mobile-hosts",
+      "paths": [
+        "mobile/**",
+        "scripts/build-mobile-*.sh",
+        "scripts/verify-mobile-isolation.mjs"
+      ],
+      "docs": ["mobile/README.md", "docs/development.md", "docs/architecture.md"],
+      "read": [
+        ".agents/notes/implemented/architecture/2026-12-25-mobile-controller-only-embed-hosts.md"
+      ]
+    },
+    {
+      "id": "governance-and-ci",
+      "paths": ["scripts/**", ".github/**", "AGENTS.md", "CLAUDE.md", "docs/**"],
+      "docs": ["AGENTS.md", "docs/AGENTS.md", "docs/development.md", "README.md"],
+      "read": [
+        ".agents/notes/implemented/process/2026-12-23-mechanical-boundary-license-gates-and-multi-os-ci.md"
+      ]
+    }
+  ]
+}

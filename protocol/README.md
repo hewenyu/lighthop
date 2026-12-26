@@ -1,6 +1,6 @@
 # protocol — 外层盲路由线协议（Wire v1）
 
-本目录定义 Lighthop 的外层盲路由帧格式与同端口 STUN 分流规则。一份 UDP 数据报或一条 WSS 二进制消息恰承载一帧，整帧上限 **1200 字节**。Go `internal/wire` 与 C++ `lighthop::wire` 共用 [wire-v1-vectors.json](wire-v1-vectors.json) 校验契约；设计取舍见[决策笔记](../.agents/notes/proposed/architecture/2026-12-23-fixed-32b-outer-wire-header-and-stun-demux.md)。
+本目录定义 Lighthop 的外层盲路由帧格式与同端口 STUN 分流规则。一份 UDP 数据报或一条 WSS 二进制消息恰承载一帧，整帧上限 **1200 字节**。Go `internal/wire` 与 C++ `lighthop::wire` 共用 [wire-v1-vectors.json](wire-v1-vectors.json) 校验契约；设计取舍见[决策笔记](../.agents/notes/implemented/architecture/2026-12-23-fixed-32b-outer-wire-header-and-stun-demux.md)。
 
 ## 固定 32 字节大端头部
 

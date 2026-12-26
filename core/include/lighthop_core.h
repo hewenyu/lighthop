@@ -26,13 +26,32 @@ typedef int32_t lh_error_t;
 #define LH_ERR_IO ((lh_error_t)-9)
 #define LH_ERR_CRYPTO ((lh_error_t)-10)
 #define LH_ERR_CODEC ((lh_error_t)-11)
+#define LH_ERR_PEER_KEY_MISMATCH ((lh_error_t)-12)
+#define LH_ERR_REPLAY_DETECTED ((lh_error_t)-13)
+#define LH_ERR_HANDSHAKE_FAILED ((lh_error_t)-14)
+#define LH_ERR_HOST_BUSY ((lh_error_t)-15)
+#define LH_ERR_PERMISSION_DENIED ((lh_error_t)-16)
+#define LH_ERR_UNSUPPORTED_ROLE ((lh_error_t)-17)
+#define LH_ERR_TIMEOUT ((lh_error_t)-18)
+#define LH_ERR_CLIPBOARD_REJECTED ((lh_error_t)-19)
 
 #define LH_SESSION_STOPPED 0u
 #define LH_SESSION_STARTING 1u
 #define LH_SESSION_RUNNING 2u
 #define LH_SESSION_STOPPING 3u
 
+#define LH_ROLE_CONTROLLER 1u
+#define LH_ROLE_HOST 2u
+
+#define LH_PROFILE_OFFICE 1u
+#define LH_PROFILE_GAMING 2u
+
 #define LH_EVENT_SESSION_STATE 1u
+#define LH_EVENT_AUTH_REVOKED 2u
+#define LH_EVENT_TOFU_MISMATCH 3u
+#define LH_EVENT_PATH_CHANGED 4u
+#define LH_EVENT_CLIPBOARD_REJECTED 5u
+#define LH_EVENT_INPUT_RESET 6u
 
 typedef struct lh_engine_config {
     uint32_t struct_size;

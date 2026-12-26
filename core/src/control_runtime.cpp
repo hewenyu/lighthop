@@ -1,0 +1,1210 @@
+#include "control_runtime.hpp"
+
+#include "ipc_json.hpp"
+#include "lighthop/crypto.hpp"
+#include "lighthop/input_ledger.hpp"
+#include "lighthop/platform.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <cstdlib>
+#include <filesystem>
+#include <set>
+
+namespace lighthop {
+
+namespace {
+
+constexpr std::string_view kDeviceIdKey = "device.local_id";
+constexpr std::string_view kRelayPolicyKey = "control.relay_policy";
+constexpr std::string_view kDeviceSlot = "device.identity";
+
+std::string extract_str(const ipc_json::Value* obj, std::string_view key) {
+    if (obj == nullptr) return {};
+    const auto* v = obj->find(key);
+    return (v != nullptr && v->is_string()) ? v->as_string() : std::string{};
+}
+
+std::uint16_t extract_u16(const ipc_json::Value* obj, std::string_view key) {
+    if (obj == nullptr) return 0u;
+    const auto* v = obj->find(key);
+    if (v == nullptr || !v->is_int()) return 0u;
+    const auto n = v->as_int();
+    if (n <= 0 || n > 65535) return 0u;
+    return static_cast<std::uint16_t>(n);
+}
+
+bool parse_host_port(const std::string& addr, std::string& out_host, std::uint16_t& out_port) {
+    const auto colon = addr.rfind(':');
+    if (colon == std::string::npos || colon == 0u || colon + 1u >= addr.size()) return false;
+    out_host = addr.substr(0u, colon);
+    if (out_host.size() >= 2u && out_host.front() == '[' && out_host.back() == ']') {
+        out_host = out_host.substr(1u, out_host.size() - 2u);
+    }
+    const int p = std::atoi(addr.substr(colon + 1u).c_str());
+    if (p <= 0 || p > 65535) return false;
+    out_port = static_cast<std::uint16_t>(p);
+    return true;
+}
+
+std::string read_env(const char* name) {
+#ifdef _MSC_VER
+    char* val = nullptr;
+    std::size_t len = 0;
+    if (_dupenv_s(&val, &len, name) == 0 && val != nullptr) {
+        std::string out(val);
+        std::free(val);
+        return out;
+    }
+    return {};
+#else
+    if (const char* v = std::getenv(name); v != nullptr && v[0] != '\0') {
+        return std::string(v);
+    }
+    return {};
+#endif
+}
+
+std::string default_device_name() {
+    if (std::string h = read_env("HOSTNAME"); !h.empty()) return h;
+    if (std::string c = read_env("COMPUTERNAME"); !c.empty()) return c;
+    return "Lighthop Device";
+}
+
+bool is_valid_relay_policy(std::string_view policy) noexcept {
+    return policy == "p2p_only" || policy == "public_fallback" || policy == "private_relay";
+}
+
+struct NetCandidate {
+    std::string ip;
+    std::uint16_t port = 0;
+};
+
+bool is_loopback_ip(std::string_view ip) noexcept {
+    return ip == "127.0.0.1" || ip == "::1" || ip.rfind("127.", 0) == 0;
+}
+
+std::vector<NetCandidate> gather_p2p_candidates(
+    transport::TransportSession& session,
+    bool relay_udp_configured,
+    bool disable_p2p,
+    std::uint16_t override_port
+) {
+    std::vector<NetCandidate> out;
+    if (disable_p2p) return out;
+    const std::uint16_t effective_port = (override_port > 0u) ? override_port : session.local_udp_port();
+    if (effective_port == 0u) return out;
+    if (override_port > 0u) {
+        out.push_back({"127.0.0.1", override_port});
+        return out;
+    }
+
+    std::set<std::pair<std::string, std::uint16_t>> seen;
+    auto push_unique = [&](const std::string& ip, std::uint16_t port) {
+        if (ip.empty() || port == 0u) return;
+        if (seen.emplace(ip, port).second) {
+            out.push_back({ip, port});
+        }
+    };
+
+    std::vector<NetCandidate> non_loopback;
+    if (relay_udp_configured) {
+        stun::Endpoint mapped{};
+        if (session.discover_stun_endpoint(mapped, 250) == LH_OK && !mapped.ip.empty() && mapped.port > 0u) {
+            if (!is_loopback_ip(mapped.ip)) non_loopback.push_back({mapped.ip, mapped.port});
+        }
+    }
+    const auto locals = stun::enumerate_local_candidates(effective_port);
+    for (const auto& ep : locals) {
+        if (!ep.ip.empty() && ep.port > 0u && !is_loopback_ip(ep.ip)) {
+            non_loopback.push_back({ep.ip, ep.port});
+        }
+    }
+    for (const auto& c : non_loopback) {
+        push_unique(c.ip, c.port);
+    }
+    push_unique("127.0.0.1", effective_port);
+    return out;
+}
+
+std::string candidates_to_json_array(const std::vector<NetCandidate>& cands) {
+    std::string arr = "[";
+    for (std::size_t i = 0; i < cands.size(); ++i) {
+        if (i > 0u) arr.push_back(',');
+        arr += "{\"ip\":" + ipc_json::escape_string(cands[i].ip)
+            + ",\"port\":" + std::to_string(cands[i].port) + "}";
+    }
+    arr.push_back(']');
+    return arr;
+}
+
+bool pick_peer_candidate(const ipc_json::Value& doc, std::string& out_ip, std::uint16_t& out_port) {
+    out_ip = extract_str(&doc, "udp_ip");
+    if (out_ip.empty()) out_ip = extract_str(&doc, "ip");
+    out_port = extract_u16(&doc, "udp_port");
+    if (out_port == 0u) out_port = extract_u16(&doc, "port");
+    if (!out_ip.empty() && out_port > 0u) return true;
+
+    const auto* arr = doc.find("candidates");
+    if (arr != nullptr && arr->is_array()) {
+        for (const auto& item : arr->as_array().items) {
+            if (!item.is_object()) continue;
+            const std::string ip = extract_str(&item, "ip");
+            const std::uint16_t port = extract_u16(&item, "port");
+            if (!ip.empty() && port > 0u) {
+                out_ip = ip;
+                out_port = port;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+}
+
+std::string ControlRuntime::resolve_default_state_dir() {
+    if (std::string env = read_env("LIGHTHOP_STATE_DIR"); !env.empty()) {
+        return env;
+    }
+#ifdef _WIN32
+    if (std::string appdata = read_env("LOCALAPPDATA"); !appdata.empty()) {
+        return (std::filesystem::path(appdata) / "Lighthop").string();
+    }
+#elif defined(__APPLE__)
+    if (std::string home = read_env("HOME"); !home.empty()) {
+        return (std::filesystem::path(home) / "Library" / "Application Support" / "Lighthop").string();
+    }
+#else
+    if (std::string xdg = read_env("XDG_STATE_HOME"); !xdg.empty()) {
+        return (std::filesystem::path(xdg) / "lighthop").string();
+    }
+    if (std::string home = read_env("HOME"); !home.empty()) {
+        return (std::filesystem::path(home) / ".local" / "state" / "lighthop").string();
+    }
+#endif
+    return (std::filesystem::temp_directory_path() / ("lighthop-state-" + crypto::random_hex(4))).string();
+}
+
+std::string ControlRuntime::platform_name() {
+#ifdef _WIN32
+    return "windows";
+#elif defined(__APPLE__)
+#if defined(LH_CONTROLLER_ONLY) && LH_CONTROLLER_ONLY
+    return "ios";
+#else
+    return "macos";
+#endif
+#elif defined(__ANDROID__)
+    return "android";
+#else
+    return "linux";
+#endif
+}
+
+ControlRuntime::ControlRuntime(std::function<void(std::string)> broadcast_fn)
+    : broadcast_fn_(std::move(broadcast_fn)),
+      state_dir_(resolve_default_state_dir()),
+      device_name_(default_device_name()) {
+#if defined(LH_CONTROLLER_ONLY) && LH_CONTROLLER_ONLY
+    can_host_ = false;
+#endif
+}
+
+ControlRuntime::~ControlRuntime() {
+    stop_active_session(false);
+    std::shared_ptr<control::ControlClient> c;
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        c = std::move(client_);
+    }
+    if (c) c->stop_presence_ws();
+    std::unique_lock<std::mutex> lock(offers_mu_);
+    offers_cv_.wait(lock, [this]() { return inflight_offers_ == 0; });
+}
+
+std::string ControlRuntime::next_seq() {
+    return std::to_string(seq_.fetch_add(1u, std::memory_order_relaxed) + 1u);
+}
+
+void ControlRuntime::broadcast_event(std::string_view event_name, const std::string& fields_json) {
+    if (!broadcast_fn_) return;
+    std::string msg = "{\"v\":1,\"event\":" + ipc_json::escape_string(event_name)
+        + ",\"seq\":" + ipc_json::escape_string(next_seq());
+    if (!fields_json.empty()) {
+        msg.push_back(',');
+        msg.append(fields_json);
+    }
+    msg.push_back('}');
+    broadcast_fn_(std::move(msg));
+}
+
+void ControlRuntime::broadcast_metrics_snapshot(const SessionMetrics& m) {
+    const std::string fields = "\"active\":" + std::string(m.active ? "true" : "false")
+        + ",\"role\":" + ipc_json::escape_string(m.role)
+        + ",\"peerDeviceId\":" + ipc_json::escape_string(m.peer_device_id)
+        + ",\"path\":" + ipc_json::escape_string(m.path)
+        + ",\"rttMs\":" + std::to_string(m.rtt_ms)
+        + ",\"fps\":" + std::to_string(m.fps)
+        + ",\"bitrateKbps\":" + std::to_string(m.bitrate_kbps)
+        + ",\"profile\":" + ipc_json::escape_string(m.profile)
+        + ",\"relativeMouse\":" + std::string(m.relative_mouse ? "true" : "false")
+        + ",\"muted\":" + std::string(m.muted ? "true" : "false");
+    broadcast_event("session.metrics", fields);
+}
+
+void ControlRuntime::ensure_keystore_and_identity_locked() {
+    if (!keystore_) {
+        std::error_code ec;
+        std::filesystem::create_directories(state_dir_, ec);
+#if defined(__APPLE__)
+        const bool use_keychain = (read_env("LIGHTHOP_DISABLE_OS_KEYCHAIN") != "1");
+#else
+        const bool use_keychain = false;
+#endif
+        keystore_ = std::make_unique<crypto::SealedFileKeyStore>(state_dir_, use_keychain);
+    }
+    if (!identity_loaded_) {
+        if (keystore_->load_or_create_device_identity(kDeviceSlot, identity_) == LH_OK) {
+            identity_loaded_ = true;
+        }
+        std::vector<std::uint8_t> raw_id;
+        bool found = false;
+        if (keystore_->load_secret_blob(kDeviceIdKey, raw_id, found) == LH_OK && found && !raw_id.empty()) {
+            device_id_.assign(raw_id.begin(), raw_id.end());
+        } else {
+            device_id_ = "dev-" + crypto::random_hex(6);
+            (void)keystore_->save_secret_blob(
+                kDeviceIdKey,
+                std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(device_id_.data()), device_id_.size()));
+        }
+        std::vector<std::uint8_t> raw_pol;
+        found = false;
+        if (keystore_->load_secret_blob(kRelayPolicyKey, raw_pol, found) == LH_OK && found && !raw_pol.empty()) {
+            const std::string p(raw_pol.begin(), raw_pol.end());
+            if (is_valid_relay_policy(p)) relay_policy_ = p;
+        }
+    }
+    if (!client_) {
+        client_ = std::make_shared<control::ControlClient>(*keystore_);
+        setup_signal_handlers();
+    }
+}
+
+void ControlRuntime::setup_signal_handlers() {
+    client_->set_on_signal([this](const control::SignalEvent& ev) {
+        handle_signal_event(ev);
+    });
+    client_->set_on_revoked([this](const std::string& reason) {
+        stop_active_session(false);
+        broadcast_event("auth.revoked", "\"reason\":" + ipc_json::escape_string(reason));
+    });
+}
+
+lh_error_t ControlRuntime::configure_server(const ControlRuntimeConfig& cfg, RuntimeStatus& out_status) {
+    out_status = {};
+    net::TlsOptions tls{};
+    tls.allow_insecure_http = cfg.allow_insecure_http;
+    tls.ca_cert_pem = cfg.ca_cert_pem;
+    net::ParsedUrl parsed{};
+    if (!net::parse_url(cfg.server_url, parsed)) return LH_ERR_INVALID_ARG;
+    if (parsed.scheme != "https" && !(parsed.scheme == "http" && cfg.allow_insecure_http)) {
+        return LH_ERR_AUTH_FAILED;
+    }
+
+    std::shared_ptr<control::ControlClient> old_client;
+    bool state_dir_changed = false;
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (!cfg.state_dir.empty() && cfg.state_dir != state_dir_) {
+            old_client = std::move(client_);
+            state_dir_changed = true;
+        }
+    }
+    if (state_dir_changed) {
+        if (old_client) old_client->stop_presence_ws();
+        std::unique_lock<std::mutex> olock(offers_mu_);
+        offers_cv_.wait(olock, [this]() { return inflight_offers_ == 0; });
+    }
+
+    std::lock_guard<std::mutex> lock(mu_);
+    if (state_dir_changed) {
+        client_.reset();
+        keystore_.reset();
+        identity_loaded_ = false;
+        device_id_.clear();
+        state_dir_ = cfg.state_dir;
+    }
+    if (!cfg.device_name.empty()) device_name_ = cfg.device_name;
+#if defined(LH_CONTROLLER_ONLY) && LH_CONTROLLER_ONLY
+    can_host_ = false;
+#else
+    can_host_ = cfg.can_host;
+#endif
+    ensure_keystore_and_identity_locked();
+    const lh_error_t rc = client_->configure_server(cfg.server_url, tls);
+    if (rc != LH_OK) return rc;
+    server_url_ = client_->server_url();
+    tls_ = tls;
+
+    out_status.configured = true;
+    out_status.logged_in = client_->is_logged_in();
+    out_status.insecure_http = (parsed.scheme == "http");
+    out_status.server_url = server_url_;
+    out_status.user_id = client_->current_user_id();
+    out_status.username = client_->current_username();
+    out_status.device_id = device_id_;
+    out_status.device_name = device_name_;
+    out_status.can_host = can_host_;
+    out_status.relay_policy = relay_policy_;
+    return LH_OK;
+}
+
+lh_error_t ControlRuntime::auth_register(std::string_view username, std::string_view password, RuntimeStatus& out_status) {
+    std::string url;
+    net::TlsOptions tls;
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        ensure_keystore_and_identity_locked();
+        if (server_url_.empty()) return LH_ERR_INVALID_STATE;
+        url = server_url_ + "/api/v1/auth/register";
+        tls = tls_;
+    }
+    auto http = net::create_default_http_client();
+    std::string body = "{\"username\":" + ipc_json::escape_string(username)
+        + ",\"password\":" + ipc_json::escape_string(password) + "}";
+    net::HttpResponse resp{};
+    const lh_error_t rc = http->request("POST", url, {{"Content-Type", "application/json"}}, body, tls, resp);
+    crypto::secure_zero(body);
+    if (rc != LH_OK) return rc;
+    if (resp.status == 409) return LH_ERR_INVALID_STATE;
+    if (resp.status != 200 && resp.status != 201) return LH_ERR_AUTH_FAILED;
+    return auth_login(username, password, out_status);
+}
+
+lh_error_t ControlRuntime::auth_login(std::string_view username, std::string_view password, RuntimeStatus& out_status) {
+    out_status = {};
+    std::shared_ptr<control::ControlClient> c;
+    std::string dev_id;
+    std::string dev_name;
+    bool can_host = false;
+    crypto::Ed25519KeyPair id_copy;
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        ensure_keystore_and_identity_locked();
+        if (server_url_.empty() || !client_ || !identity_loaded_) return LH_ERR_INVALID_STATE;
+        c = client_;
+        dev_id = device_id_;
+        dev_name = device_name_;
+        can_host = can_host_;
+        id_copy = identity_;
+    }
+    lh_error_t rc = c->login(username, password);
+    if (rc != LH_OK) return rc;
+    rc = c->register_device(dev_id, dev_name, platform_name(), can_host, id_copy);
+    if (rc != LH_OK) return rc;
+    rc = c->start_presence_ws(dev_id, id_copy);
+    if (rc != LH_OK) return rc;
+    return auth_status(out_status);
+}
+
+lh_error_t ControlRuntime::auth_status(RuntimeStatus& out_status) {
+    out_status = {};
+    std::lock_guard<std::mutex> lock(mu_);
+    ensure_keystore_and_identity_locked();
+    if (client_ && !client_->is_logged_in() && !server_url_.empty()) {
+        if (client_->restore_session() == LH_OK && identity_loaded_) {
+            (void)client_->register_device(device_id_, device_name_, platform_name(), can_host_, identity_);
+            (void)client_->start_presence_ws(device_id_, identity_);
+        }
+    }
+    net::ParsedUrl parsed{};
+    const bool has_url = !server_url_.empty() && net::parse_url(server_url_, parsed);
+    out_status.configured = has_url;
+    out_status.insecure_http = has_url && (parsed.scheme == "http");
+    out_status.server_url = server_url_;
+    out_status.logged_in = client_ && client_->is_logged_in();
+    out_status.user_id = client_ ? client_->current_user_id() : std::string{};
+    out_status.username = client_ ? client_->current_username() : std::string{};
+    out_status.device_id = device_id_;
+    out_status.device_name = device_name_;
+    out_status.can_host = can_host_;
+    out_status.relay_policy = relay_policy_;
+    return LH_OK;
+}
+
+lh_error_t ControlRuntime::auth_logout() {
+    stop_active_session(true);
+    std::lock_guard<std::mutex> lock(mu_);
+    if (client_) (void)client_->logout();
+    return LH_OK;
+}
+
+lh_error_t ControlRuntime::list_devices(std::string& out_local_device_id, std::vector<control::DeviceInfo>& out_devices) {
+    std::shared_ptr<control::ControlClient> c;
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        ensure_keystore_and_identity_locked();
+        if (!client_ || !client_->is_logged_in()) return LH_ERR_AUTH_FAILED;
+        c = client_;
+        out_local_device_id = device_id_;
+    }
+    return c->list_devices(out_devices);
+}
+
+std::string ControlRuntime::get_relay_policy() const {
+    std::lock_guard<std::mutex> lock(mu_);
+    return relay_policy_;
+}
+
+lh_error_t ControlRuntime::set_relay_policy(std::string_view policy) {
+    if (!is_valid_relay_policy(policy)) return LH_ERR_INVALID_ARG;
+    std::lock_guard<std::mutex> lock(mu_);
+    ensure_keystore_and_identity_locked();
+    relay_policy_.assign(policy);
+    return keystore_->save_secret_blob(
+        kRelayPolicyKey,
+        std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(relay_policy_.data()), relay_policy_.size()));
+}
+
+void ControlRuntime::handle_signal_event(const control::SignalEvent& ev) {
+    if (ev.type == "presence.update" || ev.type == "presence.updated") {
+        broadcast_event("presence.updated",
+            "\"deviceId\":" + ipc_json::escape_string(ev.device_id)
+            + ",\"online\":" + (ev.online ? "true" : "false")
+            + ",\"busy\":" + (ev.busy ? "true" : "false"));
+        return;
+    }
+    if (ev.type == "signal.connect") {
+        {
+            std::lock_guard<std::mutex> lock(offers_mu_);
+            ++inflight_offers_;
+        }
+        std::thread([this, ev]() {
+            handle_incoming_offer(ev);
+            {
+                std::lock_guard<std::mutex> lock(offers_mu_);
+                --inflight_offers_;
+            }
+            offers_cv_.notify_all();
+        }).detach();
+        return;
+    }
+    if (ev.type == "signal.accept" || ev.type == "signal.reject" || ev.type == "signal.error") {
+        std::lock_guard<std::mutex> lock(sig_mu_);
+        if (ev.type == "signal.accept") {
+            pending_answer_.ready = true;
+            pending_answer_.session_id = ev.session_id;
+            pending_answer_.peer_device_id = ev.from_device_id;
+            pending_answer_.peer_pubkey_hex = ev.from_pubkey_hex;
+            pending_answer_.payload = ev.payload;
+            pending_answer_.error_code.clear();
+        } else {
+            pending_answer_.ready = true;
+            pending_answer_.session_id = ev.session_id;
+            pending_answer_.error_code = ev.code.empty() ? "ERR_REJECTED" : ev.code;
+            pending_answer_.error_message = ev.message;
+        }
+        sig_cv_.notify_all();
+        return;
+    }
+    if (ev.type == "signal.candidate") {
+        const auto doc = ipc_json::parse(ev.payload);
+        if (!doc.has_value() || !doc->is_object()) return;
+        std::string cand_ip;
+        std::uint16_t cand_port = 0;
+        if (!pick_peer_candidate(*doc, cand_ip, cand_port)) return;
+        std::shared_ptr<transport::TransportSession> t;
+        {
+            std::lock_guard<std::mutex> lock(session_mu_);
+            if (!active_session_id_hex_.empty() && ev.session_id == active_session_id_hex_) {
+                t = active_transport_;
+            }
+        }
+        if (t && t->active_path() != transport::PathKind::P2P) {
+            t->set_p2p_peer(cand_ip, cand_port);
+            (void)t->send_path_challenge(transport::PathKind::P2P);
+        }
+        return;
+    }
+    if (ev.type == "signal.bye") {
+        bool should_stop = false;
+        {
+            std::lock_guard<std::mutex> lock(session_mu_);
+            if (!active_session_id_hex_.empty() && ev.session_id == active_session_id_hex_) {
+                should_stop = true;
+            } else if (!ev.session_id.empty()) {
+                if (early_bye_sids_.size() >= 64u) early_bye_sids_.erase(early_bye_sids_.begin());
+                early_bye_sids_.push_back(ev.session_id);
+            }
+        }
+        if (should_stop) {
+            stop_active_session(false);
+        }
+    }
+}
+
+void ControlRuntime::handle_incoming_offer(const control::SignalEvent& ev) {
+#if defined(LH_CONTROLLER_ONLY) && LH_CONTROLLER_ONLY
+    (void)ev;
+    return;
+#else
+    std::string uid, server_url, local_dev_id;
+    bool can_host = false;
+    crypto::Ed25519KeyPair id_copy;
+    std::shared_ptr<control::ControlClient> c;
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (!client_ || !client_->is_logged_in() || !can_host_) return;
+        uid = client_->current_user_id();
+        server_url = server_url_;
+        local_dev_id = device_id_;
+        can_host = can_host_;
+        id_copy = identity_;
+        c = client_;
+    }
+    if (!can_host) return;
+
+    {
+        std::lock_guard<std::mutex> lock(session_mu_);
+        if (active_transport_) {
+            const std::string rej = "{\"type\":\"signal.reject\",\"session_id\":" + ipc_json::escape_string(ev.session_id)
+                + ",\"target_device_id\":" + ipc_json::escape_string(ev.from_device_id)
+                + ",\"code\":\"ERR_HOST_BUSY\",\"message\":\"host busy\"}";
+            (void)c->send_signal_json(rej);
+            return;
+        }
+    }
+
+    const auto offer_doc = ipc_json::parse(ev.payload);
+    if (!offer_doc.has_value() || !offer_doc->is_object()) return;
+    std::string ctrl_ip;
+    std::uint16_t ctrl_port = 0;
+    (void)pick_peer_candidate(*offer_doc, ctrl_ip, ctrl_port);
+    const std::string profile = extract_str(&(*offer_doc), "profile");
+    const std::string relay_udp_addr = extract_str(&(*offer_doc), "relay_udp_addr");
+    const std::string relay_wss_url = extract_str(&(*offer_doc), "relay_wss_url");
+    const std::string relay_mode = extract_str(&(*offer_doc), "relay_mode");
+    const std::string relay_id = extract_str(&(*offer_doc), "relay_id");
+
+    std::vector<std::uint8_t> sid_vec;
+    std::vector<std::uint8_t> ctrl_pk_vec;
+    if (!crypto::hex_to_bytes(ev.session_id, sid_vec) || sid_vec.size() != 16u) return;
+    if (!crypto::hex_to_bytes(ev.from_pubkey_hex, ctrl_pk_vec) || ctrl_pk_vec.size() != crypto::kEd25519PublicKeyBytes) return;
+
+    std::array<std::uint8_t, 16> sid{};
+    std::array<std::uint8_t, crypto::kEd25519PublicKeyBytes> ctrl_pk{};
+    std::copy(sid_vec.begin(), sid_vec.end(), sid.begin());
+    std::copy(ctrl_pk_vec.begin(), ctrl_pk_vec.end(), ctrl_pk.begin());
+
+    e2ee::SessionContext sctx{sid, uid, ev.from_device_id, local_dev_id, server_url};
+    e2ee::HostSessionAuthorizer authorizer;
+    authorizer.preauthorize(sctx, ctrl_pk);
+
+    transport::TransportConfig tcfg{};
+    tcfg.role = e2ee::Role::Host;
+    tcfg.ping_interval = std::chrono::milliseconds(100);
+    tcfg.path_timeout = std::chrono::milliseconds(400);
+    std::string host_ticket;
+    if (!relay_udp_addr.empty() || !relay_wss_url.empty()) {
+        std::string rhost;
+        std::uint16_t rport = 0;
+        (void)parse_host_port(relay_udp_addr, rhost, rport);
+        const bool is_priv = (relay_mode == "private");
+        if (is_priv && !relay_id.empty()) {
+            control::RelayTicket tk{};
+            if (c->issue_relay_ticket(relay_id, ev.session_id, local_dev_id, ev.from_device_id, "host", tk) == LH_OK) {
+                host_ticket = tk.ticket;
+            }
+        }
+        net::TlsOptions wtls{};
+        wtls.allow_insecure_http = (relay_wss_url.rfind("ws://", 0) == 0);
+        tcfg.relay = {true, is_priv, rhost, rport, relay_wss_url, wtls, host_ticket, {}};
+    }
+
+    auto host_t = std::make_shared<transport::TransportSession>(
+        tcfg, std::make_unique<e2ee::E2eeSession>(e2ee::Role::Host, sctx, id_copy));
+    if (host_t->open_udp() != LH_OK) return;
+    const bool relay_udp_cfg = tcfg.relay.enabled && !tcfg.relay.udp_host.empty() && tcfg.relay.udp_port > 0u;
+    bool udp_relay_ok = false;
+    if (relay_udp_cfg) {
+        udp_relay_ok = (host_t->prewarm_udp_relay() == LH_OK);
+    }
+    if (tcfg.relay.enabled && !udp_relay_ok && !tcfg.relay.wss_url.empty()) {
+        (void)host_t->prewarm_wss_relay();
+    }
+    if (!ctrl_ip.empty() && ctrl_port > 0u) {
+        host_t->set_p2p_peer(ctrl_ip, ctrl_port);
+    }
+
+    const auto cands = gather_p2p_candidates(*host_t, relay_udp_cfg, false, 0u);
+    const std::string primary_ip = cands.empty() ? "127.0.0.1" : cands.front().ip;
+    const std::uint16_t primary_port = cands.empty() ? host_t->local_udp_port() : cands.front().port;
+    const std::string ans_payload = "{\"udp_ip\":" + ipc_json::escape_string(primary_ip)
+        + ",\"udp_port\":" + std::to_string(primary_port)
+        + ",\"candidates\":" + candidates_to_json_array(cands) + "}";
+    const std::string accept_msg = "{\"type\":\"signal.accept\",\"session_id\":" + ipc_json::escape_string(ev.session_id)
+        + ",\"target_device_id\":" + ipc_json::escape_string(ev.from_device_id)
+        + ",\"payload\":" + ipc_json::escape_string(ans_payload) + "}";
+    if (c->send_signal_json(accept_msg) != LH_OK) return;
+
+    if (host_t->perform_handshake_host(authorizer, 3500) != LH_OK) {
+        host_t->close();
+        return;
+    }
+
+    const std::uint64_t gen = session_gen_.fetch_add(1u) + 1u;
+    bool cancelled = false;
+    SessionMetrics inactive_snap{};
+    {
+        std::lock_guard<std::mutex> lock(session_mu_);
+        auto it = std::find(early_bye_sids_.begin(), early_bye_sids_.end(), ev.session_id);
+        if (it != early_bye_sids_.end()) {
+            early_bye_sids_.erase(it);
+            cancelled = true;
+            inactive_snap = metrics_;
+            inactive_snap.active = false;
+        } else {
+            active_session_id_hex_ = ev.session_id;
+            metrics_.active = true;
+            metrics_.role = "host";
+            metrics_.peer_device_id = ev.from_device_id;
+            metrics_.path = transport::path_kind_name(host_t->active_path());
+            metrics_.profile = (profile == "gaming") ? "gaming" : "office";
+            metrics_.fps = (metrics_.profile == "gaming") ? 60u : 15u;
+            metrics_.bitrate_kbps = (metrics_.profile == "gaming") ? 8000u : 4000u;
+        }
+    }
+    if (cancelled) {
+        host_t->close();
+        broadcast_metrics_snapshot(inactive_snap);
+        return;
+    }
+    start_session_pump(host_t, "host", ev.from_device_id, gen);
+#endif
+}
+
+void ControlRuntime::start_session_pump(
+    std::shared_ptr<transport::TransportSession> session,
+    std::string role,
+    std::string peer_device_id,
+    std::uint64_t generation
+) {
+    const bool is_host = (role == "host");
+    {
+        std::lock_guard<std::mutex> lock(session_mu_);
+        if (pump_thread_.joinable()) {
+            pump_stop_.store(true);
+            pump_thread_.join();
+        }
+        pump_stop_.store(false);
+        active_transport_ = session;
+        metrics_.active = true;
+        metrics_.role = std::move(role);
+        metrics_.peer_device_id = std::move(peer_device_id);
+        metrics_.path = transport::path_kind_name(session->active_path());
+        broadcast_metrics_snapshot(metrics_);
+    }
+
+    pump_thread_ = std::thread([this, session, generation, is_host]() {
+#if !defined(LH_CONTROLLER_ONLY) || !LH_CONTROLLER_ONLY
+        struct HostInputSink final : input::IInputSink {
+            std::unique_ptr<platform::IInputInjector> injector;
+            void on_key(std::uint16_t hid_usage, bool pressed) override {
+                if (injector) (void)injector->inject_key(hid_usage, pressed);
+            }
+            void on_mouse_button(std::uint8_t button_bit, bool pressed) override {
+                if (injector) (void)injector->inject_mouse_button(button_bit, pressed);
+            }
+        } sink;
+        if (is_host) {
+            sink.injector = platform::create_platform_input_injector();
+        }
+        input::AntiStuckKeyLedger ledger;
+#else
+        (void)is_host;
+#endif
+        auto last_emit = std::chrono::steady_clock::now();
+        while (!pump_stop_.load() && session_gen_.load() == generation) {
+            (void)session->poll_once([&](const e2ee::DecryptedFrame& f, transport::PathKind) {
+                if (f.inner_type == e2ee::kInnerInputReset) {
+#if !defined(LH_CONTROLLER_ONLY) || !LH_CONTROLLER_ONLY
+                    if (is_host) ledger.on_input_reset(sink);
+#endif
+                    broadcast_event("session.input_reset", "\"reason\":\"peer_reset\"");
+                    return;
+                }
+                if (f.inner_type == e2ee::kInnerKeyEvent) {
+#if !defined(LH_CONTROLLER_ONLY) || !LH_CONTROLLER_ONLY
+                    if (is_host) {
+                        input::KeyEvent kev{};
+                        if (input::decode_key_event(f.payload.data(), f.payload.size(), kev)) {
+                            const auto us = static_cast<std::uint64_t>(
+                                std::chrono::duration_cast<std::chrono::microseconds>(
+                                    std::chrono::steady_clock::now().time_since_epoch()).count());
+                            (void)ledger.apply_key(kev, us, sink);
+                        }
+                    }
+#endif
+                    return;
+                }
+                if (f.inner_type != e2ee::kInnerAppData) return;
+                std::string text;
+                clipboard::SyncStatus st;
+                {
+                    std::lock_guard<std::mutex> clock(clip_mu_);
+                    st = clipboard_.ingest_inbound_chunk(f.payload, text);
+                }
+                if (st == clipboard::SyncStatus::Accepted) {
+                    broadcast_event("clipboard.received", "\"text\":" + ipc_json::escape_string(text));
+                }
+            }, 20);
+            const auto now = std::chrono::steady_clock::now();
+            if (now - last_emit >= std::chrono::milliseconds(200)) {
+                last_emit = now;
+                const auto st = session->stats();
+                SessionMetrics snap{};
+                {
+                    std::lock_guard<std::mutex> lock(session_mu_);
+                    if (!metrics_.active || session_gen_.load() != generation) break;
+                    metrics_.path = transport::path_kind_name(st.active_path);
+                    metrics_.rtt_ms = st.rtt_us / 1000u;
+                    snap = metrics_;
+                }
+                broadcast_metrics_snapshot(snap);
+            }
+        }
+#if !defined(LH_CONTROLLER_ONLY) || !LH_CONTROLLER_ONLY
+        if (is_host) ledger.on_disconnect(sink);
+#endif
+    });
+}
+
+void ControlRuntime::stop_active_session(bool notify_peer) {
+    std::shared_ptr<transport::TransportSession> old_t;
+    std::string old_sid;
+    std::string old_peer;
+    std::thread old_th;
+    {
+        std::lock_guard<std::mutex> lock(session_mu_);
+        session_gen_.fetch_add(1u);
+        pump_stop_.store(true);
+        old_t = std::move(active_transport_);
+        old_sid = std::move(active_session_id_hex_);
+        old_peer = metrics_.peer_device_id;
+        old_th = std::move(pump_thread_);
+        metrics_.active = false;
+        metrics_.role.clear();
+        metrics_.peer_device_id.clear();
+        metrics_.path = "未连接";
+        metrics_.rtt_ms = 0;
+        metrics_.fps = 0;
+        metrics_.bitrate_kbps = 0;
+        metrics_.relative_mouse = false;
+    }
+    if (old_th.joinable()) old_th.join();
+    if (old_t) old_t->close();
+    if (notify_peer && !old_sid.empty() && !old_peer.empty()) {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (client_ && client_->ws_connected()) {
+            const std::string bye = "{\"type\":\"signal.bye\",\"session_id\":" + ipc_json::escape_string(old_sid)
+                + ",\"target_device_id\":" + ipc_json::escape_string(old_peer) + "}";
+            (void)client_->send_signal_json(bye);
+        }
+    }
+    SessionMetrics snap{};
+    {
+        std::lock_guard<std::mutex> lock(session_mu_);
+        snap = metrics_;
+    }
+    broadcast_metrics_snapshot(snap);
+}
+
+lh_error_t ControlRuntime::connect_device(
+    std::string_view target_device_id,
+    std::string_view profile,
+    SessionMetrics& out_metrics,
+    std::string& out_error_code,
+    std::uint16_t p2p_override_port,
+    bool disable_p2p
+) {
+    out_metrics = {};
+    out_error_code.clear();
+    if (target_device_id.empty()) return LH_ERR_INVALID_ARG;
+
+    std::shared_ptr<control::ControlClient> c;
+    crypto::IKeyStore* ks = nullptr;
+    std::string local_id, uid, server_url, policy;
+    crypto::Ed25519KeyPair id_copy;
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        ensure_keystore_and_identity_locked();
+        if (!client_ || !client_->is_logged_in()) {
+            out_error_code = "ERR_UNAUTHORIZED";
+            return LH_ERR_AUTH_FAILED;
+        }
+        if (target_device_id == device_id_) {
+            out_error_code = "ERR_SELF_CONNECT";
+            return LH_ERR_INVALID_ARG;
+        }
+        c = client_;
+        ks = keystore_.get();
+        local_id = device_id_;
+        uid = client_->current_user_id();
+        server_url = server_url_;
+        policy = relay_policy_;
+        id_copy = identity_;
+    }
+
+    std::vector<control::DeviceInfo> devices;
+    const lh_error_t lrc = c->list_devices(devices);
+    if (lrc != LH_OK) return lrc;
+    auto it = std::find_if(devices.begin(), devices.end(), [&](const control::DeviceInfo& d) {
+        return d.id == target_device_id;
+    });
+    if (it == devices.end() || !it->online) {
+        out_error_code = "ERR_HOST_OFFLINE";
+        broadcast_event("session.error", "\"code\":\"ERR_HOST_OFFLINE\",\"targetDeviceId\":" + ipc_json::escape_string(target_device_id));
+        return LH_ERR_IO;
+    }
+    if (!it->can_host) {
+        out_error_code = "ERR_UNSUPPORTED_ROLE";
+        return LH_ERR_UNSUPPORTED_ROLE;
+    }
+    if (it->busy) {
+        out_error_code = "ERR_HOST_BUSY";
+        broadcast_event("session.error", "\"code\":\"ERR_HOST_BUSY\",\"targetDeviceId\":" + ipc_json::escape_string(target_device_id));
+        return LH_ERR_HOST_BUSY;
+    }
+
+    stop_active_session(false);
+
+    std::array<std::uint8_t, 16> sid{};
+    (void)crypto::random_bytes(sid.data(), sid.size());
+    sid[0] |= 1u;
+    const std::string sid_hex = crypto::bytes_to_hex(sid);
+
+    transport::TransportConfig tcfg{};
+    tcfg.role = e2ee::Role::Controller;
+    tcfg.direct_first_window = std::chrono::milliseconds(200);
+    tcfg.ping_interval = std::chrono::milliseconds(100);
+    tcfg.path_timeout = std::chrono::milliseconds(400);
+
+    std::string relay_id, relay_udp_addr, relay_wss_url, relay_mode;
+    if (policy != "p2p_only") {
+        std::vector<control::RelayEntry> relays;
+        std::string pub_hex;
+        if (c->list_relays(relays, pub_hex) == LH_OK) {
+            for (const auto& r : relays) {
+                if (!r.enabled) continue;
+                if (policy == "private_relay" && r.mode != "private") continue;
+                if (policy == "public_fallback" && r.mode != "public" && !relay_id.empty()) continue;
+                relay_id = r.id;
+                relay_udp_addr = r.udp_addr;
+                relay_wss_url = r.wss_url;
+                relay_mode = r.mode;
+                if (policy == "public_fallback" && r.mode == "public") break;
+                if (policy == "private_relay") break;
+            }
+        }
+        if (!relay_id.empty()) {
+            std::string rhost;
+            std::uint16_t rport = 0;
+            (void)parse_host_port(relay_udp_addr, rhost, rport);
+            const bool is_priv = (relay_mode == "private");
+            std::string ticket_str;
+            if (is_priv) {
+                control::RelayTicket tk{};
+                if (c->issue_relay_ticket(relay_id, sid_hex, local_id, target_device_id, "controller", tk) == LH_OK) {
+                    ticket_str = tk.ticket;
+                }
+            }
+            net::TlsOptions wtls{};
+            wtls.allow_insecure_http = (relay_wss_url.rfind("ws://", 0) == 0);
+            tcfg.relay = {true, is_priv, rhost, rport, relay_wss_url, wtls, ticket_str, {}};
+        }
+    }
+
+    e2ee::SessionContext sctx{sid, uid, local_id, std::string(target_device_id), server_url};
+    auto ctrl_t = std::make_shared<transport::TransportSession>(
+        tcfg, std::make_unique<e2ee::E2eeSession>(e2ee::Role::Controller, sctx, id_copy));
+    if (ctrl_t->open_udp() != LH_OK) return LH_ERR_IO;
+    const bool relay_udp_cfg = tcfg.relay.enabled && !tcfg.relay.udp_host.empty() && tcfg.relay.udp_port > 0u;
+    bool udp_relay_ok = false;
+    if (relay_udp_cfg) {
+        udp_relay_ok = (ctrl_t->prewarm_udp_relay() == LH_OK);
+    }
+    if (tcfg.relay.enabled && !udp_relay_ok && !tcfg.relay.wss_url.empty()) {
+        (void)ctrl_t->prewarm_wss_relay();
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(sig_mu_);
+        pending_answer_ = {};
+    }
+
+    const std::string prof = (profile == "gaming") ? "gaming" : "office";
+    const auto offer_cands = gather_p2p_candidates(*ctrl_t, relay_udp_cfg, disable_p2p, p2p_override_port);
+    const std::string offer_ip = offer_cands.empty() ? "" : offer_cands.front().ip;
+    const std::uint16_t advertised_port = offer_cands.empty() ? 0u : offer_cands.front().port;
+    const std::string offer_payload = "{\"udp_ip\":" + ipc_json::escape_string(offer_ip)
+        + ",\"udp_port\":" + std::to_string(advertised_port)
+        + ",\"candidates\":" + candidates_to_json_array(offer_cands)
+        + ",\"profile\":" + ipc_json::escape_string(prof)
+        + ",\"relay_id\":" + ipc_json::escape_string(relay_id)
+        + ",\"relay_udp_addr\":" + ipc_json::escape_string(relay_udp_addr)
+        + ",\"relay_wss_url\":" + ipc_json::escape_string(relay_wss_url)
+        + ",\"relay_mode\":" + ipc_json::escape_string(relay_mode) + "}";
+    const std::string connect_msg = "{\"type\":\"signal.connect\",\"session_id\":" + ipc_json::escape_string(sid_hex)
+        + ",\"target_device_id\":" + ipc_json::escape_string(target_device_id)
+        + ",\"payload\":" + ipc_json::escape_string(offer_payload) + "}";
+    if (c->send_signal_json(connect_msg) != LH_OK) {
+        ctrl_t->close();
+        return LH_ERR_IO;
+    }
+
+    PendingOffer ans{};
+    {
+        std::unique_lock<std::mutex> lock(sig_mu_);
+        if (!sig_cv_.wait_for(lock, std::chrono::milliseconds(3000), [this, &sid_hex]() {
+                return pending_answer_.ready && (pending_answer_.session_id.empty() || pending_answer_.session_id == sid_hex);
+            })) {
+            ctrl_t->close();
+            out_error_code = "ERR_TIMEOUT";
+            return LH_ERR_TIMEOUT;
+        }
+        ans = pending_answer_;
+        pending_answer_ = {};
+    }
+
+    if (!ans.error_code.empty()) {
+        ctrl_t->close();
+        if (ans.error_code == "ERR_HOST_BUSY" || ans.error_code == "host_busy") {
+            out_error_code = "ERR_HOST_BUSY";
+            broadcast_event("session.error", "\"code\":\"ERR_HOST_BUSY\",\"targetDeviceId\":" + ipc_json::escape_string(target_device_id));
+            return LH_ERR_HOST_BUSY;
+        }
+        if (ans.error_code == "ERR_DEVICE_OFFLINE" || ans.error_code == "ERR_HOST_OFFLINE" || ans.error_code == "device_offline") {
+            out_error_code = "ERR_HOST_OFFLINE";
+            broadcast_event("session.error", "\"code\":\"ERR_HOST_OFFLINE\",\"targetDeviceId\":" + ipc_json::escape_string(target_device_id));
+            return LH_ERR_IO;
+        }
+        if (ans.error_code == "ERR_UNSUPPORTED_ROLE" || ans.error_code == "unsupported_role") {
+            out_error_code = "ERR_UNSUPPORTED_ROLE";
+            broadcast_event("session.error", "\"code\":\"ERR_UNSUPPORTED_ROLE\",\"targetDeviceId\":" + ipc_json::escape_string(target_device_id));
+            return LH_ERR_UNSUPPORTED_ROLE;
+        }
+        out_error_code = ans.error_code;
+        broadcast_event("session.error", "\"code\":" + ipc_json::escape_string(ans.error_code));
+        return LH_ERR_HANDSHAKE_FAILED;
+    }
+
+    if (!disable_p2p) {
+        const auto ans_doc = ipc_json::parse(ans.payload);
+        if (ans_doc.has_value() && ans_doc->is_object()) {
+            std::string hip;
+            std::uint16_t hport = 0;
+            if (pick_peer_candidate(*ans_doc, hip, hport)) {
+                const std::uint16_t target_port = (p2p_override_port > 0u) ? p2p_override_port : hport;
+                if (!hip.empty() && target_port > 0u) {
+                    ctrl_t->set_p2p_peer(hip, target_port);
+                }
+            }
+        }
+    }
+
+    crypto::TofuResult tofu{};
+    const lh_error_t hrc = ctrl_t->perform_handshake_controller(*ks, tofu, 3500);
+    if (hrc == LH_ERR_PEER_KEY_MISMATCH) {
+        ctrl_t->close();
+        const std::string expected_hex = crypto::bytes_to_hex(tofu.existing_pk);
+        const std::string received_hex = crypto::bytes_to_hex(tofu.received_pk);
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            pending_tofu_device_id_.assign(target_device_id);
+            pending_tofu_received_hex_ = received_hex;
+        }
+        const std::string bye = "{\"type\":\"signal.bye\",\"session_id\":" + ipc_json::escape_string(sid_hex)
+            + ",\"target_device_id\":" + ipc_json::escape_string(target_device_id) + "}";
+        (void)c->send_signal_json(bye);
+        out_error_code = "ERR_PEER_KEY_MISMATCH";
+        broadcast_event("session.tofu_mismatch",
+            "\"targetDeviceId\":" + ipc_json::escape_string(target_device_id)
+            + ",\"expectedPubkeyHex\":" + ipc_json::escape_string(expected_hex)
+            + ",\"receivedPubkeyHex\":" + ipc_json::escape_string(received_hex));
+        return LH_ERR_PEER_KEY_MISMATCH;
+    }
+    if (hrc != LH_OK) {
+        ctrl_t->close();
+        const std::string bye = "{\"type\":\"signal.bye\",\"session_id\":" + ipc_json::escape_string(sid_hex)
+            + ",\"target_device_id\":" + ipc_json::escape_string(target_device_id) + "}";
+        (void)c->send_signal_json(bye);
+        out_error_code = "ERR_HANDSHAKE_FAILED";
+        return hrc;
+    }
+
+    const std::uint64_t gen = session_gen_.fetch_add(1u) + 1u;
+    {
+        std::lock_guard<std::mutex> lock(session_mu_);
+        active_session_id_hex_ = sid_hex;
+        metrics_.profile = prof;
+        metrics_.fps = (prof == "gaming") ? 60u : 15u;
+        metrics_.bitrate_kbps = (prof == "gaming") ? 8000u : 4000u;
+    }
+    start_session_pump(ctrl_t, "controller", std::string(target_device_id), gen);
+    out_metrics = current_metrics();
+    return LH_OK;
+}
+
+lh_error_t ControlRuntime::resolve_tofu(
+    std::string_view target_device_id,
+    bool accept,
+    std::string_view new_pubkey_hex
+) {
+    std::lock_guard<std::mutex> lock(mu_);
+    ensure_keystore_and_identity_locked();
+    if (!accept) {
+        pending_tofu_device_id_.clear();
+        pending_tofu_received_hex_.clear();
+        return LH_OK;
+    }
+    const std::string_view pk_hex = !new_pubkey_hex.empty() ? new_pubkey_hex : pending_tofu_received_hex_;
+    std::vector<std::uint8_t> pk_bytes;
+    if (!crypto::hex_to_bytes(pk_hex, pk_bytes) || pk_bytes.size() != crypto::kEd25519PublicKeyBytes) {
+        return LH_ERR_INVALID_ARG;
+    }
+    std::array<std::uint8_t, crypto::kEd25519PublicKeyBytes> pk{};
+    std::copy(pk_bytes.begin(), pk_bytes.end(), pk.begin());
+    const lh_error_t rc = keystore_->trust_new_peer_key(server_url_, target_device_id, pk);
+    if (rc == LH_OK) {
+        pending_tofu_device_id_.clear();
+        pending_tofu_received_hex_.clear();
+    }
+    return rc;
+}
+
+lh_error_t ControlRuntime::set_session_controls(
+    std::optional<std::string_view> profile,
+    std::optional<bool> relative_mouse,
+    std::optional<bool> muted,
+    SessionMetrics& out_metrics
+) {
+    {
+        std::lock_guard<std::mutex> lock(session_mu_);
+        if (profile.has_value()) {
+            if (*profile != "office" && *profile != "gaming") return LH_ERR_INVALID_ARG;
+            metrics_.profile.assign(*profile);
+            if (metrics_.active) {
+                metrics_.fps = (*profile == "gaming") ? 60u : 15u;
+                metrics_.bitrate_kbps = (*profile == "gaming") ? 8000u : 4000u;
+            }
+        }
+        if (relative_mouse.has_value()) metrics_.relative_mouse = *relative_mouse;
+        if (muted.has_value()) metrics_.muted = *muted;
+        out_metrics = metrics_;
+    }
+    broadcast_metrics_snapshot(out_metrics);
+    return LH_OK;
+}
+
+lh_error_t ControlRuntime::send_clipboard_text(std::string_view utf8_text) {
+    std::vector<clipboard::OutgoingChunk> chunks;
+    clipboard::SyncStatus st;
+    {
+        std::lock_guard<std::mutex> lock(clip_mu_);
+        st = clipboard_.prepare_outbound(utf8_text, 0u, false, chunks);
+    }
+    if (st == clipboard::SyncStatus::RejectedOversize || st == clipboard::SyncStatus::RejectedInvalidUtf8) {
+        return LH_ERR_CLIPBOARD_REJECTED;
+    }
+    if (st != clipboard::SyncStatus::Accepted) return LH_OK;
+
+    std::shared_ptr<transport::TransportSession> t;
+    {
+        std::lock_guard<std::mutex> lock(session_mu_);
+        t = active_transport_;
+    }
+    if (!t) return LH_ERR_INVALID_STATE;
+    for (const auto& c : chunks) {
+        const lh_error_t rc = t->send_app_data(e2ee::kInnerAppData, c.bytes);
+        if (rc != LH_OK) return rc;
+    }
+    return LH_OK;
+}
+
+lh_error_t ControlRuntime::probe_p2p(std::string_view ip, std::uint16_t port) {
+    std::shared_ptr<transport::TransportSession> t;
+    {
+        std::lock_guard<std::mutex> lock(session_mu_);
+        t = active_transport_;
+    }
+    if (!t) return LH_ERR_INVALID_STATE;
+    if (!ip.empty() && port > 0u) {
+        t->set_p2p_peer(std::string(ip), port);
+    }
+    return t->send_path_challenge(transport::PathKind::P2P);
+}
+
+lh_error_t ControlRuntime::start_hosting() {
+    const lh_error_t role_rc = platform::check_role_supported(LH_ROLE_HOST);
+    if (role_rc != LH_OK) return role_rc;
+    std::lock_guard<std::mutex> lock(mu_);
+    if (!can_host_) return LH_ERR_UNSUPPORTED_ROLE;
+    return LH_OK;
+}
+
+lh_error_t ControlRuntime::reset_input_state() {
+    std::shared_ptr<transport::TransportSession> t;
+    {
+        std::lock_guard<std::mutex> lock(session_mu_);
+        t = active_transport_;
+    }
+    if (t) {
+        (void)t->send_app_data(e2ee::kInnerInputReset, {});
+    }
+    broadcast_event("session.input_reset", "\"reason\":\"client_reset\"");
+    return LH_OK;
+}
+
+lh_error_t ControlRuntime::send_key_event(std::uint16_t hid_usage, bool pressed, std::uint8_t modifier_mask) {
+    if (hid_usage == 0u) return LH_ERR_INVALID_ARG;
+    std::shared_ptr<transport::TransportSession> t;
+    {
+        std::lock_guard<std::mutex> lock(session_mu_);
+        t = active_transport_;
+    }
+    if (!t) return LH_ERR_INVALID_STATE;
+    const auto payload = input::encode_key_event({hid_usage, pressed, modifier_mask, 1u});
+    return t->send_app_data(e2ee::kInnerKeyEvent, payload);
+}
+
+lh_error_t ControlRuntime::send_ctrl_alt_del() {
+    std::shared_ptr<transport::TransportSession> t;
+    {
+        std::lock_guard<std::mutex> lock(session_mu_);
+        t = active_transport_;
+    }
+    if (!t) return LH_ERR_INVALID_STATE;
+    (void)t->send_app_data(e2ee::kInnerInputReset, {});
+    const std::uint8_t mods = static_cast<std::uint8_t>(input::kModLCtrl | input::kModLAlt);
+    const auto down_payload = input::encode_key_event({0x4Cu, true, mods, 1u});
+    lh_error_t rc = t->send_app_data(e2ee::kInnerKeyEvent, down_payload);
+    if (rc == LH_OK) {
+        const auto up_payload = input::encode_key_event({0x4Cu, false, mods, 1u});
+        rc = t->send_app_data(e2ee::kInnerKeyEvent, up_payload);
+    }
+    (void)t->send_app_data(e2ee::kInnerInputReset, {});
+    return rc;
+}
+
+lh_error_t ControlRuntime::disconnect_session() {
+    stop_active_session(true);
+    return LH_OK;
+}
+
+SessionMetrics ControlRuntime::current_metrics() const {
+    std::lock_guard<std::mutex> lock(session_mu_);
+    return metrics_;
+}
+
+}

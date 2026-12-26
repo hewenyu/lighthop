@@ -16,8 +16,10 @@ var (
 	ErrForeignKey    = errors.New("store: foreign key violation")
 	ErrConstraint    = errors.New("store: constraint violation")
 	ErrBusy          = errors.New("store: database busy")
-	ErrTokenReplayed = errors.New("store: refresh token replayed")
-	ErrUserInactive  = errors.New("store: user inactive or credentials changed")
+	ErrTokenReplayed     = errors.New("store: refresh token replayed")
+	ErrUserInactive      = errors.New("store: user inactive or credentials changed")
+	ErrDeviceKeyConflict = errors.New("store: device public key immutable")
+	ErrForbidden         = errors.New("store: forbidden")
 )
 
 func MapError(err error) error {

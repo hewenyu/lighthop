@@ -1,14 +1,8 @@
 #!/usr/bin/env node
-/**
- * verify-desktop-ipc-e2e: orchestrate real cross-process verification between
- * the compiled C++ lighthop_ipc_daemon and the pure TSX NSH desktop control plane.
- *
- * Zero dependencies; Node.js >= 20.
- */
-
 import { spawn, spawnSync } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
-import { createConnection } from 'node:net'
+import { createConnection, createServer } from 'node:net'
+import { createSocket } from 'node:dgram'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 
@@ -48,8 +42,57 @@ function findDaemonBinary(explicitPath) {
   throw new Error(`Could not locate lighthop_ipc_daemon in: ${candidates.join(', ')}`)
 }
 
+function findOrBuildGoBinary(name, pkg) {
+  const ext = process.platform === 'win32' ? '.exe' : ''
+  const abs = resolve('build/bin', `${name}${ext}`)
+  if (existsSync(abs)) return abs
+  mkdirSync(resolve('build/bin'), { recursive: true })
+  const res = spawnSync('go', ['build', '-o', abs, pkg], { stdio: 'inherit' })
+  if (res.status !== 0 || !existsSync(abs)) {
+    throw new Error(`Failed to build ${name} from ${pkg}`)
+  }
+  return abs
+}
+
+function getFreeTcpPort() {
+  return new Promise((res, rej) => {
+    const s = createServer()
+    s.listen(0, '127.0.0.1', () => {
+      const addr = s.address()
+      const port = typeof addr === 'object' && addr ? addr.port : 0
+      s.close(() => res(port))
+    })
+    s.on('error', rej)
+  })
+}
+
+function getFreeUdpPort() {
+  return new Promise((res, rej) => {
+    const s = createSocket('udp4')
+    s.bind(0, '127.0.0.1', () => {
+      const port = s.address().port
+      s.close(() => res(port))
+    })
+    s.on('error', rej)
+  })
+}
+
 function sleep(ms) {
   return new Promise((resolvePromise) => setTimeout(resolvePromise, ms))
+}
+
+async function waitForHealth(url, timeoutMs = 10000) {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    try {
+      const r = await fetch(url)
+      if (r.status === 200) return
+    } catch {
+      // retry
+    }
+    await sleep(40)
+  }
+  throw new Error(`Timed out waiting for ${url}`)
 }
 
 async function waitForEndpointFile(filePath, timeoutMs = 10000) {
@@ -63,7 +106,7 @@ async function waitForEndpointFile(filePath, timeoutMs = 10000) {
           return { raw: raw.trim(), parsed }
         }
       } catch {
-        // Wait for atomic rename to complete.
+        // retry
       }
     }
     await sleep(25)
@@ -84,14 +127,10 @@ function sendRawHttpProbe(port, rawRequest) {
     }
     sock.setTimeout(3000, () => finish(rejectPromise, new Error('HTTP probe timed out')))
     sock.on('error', (err) => finish(rejectPromise, err))
-    sock.on('connect', () => {
-      sock.write(rawRequest)
-    })
+    sock.on('connect', () => sock.write(rawRequest))
     sock.on('data', (chunk) => {
       response += chunk.toString('utf8')
-      if (response.includes('\r\n\r\n')) {
-        finish(resolvePromise, response)
-      }
+      if (response.includes('\r\n\r\n')) finish(resolvePromise, response)
     })
     sock.on('end', () => finish(resolvePromise, response))
   })
@@ -142,11 +181,7 @@ async function waitForExit(child, timeoutMs = 5000) {
   if (child.exitCode !== null) return child.exitCode
   return new Promise((resolvePromise) => {
     const timer = setTimeout(() => {
-      try {
-        child.kill('SIGKILL')
-      } catch {
-        // Ignore already-exited child.
-      }
+      try { child.kill('SIGKILL') } catch { /* ignore */ }
       resolvePromise(-1)
     }, timeoutMs)
     child.once('exit', (code) => {
@@ -159,70 +194,131 @@ async function waitForExit(child, timeoutMs = 5000) {
 async function main() {
   const { daemon: explicitDaemon } = parseArgs(process.argv.slice(2))
   const daemonPath = findDaemonBinary(explicitDaemon)
+  const serverBin = findOrBuildGoBinary('lighthop-server', './cmd/lighthop-server')
+  const relayBin = findOrBuildGoBinary('lighthop-relay', './cmd/lighthop-relay')
   const tempDir = mkdtempSync(join(tmpdir(), 'lighthop-ipc-e2e-'))
-  const endpointFile = join(tempDir, 'endpoint.json')
-  let daemon = null
+  const children = []
+  const daemonLogs = []
+
+  const spawnDaemon = (name, endpointFile, stateDir) => {
+    const child = spawn(daemonPath, ['--endpoint-file', endpointFile, '--max-lifetime-ms', '90000'], {
+      stdio: ['pipe', 'pipe', 'pipe'],
+      env: { ...process.env, LIGHTHOP_STATE_DIR: stateDir },
+    })
+    let buf = ''
+    child.stdout.on('data', (c) => { buf += c.toString('utf8') })
+    child.stderr.on('data', (c) => { buf += c.toString('utf8') })
+    children.push(child)
+    daemonLogs.push({ name, getText: () => buf })
+    return child
+  }
 
   try {
-    daemon = spawn(daemonPath, ['--endpoint-file', endpointFile, '--max-lifetime-ms', '30000'], {
-      stdio: ['pipe', 'pipe', 'pipe'],
-    })
+    const serverPort = await getFreeTcpPort()
+    const relayHttpPort = await getFreeTcpPort()
+    const relayUdpPort = await getFreeUdpPort()
+    const serverCfg = join(tempDir, 'server.json')
+    const relayCfg = join(tempDir, 'relay.json')
+    writeFileSync(serverCfg, JSON.stringify({
+      listen_addr: `127.0.0.1:${serverPort}`,
+      database: { driver: 'sqlite', path: join(tempDir, 'server.db') },
+      auth: { allow_registration: true },
+      admin: { runtime_dir: join(tempDir, 'admin-run') },
+      relays: [{
+        id: 'r1',
+        name: 'Relay 1',
+        udp_addr: `127.0.0.1:${relayUdpPort}`,
+        wss_url: `ws://127.0.0.1:${relayHttpPort}/relay/v1/ws`,
+        mode: 'public',
+        enabled: true,
+      }],
+    }))
+    writeFileSync(relayCfg, JSON.stringify({
+      listen_addr: `127.0.0.1:${relayHttpPort}`,
+      udp_listen_addr: `127.0.0.1:${relayUdpPort}`,
+      relay_id: 'r1',
+      public_mode: true,
+      private_mode: false,
+    }))
 
-    let daemonStderr = ''
-    daemon.stderr.on('data', (chunk) => {
-      daemonStderr += chunk.toString('utf8')
-    })
+    const srv = spawn(serverBin, ['serve', '--config', serverCfg], { stdio: 'ignore' })
+    const rly = spawn(relayBin, ['serve', '--config', relayCfg], { stdio: 'ignore' })
+    children.push(srv, rly)
+    await waitForHealth(`http://127.0.0.1:${serverPort}/healthz`)
+    await waitForHealth(`http://127.0.0.1:${relayHttpPort}/healthz`)
 
-    const { raw, parsed } = await waitForEndpointFile(endpointFile)
+    const ctrlEpFile = join(tempDir, 'ctrl.json')
+    const hostEpFile = join(tempDir, 'host.json')
+    const busyEpFile = join(tempDir, 'busy.json')
+    const ctrlStateDir = join(tempDir, 'ctrl-state')
+    const hostStateDir = join(tempDir, 'host-state')
+    const busyStateDir = join(tempDir, 'busy-state')
+
+    spawnDaemon('ctrl', ctrlEpFile, ctrlStateDir)
+    spawnDaemon('host', hostEpFile, hostStateDir)
+    spawnDaemon('busy', busyEpFile, busyStateDir)
+
+    const ctrlEp = await waitForEndpointFile(ctrlEpFile)
+    const hostEp = await waitForEndpointFile(hostEpFile)
+    const busyEp = await waitForEndpointFile(busyEpFile)
     if (process.platform !== 'win32') {
-      const mode = statSync(endpointFile).mode & 0o777
+      const mode = statSync(ctrlEpFile).mode & 0o777
       if (mode !== 0o600) {
         throw new Error(`Expected endpoint file mode 0600, got 0${mode.toString(8)}`)
       }
       console.log('verify-desktop-ipc-e2e: verified endpoint file permissions 0600')
     }
 
-    await runNegativeProbes(parsed.port, parsed.token)
+    await runNegativeProbes(ctrlEp.parsed.port, ctrlEp.parsed.token)
 
     const appDir = resolve('app')
     const nshTmpDir = join(appDir, '.nsh')
     mkdirSync(nshTmpDir, { recursive: true })
     const e2eRunner = join(nshTmpDir, 'desktop-ipc.e2e.test.tsx')
-    writeFileSync(e2eRunner, 'import "../e2e/desktop-ipc.live";\n', 'utf8')
+    const cfgLiteral = JSON.stringify({
+      serverUrl: `http://127.0.0.1:${serverPort}`,
+      ctrlEndpointRaw: ctrlEp.raw,
+      hostEndpointRaw: hostEp.raw,
+      busyEndpointRaw: busyEp.raw,
+      ctrlStateDir,
+      hostStateDir,
+      busyStateDir,
+    })
+    writeFileSync(
+      e2eRunner,
+      `import { registerDualDaemonE2eTest } from "../e2e/desktop-ipc.live";\nregisterDualDaemonE2eTest(${cfgLiteral});\n`,
+      'utf8',
+    )
     try {
       const nshBin = process.platform === 'win32' ? 'nsh.exe' : 'nsh'
       const nshResult = spawnSync(nshBin, ['test', '.nsh/desktop-ipc.e2e.test.tsx'], {
         cwd: appDir,
-        env: { ...process.env, LH_ENDPOINT: raw },
+        env: { ...process.env, LH_ENDPOINT: ctrlEp.raw },
         stdio: 'inherit',
-        timeout: 30000,
+        timeout: 60000,
       })
-      if (nshResult.error) {
-        throw new Error(`Failed to execute ${nshBin}: ${nshResult.error.message}\n${daemonStderr}`)
-      }
-      if (nshResult.signal) {
-        throw new Error(`NSH live E2E tests terminated by signal ${nshResult.signal}\n${daemonStderr}`)
-      }
-      if (nshResult.status !== 0) {
-        throw new Error(`NSH live E2E tests failed with exit code ${nshResult.status}\n${daemonStderr}`)
-      }
+      if (nshResult.error) throw new Error(`Failed to execute ${nshBin}: ${nshResult.error.message}`)
+      if (nshResult.signal) throw new Error(`NSH live E2E tests terminated by signal ${nshResult.signal}`)
+      if (nshResult.status !== 0) throw new Error(`NSH live E2E tests failed with exit code ${nshResult.status}`)
     } finally {
       rmSync(e2eRunner, { force: true })
     }
 
-    console.log('verify-desktop-ipc-e2e: live C++ Core <-> pure TSX NSH E2E passed')
+    for (const log of daemonLogs) {
+      const txt = log.getText()
+      if (txt.includes('StrongPass!123')) {
+        throw new Error(`Secret leak detected: password appeared in ${log.name} daemon log`)
+      }
+      if (txt.includes(ctrlEp.parsed.token) || txt.includes(hostEp.parsed.token)) {
+        throw new Error(`Secret leak detected: bearer token appeared in ${log.name} daemon log`)
+      }
+    }
+    console.log('verify-desktop-ipc-e2e: live C++ Core <-> pure TSX NSH E2E + secret log audit passed')
   } finally {
-    if (daemon) {
-      try {
-        daemon.stdin.end()
-      } catch {
-        // Ignore broken pipe.
-      }
-      const exitCode = await waitForExit(daemon, 5000)
-      if (exitCode !== 0 && process.exitCode === undefined) {
-        console.error(`verify-desktop-ipc-e2e: daemon exited with code ${exitCode}`)
-        process.exitCode = 1
-      }
+    for (const child of children.reverse()) {
+      try { child.stdin?.end() } catch { /* ignore */ }
+      try { child.kill('SIGTERM') } catch { /* ignore */ }
+      await waitForExit(child, 3000)
     }
     rmSync(tempDir, { recursive: true, force: true })
   }

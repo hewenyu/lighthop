@@ -31,3 +31,25 @@ test("cycles connection path and quality mode", async () => {
   await app.press("id:toggle-quality");
   expect(app.texts()).toContain("文字清晰");
 });
+
+test("shows insecure HTTP warning when switching server URL to http://", async () => {
+  const app = await open("./App.tsx");
+  await app.clear("id:server-address");
+  await app.type("id:server-address", "http://127.0.0.1:8080");
+  expect(
+    app.texts().some((t) => t.includes("明文 HTTP 仅用于本地调试")),
+  ).toBe(true);
+  await app.press("id:allow-insecure-http");
+  expect(app.texts()).toContain("已允许 HTTP 调试");
+});
+
+test("cycles relay policy selector", async () => {
+  const app = await open("./App.tsx");
+  expect(app.texts()).toContain("公共盲中继兜底");
+  await app.press("id:cycle-relay-policy");
+  expect(app.texts()).toContain("私有自建中继");
+  await app.press("id:cycle-relay-policy");
+  expect(app.texts()).toContain("仅 P2P 直连");
+  await app.press("id:cycle-relay-policy");
+  expect(app.texts()).toContain("公共盲中继兜底");
+});

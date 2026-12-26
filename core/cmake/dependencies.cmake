@@ -11,7 +11,7 @@ set(OPUS_BUILD_FRAMEWORK OFF CACHE BOOL "" FORCE)
 set(OPUS_STATIC_RUNTIME OFF CACHE BOOL "" FORCE)
 set(OPUS_INSTALL_PKG_CONFIG_MODULE OFF CACHE BOOL "" FORCE)
 set(OPUS_INSTALL_CMAKE_CONFIG_MODULE OFF CACHE BOOL "" FORCE)
-if(APPLE AND CMAKE_SYSTEM_PROCESSOR MATCHES "arm64|aarch64")
+if(APPLE OR ANDROID)
     set(OPUS_DISABLE_INTRINSICS ON CACHE BOOL "" FORCE)
 endif()
 
@@ -37,7 +37,7 @@ FetchContent_Declare(
 )
 FetchContent_MakeAvailable(libsodium)
 
-if(MSVC)
+if(MSVC OR IOS OR ANDROID OR CMAKE_CROSSCOMPILING)
     set(_sodium_gen_dir "${CMAKE_CURRENT_BINARY_DIR}/libsodium-gen")
     file(COPY "${libsodium_SOURCE_DIR}/src/libsodium/include" DESTINATION "${_sodium_gen_dir}")
     configure_file(
@@ -52,12 +52,20 @@ if(MSVC)
     )
     target_include_directories(lighthop_sodium SYSTEM PUBLIC "${_sodium_gen_dir}/include")
     target_include_directories(lighthop_sodium PRIVATE "${_sodium_gen_dir}/include/sodium")
-    target_compile_definitions(lighthop_sodium
-        PUBLIC SODIUM_STATIC
-        PRIVATE inline=__inline NATIVE_LITTLE_ENDIAN _CRT_SECURE_NO_WARNINGS
-    )
-    target_compile_options(lighthop_sodium PRIVATE /w)
-    target_link_libraries(lighthop_sodium PUBLIC advapi32)
+    if(MSVC)
+        target_compile_definitions(lighthop_sodium
+            PUBLIC SODIUM_STATIC
+            PRIVATE inline=__inline NATIVE_LITTLE_ENDIAN _CRT_SECURE_NO_WARNINGS
+        )
+        target_compile_options(lighthop_sodium PRIVATE /w)
+        target_link_libraries(lighthop_sodium PUBLIC advapi32)
+    else()
+        target_compile_definitions(lighthop_sodium
+            PUBLIC SODIUM_STATIC
+            PRIVATE NATIVE_LITTLE_ENDIAN=1 HAVE_PTHREAD=1
+        )
+        target_compile_options(lighthop_sodium PRIVATE -w)
+    endif()
 else()
     set(_sodium_build_dir "${CMAKE_CURRENT_BINARY_DIR}/libsodium-build")
     set(_sodium_prefix "${CMAKE_CURRENT_BINARY_DIR}/libsodium-prefix")

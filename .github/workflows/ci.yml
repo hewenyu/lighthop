@@ -22,7 +22,7 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 24
 
       - uses: actions/setup-go@v7.1.0
         with:
@@ -104,8 +104,10 @@ jobs:
         shell: bash
         run: |
           node scripts/governance/verify-doc-budgets.mjs
-          node scripts/governance/verify-agent-notes.mjs
+          node scripts/governance/verify-agent-notes.mjs --warn-words 900
           node scripts/governance/verify-md-links.mjs
+          node scripts/governance/verify-governance-tree.mjs --append-only internal/server/store/migrations
+          node scripts/governance/docs-context.mjs --check
           node scripts/governance/verify-boundaries.mjs
           node --test scripts/governance/verify-boundaries.test.mjs
 
@@ -119,7 +121,7 @@ jobs:
         shell: bash
         run: |
           cmake -S core -B build/core -DCMAKE_BUILD_TYPE=Release
-          cmake --build build/core --config Release
+          cmake --build build/core --config Release --parallel
           ctest --test-dir build/core -C Release --output-on-failure --no-tests=error
 
       - name: NSH typecheck, headless tests and bytecode build
@@ -135,3 +137,43 @@ jobs:
         shell: bash
         run: |
           node scripts/verify-desktop-ipc-e2e.mjs
+
+      - name: C++20 CMake build and CTest (controller-only)
+        shell: bash
+        run: |
+          cmake -S core -B build/core-ctrl -DCMAKE_BUILD_TYPE=Release -DLIGHTHOP_CONTROLLER_ONLY=ON
+          cmake --build build/core-ctrl --config Release --parallel
+          ctest --test-dir build/core-ctrl -C Release --output-on-failure --no-tests=error
+
+      - name: Desktop full-chain fault and security E2E
+        shell: bash
+        run: |
+          node scripts/verify-desktop-full-e2e.mjs --self-test-canary
+          node scripts/verify-desktop-full-e2e.mjs --require-postgres
+
+      - name: Android controller-only APK build and isolation gate
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          SDK_DIR="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          if [ ! -d "${SDK_DIR}/ndk/27.2.12479018" ]; then
+            SDKMGR="$(command -v sdkmanager || echo "${SDK_DIR}/cmdline-tools/latest/bin/sdkmanager")"
+            yes | "${SDKMGR}" --licenses >/dev/null 2>&1 || true
+            "${SDKMGR}" --install "ndk;27.2.12479018"
+          fi
+          export ANDROID_HOME="${SDK_DIR}"
+          bash scripts/build-mobile-android.sh
+          node scripts/verify-mobile-isolation.mjs \
+            --self-test build/core/liblighthop_core.a \
+            --lib build/mobile-android/cmake-arm64-v8a/core/liblighthop_core.a \
+            --lib build/mobile-android/cmake-arm64-v8a/liblighthop_jni.so
+
+      - name: iOS Simulator controller-only app build and isolation gate
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          bash scripts/build-mobile-ios.sh
+          node scripts/verify-mobile-isolation.mjs \
+            --self-test build/core/liblighthop_core.a \
+            --lib build/mobile-ios/core/liblighthop_core.a \
+            --lib build/mobile-ios/LighthopMobile.app/LighthopMobile

@@ -82,6 +82,9 @@ func TestRunRejectsInvalidConfigs(t *testing.T) {
 		{name: "top-level array", body: `[]`},
 		{name: "top-level scalar", body: `"hello"`},
 		{name: "trailing json object", body: `{"listen_addr": "0.0.0.0:9443"}{}`},
+		{name: "no modes enabled", body: `{"public_mode": false, "private_mode": false}`},
+		{name: "negative half_open_timeout_ms", body: `{"half_open_timeout_ms": -1}`},
+		{name: "negative idle_timeout_ms", body: `{"idle_timeout_ms": -1}`},
 		{name: "malformed json", body: `{"listen_addr":`},
 	}
 	for _, tc := range cases {

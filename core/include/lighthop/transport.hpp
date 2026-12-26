@@ -1,0 +1,197 @@
+#pragma once
+
+#include "lighthop/e2ee.hpp"
+#include "lighthop/http_ws.hpp"
+#include "lighthop/stun.hpp"
+#include "lighthop_core.h"
+
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <functional>
+#include <mutex>
+#include <span>
+#include <string>
+#include <vector>
+
+namespace lighthop::transport {
+
+enum class PathKind : std::uint8_t {
+    None = 0,
+    P2P = 1,
+    UdpRelay = 2,
+    WssRelay = 3,
+};
+
+const char* path_kind_name(PathKind kind) noexcept;
+
+struct RelayBindConfig {
+    bool enabled = false;
+    bool private_mode = false;
+    std::string udp_host;
+    std::uint16_t udp_port = 0;
+    std::string wss_url;
+    net::TlsOptions wss_tls;
+    std::string ticket;
+    std::array<std::uint8_t, 16> slot_secret{};
+};
+
+struct TransportConfig {
+    e2ee::Role role = e2ee::Role::Controller;
+    std::chrono::milliseconds direct_first_window{200};
+    std::chrono::milliseconds grace_window{2000};
+    std::chrono::milliseconds ping_interval{250};
+    std::chrono::milliseconds path_timeout{1000};
+    RelayBindConfig relay;
+};
+
+struct TransportStats {
+    PathKind active_path = PathKind::None;
+    std::uint64_t rtt_us = 0;
+    std::uint64_t tx_frames_p2p = 0;
+    std::uint64_t tx_frames_udp_relay = 0;
+    std::uint64_t tx_frames_wss_relay = 0;
+    std::uint64_t rx_frames = 0;
+    std::uint64_t ignored_unvalidated_spoofs = 0;
+    std::uint64_t path_switches = 0;
+};
+
+class UdpSocket {
+public:
+    UdpSocket();
+    ~UdpSocket();
+
+    UdpSocket(const UdpSocket&) = delete;
+    UdpSocket& operator=(const UdpSocket&) = delete;
+
+    lh_error_t bind_any(std::uint16_t port = 0);
+    std::uint16_t local_port() const noexcept { return port_; }
+    bool is_open() const noexcept { return open_; }
+    lh_error_t send_to(const std::string& ip, std::uint16_t port, std::span<const std::uint8_t> data);
+    int recv_from(std::uint8_t* buf, std::size_t cap, std::string& out_ip, std::uint16_t& out_port, int timeout_ms);
+    void close() noexcept;
+
+private:
+    std::intptr_t fd_ = -1;
+    std::uint16_t port_ = 0;
+    bool open_ = false;
+};
+
+std::vector<std::uint8_t> build_bind_init_frame(
+    const std::array<std::uint8_t, 16>& session_id,
+    bool private_mode,
+    e2ee::Role role,
+    const std::array<std::uint8_t, 16>& nonce
+);
+
+std::vector<std::uint8_t> build_bind_proof_frame(
+    const std::array<std::uint8_t, 16>& session_id,
+    bool private_mode,
+    e2ee::Role role,
+    const std::array<std::uint8_t, 16>& nonce,
+    std::uint32_t ts_sec,
+    std::span<const std::uint8_t, 32> cookie,
+    const std::array<std::uint8_t, 16>& slot_secret,
+    std::string_view ticket
+);
+
+class TransportSession {
+public:
+    TransportSession(
+        TransportConfig cfg,
+        std::unique_ptr<e2ee::E2eeSession> e2ee,
+        std::unique_ptr<net::IWsClient> wss_client = net::create_default_ws_client()
+    );
+    ~TransportSession();
+
+    TransportSession(const TransportSession&) = delete;
+    TransportSession& operator=(const TransportSession&) = delete;
+
+    lh_error_t open_udp(std::uint16_t port = 0);
+    std::uint16_t local_udp_port() const noexcept { return udp_.local_port(); }
+    void set_p2p_peer(std::string ip, std::uint16_t port);
+    void clear_p2p_peer();
+
+    lh_error_t prewarm_udp_relay(int timeout_ms = 800);
+    lh_error_t prewarm_wss_relay(int timeout_ms = 1500);
+    lh_error_t discover_stun_endpoint(stun::Endpoint& out_mapped, int timeout_ms = 600);
+
+    bool send_raw_on_path(PathKind kind, std::span<const std::uint8_t> frame);
+    lh_error_t perform_handshake_controller(
+        crypto::IKeyStore& keystore,
+        crypto::TofuResult& tofu_out,
+        int timeout_ms = 3000
+    );
+    lh_error_t perform_handshake_host(
+        e2ee::HostSessionAuthorizer& authorizer,
+        int timeout_ms = 3000
+    );
+
+    lh_error_t send_app_data(std::uint8_t inner_type, std::span<const std::uint8_t> payload);
+    lh_error_t send_path_challenge(PathKind candidate_kind);
+    lh_error_t poll_once(
+        std::function<void(const e2ee::DecryptedFrame&, PathKind)> on_app_frame,
+        int timeout_ms = 50
+    );
+
+    void set_on_path_changed(std::function<void(PathKind)> cb);
+    TransportStats stats() const;
+    PathKind active_path() const;
+    bool is_ready() const noexcept;
+    void close() noexcept;
+
+private:
+    struct PendingChallenge {
+        bool active = false;
+        PathKind path = PathKind::None;
+        std::array<std::uint8_t, 8> nonce{};
+        std::uint64_t sent_ts_us = 0;
+        std::string source_ip;
+        std::uint16_t source_port = 0;
+    };
+
+    void handle_incoming_frame(
+        std::span<const std::uint8_t> raw,
+        PathKind from_kind,
+        const std::string& src_ip,
+        std::uint16_t src_port,
+        const std::function<void(const e2ee::DecryptedFrame&, PathKind)>& on_app_frame
+    );
+    std::function<void(PathKind)> promote_path_locked(PathKind new_path, std::uint64_t rtt_us, std::chrono::steady_clock::time_point now);
+    void check_liveness_and_fallback(std::chrono::steady_clock::time_point now);
+    bool is_known_relay_source(const std::string& ip, std::uint16_t port) const;
+    bool is_validated_p2p_source(const std::string& ip, std::uint16_t port) const;
+
+    TransportConfig cfg_;
+    std::unique_ptr<e2ee::E2eeSession> e2ee_;
+    std::unique_ptr<net::IWsClient> wss_;
+    UdpSocket udp_;
+
+    mutable std::mutex mu_;
+    std::string p2p_candidate_ip_;
+    std::uint16_t p2p_candidate_port_ = 0;
+    std::string p2p_active_ip_;
+    std::uint16_t p2p_active_port_ = 0;
+    std::string relay_resolved_ip_;
+
+    bool udp_relay_bound_ = false;
+    bool wss_relay_bound_ = false;
+    PathKind active_path_ = PathKind::None;
+    PathKind grace_path_ = PathKind::None;
+    std::chrono::steady_clock::time_point grace_until_{};
+    std::chrono::steady_clock::time_point last_rx_active_{};
+    std::chrono::steady_clock::time_point last_ping_sent_{};
+
+    PendingChallenge pending_challenge_{};
+    std::uint64_t rtt_us_ = 0;
+    std::uint64_t tx_p2p_ = 0;
+    std::uint64_t tx_udp_relay_ = 0;
+    std::uint64_t tx_wss_relay_ = 0;
+    std::uint64_t rx_frames_ = 0;
+    std::uint64_t ignored_spoofs_ = 0;
+    std::uint64_t path_switches_ = 0;
+    std::function<void(PathKind)> on_path_changed_;
+};
+
+}
