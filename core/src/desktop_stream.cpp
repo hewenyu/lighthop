@@ -6,6 +6,7 @@
 #endif
 
 #include <array>
+#include <set>
 #include <utility>
 
 namespace lighthop {
@@ -93,6 +94,9 @@ struct DesktopStream::Sender {
 };
 
 struct DesktopStream::Viewer {
+    std::set<std::uint16_t> held_keys;
+    std::uint8_t held_buttons = 0;
+    std::uint64_t last_hold = 0;
     std::unique_ptr<platform::IVideoDecoder> codec = platform::create_platform_video_decoder();
     std::unique_ptr<platform::ViewerWindow> window = platform::create_viewer_window();
     platform::VideoFrameRaw raw;
@@ -100,14 +104,29 @@ struct DesktopStream::Viewer {
     bool opened = false;
 
     explicit Viewer(transport::TransportSession& session) {
-        input.pointer = [&session](input::PointerEvent ev) {
-            if (ev.valid()) (void)session.send_app_data(e2ee::kInnerPointer, input::encode_pointer(ev));
+        input.pointer = [this, &session](input::PointerEvent ev) {
+            if (!ev.valid()) return;
+            if (ev.action == LH_POINTER_BUTTON_DOWN) held_buttons |= static_cast<std::uint8_t>(ev.x);
+            if (ev.action == LH_POINTER_BUTTON_UP) held_buttons &= static_cast<std::uint8_t>(~ev.x);
+            (void)session.send_app_data(e2ee::kInnerPointer, input::encode_pointer(ev));
         };
-        input.key = [&session](input::KeyEvent ev) {
+        input.key = [this, &session](input::KeyEvent ev) {
+            if (ev.pressed) held_keys.insert(ev.hid_usage);
+            else held_keys.erase(ev.hid_usage);
             (void)session.send_app_data(e2ee::kInnerKeyEvent, input::encode_key_event(ev));
         };
-        input.reset = [&session]() { (void)session.send_app_data(e2ee::kInnerInputReset, {}); };
+        input.reset = [this, &session]() {
+            held_buttons = 0;
+            held_keys.clear();
+            (void)session.send_app_data(e2ee::kInnerInputReset, {});
+        };
         window->set_on_input_reset(input.reset);
+    }
+
+    void confirm_held(transport::TransportSession& session, std::uint64_t now_us) {
+        if ((!held_buttons && held_keys.empty()) || now_us - last_hold < 250000u) return;
+        last_hold = now_us;
+        (void)session.send_app_data(e2ee::kInnerInputHold, input::encode_input_hold(held_buttons, held_keys));
     }
 
     bool show(const av::VideoFrame& frame) {
@@ -188,6 +207,7 @@ bool DesktopStream::tick(std::uint64_t now_us, bool gaming, bool relative_mouse)
         if (viewer_->opened) {
             (void)viewer_->window->set_relative_mouse_lock(relative_mouse);
             if (!viewer_->window->process_events(viewer_->input)) return false;
+            viewer_->confirm_held(session_, now_us);
         }
     }
 #else

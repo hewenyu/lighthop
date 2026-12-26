@@ -40,6 +40,7 @@ inline constexpr std::uint8_t kInnerPointer = 0x14;
 inline constexpr std::uint8_t kInnerVideoRequest = 0x15;
 inline constexpr std::uint8_t kInnerKeyTap = 0x16;
 inline constexpr std::uint8_t kInnerSessionEnd = 0x17;
+inline constexpr std::uint8_t kInnerInputHold = 0x18;
 
 enum class Role : std::uint8_t {
     Controller = 1,

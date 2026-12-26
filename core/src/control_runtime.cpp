@@ -856,6 +856,10 @@ bool ControlRuntime::start_session_pump(
                 }
 #if !defined(LH_CONTROLLER_ONLY) || !LH_CONTROLLER_ONLY
                 const bool tap = f.inner_type == e2ee::kInnerKeyTap;
+                if (host && f.inner_type == e2ee::kInnerInputHold) {
+                    ledger.confirm_held(f.payload, timestamp);
+                    return;
+                }
                 if (host && (tap || f.inner_type == e2ee::kInnerKeyEvent)) {
                     input::KeyEvent key{};
                     if (!input::decode_key_event(f.payload.data(), f.payload.size(), key)) return;
@@ -1336,15 +1340,19 @@ void ControlRuntime::set_video_sink(VideoSink::Callback callback) {
 }
 
 lh_error_t ControlRuntime::send_pointer(std::uint32_t action, std::int32_t x, std::int32_t y) {
-    auto body = input::encode_pointer({action, x, y});
-    if (body.empty()) return LH_ERR_INVALID_ARG;
+    const bool held = action == LH_POINTER_BUTTON_HELD;
+    const input::PointerEvent event{held ? LH_POINTER_BUTTON_DOWN : action, x, y};
+    if (!event.valid()) return LH_ERR_INVALID_ARG;
     std::shared_ptr<transport::TransportSession> session;
     {
         std::lock_guard lock(session_mu_);
         if (metrics_.role == "controller") session = active_transport_;
     }
     if (!session) return LH_ERR_INVALID_STATE;
-    return session->send_app_data(e2ee::kInnerPointer, body);
+    if (held) {
+        return session->send_app_data(e2ee::kInnerInputHold, input::encode_input_hold(static_cast<std::uint8_t>(x), {}));
+    }
+    return session->send_app_data(e2ee::kInnerPointer, input::encode_pointer(event));
 }
 
 lh_error_t ControlRuntime::send_key_tap(std::uint16_t hid_usage, std::uint8_t modifier_mask, bool reset_input) {

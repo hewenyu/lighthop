@@ -34,6 +34,8 @@ X11 被控端采集根窗口并叠加光标，按比例限制在 1600 × 900 以
 
 被控端在连接应答中声明 `key_tap: true` 时，主控将一次虚拟按键编码为一条 `kInnerKeyTap` 消息，载荷使用按下状态的 `KeyEvent`。被控端在同一次处理中按下按键，再松开按键和修饰键。对端未声明该能力时，主控核心连续发送按下和松开两条 `kInnerKeyEvent`。
 
+X11 远控窗口按住键鼠或 Android 长按拖动时，主控周期发送 `kInnerInputHold`。载荷为一字节鼠标按键掩码，后接按升序排列的 16 位大端 HID 键码。仅当按住的键鼠集合非空且与被控端记录完全相同时，才更新输入心跳。确认消息不会产生按键事件。输入超时、重置或断开时释放全部按键。
+
 ## 内部组件
 
 - `include/lighthop/handle_table.hpp`：线程安全代际句柄表 `HandleTable<T>`；会话槽位存放堆分配 `std::shared_ptr<SessionControl>`，避免扩容悬垂。

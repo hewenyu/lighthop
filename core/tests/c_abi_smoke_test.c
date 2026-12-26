@@ -70,6 +70,9 @@ int main(void) {
     CHECK(lh_engine_send_pointer(engine, LH_POINTER_TAP, -1, 65535) == LH_ERR_INVALID_ARG);
     CHECK(lh_engine_send_pointer(engine, LH_POINTER_RELATIVE, 1, 2) == LH_ERR_INVALID_STATE);
     CHECK(lh_engine_send_pointer(engine, LH_POINTER_CLICK, 3, 0) == LH_ERR_INVALID_ARG);
+    CHECK(lh_engine_send_pointer(engine, LH_POINTER_BUTTON_HELD, 1, 0) == LH_ERR_INVALID_STATE);
+    CHECK(lh_engine_send_pointer(engine, LH_POINTER_BUTTON_HELD, 3, 0) == LH_ERR_INVALID_ARG);
+    CHECK(lh_engine_send_pointer(engine, LH_POINTER_BUTTON_HELD, 1, 2) == LH_ERR_INVALID_ARG);
     CHECK(lh_engine_reset_input(engine) == LH_OK);
 
     CHECK(lh_session_create(engine, &session) == LH_OK);

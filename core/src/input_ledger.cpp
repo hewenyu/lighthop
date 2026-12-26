@@ -139,6 +139,21 @@ void AntiStuckKeyLedger::heartbeat(std::uint64_t now_us) noexcept {
     last_heartbeat_us_ = now_us;
 }
 
+std::vector<std::uint8_t> encode_input_hold(std::uint8_t buttons, const std::set<std::uint16_t>& keys) {
+    std::vector<std::uint8_t> state(1 + keys.size() * 2);
+    state[0] = buttons;
+    std::size_t offset = 1;
+    for (const auto key : keys) {
+        write_u16_be(state.data() + offset, key);
+        offset += 2;
+    }
+    return state;
+}
+
+void AntiStuckKeyLedger::confirm_held(const std::vector<std::uint8_t>& state, std::uint64_t now_us) {
+    if (!empty() && state == encode_input_hold(held_mouse_buttons_, held_keys_)) heartbeat(now_us);
+}
+
 void AntiStuckKeyLedger::check_timeout(std::uint64_t now_us, IInputSink& sink) {
     if (last_heartbeat_us_ == 0u || empty()) return;
     if (now_us >= last_heartbeat_us_ + heartbeat_timeout_us_) {

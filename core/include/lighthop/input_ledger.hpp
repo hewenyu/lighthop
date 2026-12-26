@@ -74,6 +74,7 @@ public:
     bool apply_key(const KeyEvent& ev, std::uint64_t now_us, IInputSink& sink);
     bool apply_mouse_button(const MouseButtonEvent& ev, std::uint64_t now_us, IInputSink& sink);
     void heartbeat(std::uint64_t now_us) noexcept;
+    void confirm_held(const std::vector<std::uint8_t>& state, std::uint64_t now_us);
     void check_timeout(std::uint64_t now_us, IInputSink& sink);
     void on_input_reset(IInputSink& sink);
     void on_disconnect(IInputSink& sink);
@@ -90,6 +91,7 @@ private:
     std::uint8_t held_mouse_buttons_ = 0;
 };
 
+std::vector<std::uint8_t> encode_input_hold(std::uint8_t buttons, const std::set<std::uint16_t>& keys);
 std::vector<std::uint8_t> encode_key_event(const KeyEvent& ev);
 bool decode_key_event(const std::uint8_t* data, std::size_t len, KeyEvent& out);
 std::vector<std::uint8_t> encode_mouse_button_event(const MouseButtonEvent& ev);

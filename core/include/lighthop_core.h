@@ -173,6 +173,7 @@ lh_error_t lh_ipc_stop(lh_engine_t* engine);
 #define LH_POINTER_BUTTON_UP 5u
 #define LH_POINTER_CLICK 6u
 #define LH_POINTER_TAP 7u
+#define LH_POINTER_BUTTON_HELD 8u
 
 /** A complete H.264 Annex B access unit. Data is valid only during this call.
  * Copy it before returning. Do not re-enter the engine from the callback. */
@@ -185,7 +186,8 @@ typedef void (*lh_video_sink_fn)(
 lh_error_t lh_engine_set_video_sink(lh_engine_t* engine, lh_video_sink_fn sink, void* user_data);
 
 /** Absolute and tap coordinates range from 0 to 65535. Relative and scroll
- * use signed deltas. Button actions use x = 1 (left), 2 (right), 4 (middle), y = 0. */
+ * use signed deltas. Button actions use x = 1 (left), 2 (right), 4 (middle), y = 0.
+ * BUTTON_HELD confirms a continuing single-button drag without pressing the button again. */
 lh_error_t lh_engine_send_pointer(lh_engine_t* engine, uint32_t action, int32_t x, int32_t y);
 lh_error_t lh_engine_reset_input(lh_engine_t* engine);
 

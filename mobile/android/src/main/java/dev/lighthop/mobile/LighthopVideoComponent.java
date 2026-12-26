@@ -18,7 +18,8 @@ import java.util.HashMap;
 import java.util.Map;
 
 public final class LighthopVideoComponent implements NshComponent, TextureView.SurfaceTextureListener {
-    private static final int ABSOLUTE = 1, RELATIVE = 2, SCROLL = 3, DOWN = 4, UP = 5, CLICK = 6, TAP = 7;
+    private static final int ABSOLUTE = 1, RELATIVE = 2, SCROLL = 3, DOWN = 4, UP = 5, CLICK = 6, TAP = 7, HELD = 8;
+    private static final long DRAG_CONFIRM_INTERVAL_MS = 32;
     private final NshComponentContext context;
     private final long core;
     private final FrameLayout viewport;
@@ -27,6 +28,7 @@ public final class LighthopVideoComponent implements NshComponent, TextureView.S
     private final RectF image = new RectF();
     private final int slop;
     private final Runnable hold = this::startDrag;
+    private final Runnable confirmDrag = this::confirmDrag;
     private volatile int surfaceGeneration;
     private int width, height;
     private float zoom = 1f, panX, panY;
@@ -74,8 +76,9 @@ public final class LighthopVideoComponent implements NshComponent, TextureView.S
 
     @Override public void setProp(String name, Object value) {
         if ("mode".equals(name)) {
-            cancelDrag();
-            direct = "direct".equals(value);
+            boolean next = "direct".equals(value);
+            if (next != direct) cancelDrag();
+            direct = next;
         } else if ("zoomReset".equals(name)) {
             zoom = 1f;
             panX = panY = 0f;
@@ -133,11 +136,19 @@ public final class LighthopVideoComponent implements NshComponent, TextureView.S
     private void startDrag() {
         if (!attached || twoFingers || moved || (direct && !absolute(ABSOLUTE, lastX, lastY))) return;
         dragging = true;
+        video.postDelayed(confirmDrag, DRAG_CONFIRM_INTERVAL_MS);
         send(DOWN, 1, 0);
+    }
+
+    private void confirmDrag() {
+        if (!dragging || !attached) return;
+        video.postDelayed(confirmDrag, DRAG_CONFIRM_INTERVAL_MS);
+        send(HELD, 1, 0);
     }
 
     private void cancelDrag() {
         video.removeCallbacks(hold);
+        video.removeCallbacks(confirmDrag);
         if (dragging) send(UP, 1, 0);
         dragging = false;
     }

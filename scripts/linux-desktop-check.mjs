@@ -24,6 +24,29 @@ async function checkVirtualKeyboard(ctrl, readEvents) {
   if (keys.join() !== expected.join()) throw new Error('Expected two separate taps Shift+C and c, got ' + keys)
 }
 
+async function checkPausedDrag(id, readEvents) {
+  const waitFor = async pattern => {
+    const deadline = Date.now() + 3000
+    while (!pattern.test(readEvents())) {
+      if (Date.now() > deadline) throw new Error('Missing drag event ' + pattern + ': ' + readEvents().slice(-900))
+      await delay(25)
+    }
+  }
+  command(process.env, 'xdotool', ['mousemove', '--window', id, '270', '170', 'keydown', 'Shift_L', 'mousedown', '1'])
+  try {
+    await waitFor(/ButtonPress event/)
+    await delay(2100)
+    if (/ButtonRelease event|KeyRelease event/.test(readEvents())) {
+      throw new Error('Host released Shift or button 1 while the drag was paused')
+    }
+    command(process.env, 'xdotool', ['mousemove', '--window', id, '300', '180'])
+    await waitFor(/MotionNotify event,.*\n.*\n.*state 0x101,/)
+  } finally {
+    command(process.env, 'xdotool', ['mouseup', '1', 'keyup', 'Shift_L'])
+  }
+  await waitFor(/ButtonRelease event[\s\S]*KeyRelease event/)
+}
+
 export function startDesktopCheck(hostEnv, children, tempDir) {
   if (!hostEnv.DISPLAY || !hostEnv.XAUTHORITY || !process.env.DISPLAY || hostEnv.DISPLAY === process.env.DISPLAY) {
     throw new Error('Run scripts/verify-linux-desktop.sh with separate virtual displays')
@@ -61,7 +84,9 @@ export function startDesktopCheck(hostEnv, children, tempDir) {
         await ctrl.waitForEvent(e => e.event === 'session.metrics' && e.active && !e.relativeMouse, 2500, 'Esc to unlock mouse')
         log = ''
         await checkVirtualKeyboard(ctrl, () => log)
-        console.log(`Linux desktop [${path}]: verified H.264 pixels, mouse, keyboard and virtual key taps on separate X servers`)
+        log = ''
+        await checkPausedDrag(id, () => log)
+        console.log(`Linux desktop [${path}]: verified H.264 pixels, mouse, paused drag, keyboard and virtual key taps on separate X servers`)
         return
       }
       await delay(25)
