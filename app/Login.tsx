@@ -27,7 +27,7 @@ function Field(props: {
         <Input
           testID={props.id}
           accessibilityLabel={props.label}
-          class="flex-1 h-12 text-[15px] text-foreground bg-transparent border-0 px-0 py-0"
+          class="flex-1 h-12 text-[15px] text-foreground placeholder:text-muted-foreground bg-transparent border-0 px-0 py-0"
           value={props.value}
           placeholder={props.placeholder}
           keyboardType={props.id === "server-address" ? "url" : "default"}

@@ -10,7 +10,7 @@ Status: implemented
 
 在加密会话中追加画面请求、H.264 分片和指针消息，复用分片器、输入账本和路径迁移。Linux 可选 X11 适配器使用 Xlib、Xfixes、XTest、libyuv 和 OpenH264。Android 通过 C ABI 接收视频，交给 MediaCodec 解码到 TextureView。手势与画面共用缩放、平移和留白计算。
 
-主控按需请求视频，后台暂停接收，回前台请求关键帧。Android 主界面持有核心与会话。ADB 和桌面启动的 Intent 动作不同，采用 `singleTask` 复用主界面，避免重复登录或引入全局核心。
+主控按需请求视频，后台暂停接收，回前台请求关键帧。Android 主界面持有核心与会话。ADB 和桌面启动的 Intent 动作不同，采用 `singleTask` 复用主界面，避免重复登录或引入全局核心。深浅色切换仍可能在同一任务中重建 Activity 并销毁核心，因此由 `NshView` 处理 `uiMode` 变更。
 
 Android 触控和切后台时的输入重置可能来自主线程。直接写 WebSocket 会触发 `NetworkOnMainThreadException` 并断开中继。每条连接用一个后台线程按序发送，限制排队长度和关闭等待时间，避免网络阻塞拖住界面。
 
