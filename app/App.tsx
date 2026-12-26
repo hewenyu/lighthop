@@ -78,6 +78,7 @@ function App() {
   let editedServer = false;
   let editedQuality = false;
   let latestRefresh = 0;
+  let changingSharing = false;
   void Storage.getItem("lighthop.server").then((address) => {
     if (!disposed && !editedServer && address && serverAddress.test(address)) {
       server.set(address);
@@ -148,7 +149,8 @@ function App() {
         alert.set(event);
         return;
       case "session.metrics":
-        if (!event.active && metrics().active) void refresh();
+        // Changing sharing already refreshes on success and reports local revocation on failure.
+        if (!event.active && metrics().active && !changingSharing) void refresh();
         if (event.active && !metrics().active) settings.set(false);
         metrics.set(event);
         return;
@@ -318,6 +320,7 @@ function App() {
   function toggleHost() {
     const enable = !sharing();
     void run(async (client) => {
+      changingSharing = true;
       try {
         sharing.set((await client.setHostEnabled(enable)).enabled);
       } catch (error) {
@@ -329,6 +332,8 @@ function App() {
           return;
         }
         throw error;
+      } finally {
+        changingSharing = false;
       }
       await refresh();
     }, "无法同步远程控制权限，请重新登录");
