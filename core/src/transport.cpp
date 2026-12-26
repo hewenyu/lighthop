@@ -628,8 +628,9 @@ lh_error_t TransportSession::perform_handshake_controller(
     return LH_ERR_TIMEOUT;
 }
 
-lh_error_t TransportSession::perform_handshake_host(e2ee::HostSessionAuthorizer& authorizer, int timeout_ms) {
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+lh_error_t TransportSession::perform_handshake_host(e2ee::HostSessionAuthorizer& authorizer, int phase_timeout_ms) {
+    const auto phase_timeout = std::chrono::milliseconds(phase_timeout_ms);
+    auto deadline = std::chrono::steady_clock::now() + phase_timeout;
     std::uint8_t buf[2048];
     bool msg2_sent = false;
     std::vector<std::uint8_t> msg2;
@@ -644,6 +645,7 @@ lh_error_t TransportSession::perform_handshake_host(e2ee::HostSessionAuthorizer&
                     const lh_error_t rc = e2ee_->accept_handshake_msg1_and_create_msg2(raw, authorizer, msg2, std::chrono::steady_clock::now());
                     if (rc != LH_OK) return rc;
                     msg2_sent = true;
+                    deadline = std::chrono::steady_clock::now() + phase_timeout;
                 }
                 if (pk == PathKind::P2P) {
                     std::lock_guard<std::mutex> lock(mu_);

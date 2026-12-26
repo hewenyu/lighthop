@@ -125,7 +125,7 @@ public:
     );
     lh_error_t perform_handshake_host(
         e2ee::HostSessionAuthorizer& authorizer,
-        int timeout_ms = 3000
+        int phase_timeout_ms = 3000
     );
 
     lh_error_t send_app_data(std::uint8_t inner_type, std::span<const std::uint8_t> payload);
