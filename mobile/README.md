@@ -5,7 +5,7 @@
 ## 目录结构
 
 - `android/`：Android Controller-Only 薄宿主（包名 `dev.lighthop.mobile`，`minSdkVersion=26`，仅声明 `android.permission.INTERNET`）。
-  - `cpp/` 使用 NDK 构建 `arm64-v8a` 或 `x86_64` 的 JNI 桥接，强制主控裁剪。APK 中的原生库不压缩，ELF 和 ZIP 均按 16 KiB 对齐。视频经有界队列送入 `AMediaCodec`，通过 `ANativeWindow` 渲染到 `TextureView`。退后台发送 `INPUT_RESET`。
+  - `cpp/` 使用 NDK 构建 `arm64-v8a` 或 `x86_64` 的 JNI 桥接，强制主控裁剪。APK 中的原生库不压缩，ELF 和 ZIP 均按 16 KiB 对齐。视频经有界队列送入 `AMediaCodec`，通过 `ANativeWindow` 渲染到 `TextureView`。退到后台时发送 `INPUT_RESET`。窗口隐藏后解除视频回调、释放解码器，恢复显示时请求关键帧。
   - `src/main/java/dev/lighthop/mobile/`：`MainActivity`（嵌入 `com.longbridge.nsh.NshView`）、`LighthopVideoComponent`（注册 `"lighthop.video"`）、`KeystoreBridge`（Android Keystore AES-256-GCM 主密钥加解封）、`AndroidNetBridge`（零第三方依赖系统 TLS / 自定义 CA PEM HTTP 与 RFC 6455 WSS 桥接）、`LighthopCoreBridge`。
 - `ios/`：iOS Controller-Only 薄宿主（Bundle ID `dev.lighthop.mobile`，`MinimumOSVersion=15.0`，无 ReplayKit 广播扩展）。
   - `Bridge/`：Objective-C++ `LighthopCoreBridge`，托管进程内 C++ 核心与 `AVSampleBufferDisplayLayer` / `VideoToolbox` 硬件解码视图。

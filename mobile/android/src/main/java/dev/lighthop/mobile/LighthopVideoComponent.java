@@ -35,7 +35,17 @@ public final class LighthopVideoComponent implements NshComponent, TextureView.S
     public LighthopVideoComponent(NshComponentContext context, long coreHandle) {
         this.context = context;
         core = coreHandle;
-        video = new TextureView(context.getContext());
+        video = new TextureView(context.getContext()) {
+            @Override protected void onWindowVisibilityChanged(int visibility) {
+                super.onWindowVisibilityChanged(visibility);
+                if (getSurfaceTextureListener() != LighthopVideoComponent.this) return;
+                if (visibility != View.VISIBLE) {
+                    detach();
+                } else if (isAvailable()) {
+                    attach(getSurfaceTexture());
+                }
+            }
+        };
         video.setOpaque(false);
         video.setSurfaceTextureListener(this);
         video.addOnLayoutChangeListener((view, left, top, right, bottom, l, t, r, b) -> layoutVideo());
@@ -189,7 +199,11 @@ public final class LighthopVideoComponent implements NshComponent, TextureView.S
     }
 
     @Override public void onSurfaceTextureAvailable(SurfaceTexture texture, int w, int h) {
-        if (core == 0) return;
+        if (video.getWindowVisibility() == View.VISIBLE) attach(texture);
+    }
+
+    private void attach(SurfaceTexture texture) {
+        if (attached || texture == null || core == 0) return;
         attached = true;
         Surface surface = new Surface(texture);
         try {
