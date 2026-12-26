@@ -376,6 +376,28 @@ std::string SealedFileKeyStore::blob_path(std::string_view kind, std::string_vie
     return (std::filesystem::path(dir_) / (slot_hash_hex(kind, name) + ".seal")).string();
 }
 
+namespace {
+
+struct KeyWrapperRegistry {
+    std::mutex mu;
+    MasterKeyWrapFn wrap;
+    MasterKeyUnwrapFn unwrap;
+};
+
+KeyWrapperRegistry& wrapper_registry() {
+    static KeyWrapperRegistry reg;
+    return reg;
+}
+
+}
+
+void set_platform_master_key_wrapper(MasterKeyWrapFn wrap_fn, MasterKeyUnwrapFn unwrap_fn) {
+    auto& reg = wrapper_registry();
+    std::lock_guard<std::mutex> lock(reg.mu);
+    reg.wrap = std::move(wrap_fn);
+    reg.unwrap = std::move(unwrap_fn);
+}
+
 lh_error_t SealedFileKeyStore::ensure_master_key_locked(std::array<std::uint8_t, 32>& key_out) {
     if (key_loaded_) {
         key_out = master_key_;
@@ -390,8 +412,55 @@ lh_error_t SealedFileKeyStore::ensure_master_key_locked(std::array<std::uint8_t,
 #endif
 
     const std::string key_file = (std::filesystem::path(dir_) / "master.key").string();
+    const std::string wrapped_key_file = (std::filesystem::path(dir_) / "master.key.wrapped").string();
     std::vector<std::uint8_t> raw;
     bool found = false;
+
+    MasterKeyWrapFn wrap_fn;
+    MasterKeyUnwrapFn unwrap_fn;
+    {
+        auto& reg = wrapper_registry();
+        std::lock_guard<std::mutex> lock(reg.mu);
+        wrap_fn = reg.wrap;
+        unwrap_fn = reg.unwrap;
+    }
+    if (wrap_fn && unwrap_fn) {
+        std::vector<std::uint8_t> wrapped;
+        bool wrapped_found = false;
+        if (!read_file_bytes(wrapped_key_file, wrapped, wrapped_found)) return LH_ERR_IO;
+        if (wrapped_found && !wrapped.empty()) {
+            std::vector<std::uint8_t> unwrapped;
+            if (!unwrap_fn(wrapped, unwrapped) || unwrapped.size() != 32u) {
+                if (!unwrapped.empty()) secure_zero(unwrapped.data(), unwrapped.size());
+                return LH_ERR_CRYPTO;
+            }
+            std::copy(unwrapped.begin(), unwrapped.end(), master_key_.begin());
+            secure_zero(unwrapped.data(), unwrapped.size());
+            key_loaded_ = true;
+            key_out = master_key_;
+            return LH_OK;
+        }
+        bool plain_found = false;
+        std::vector<std::uint8_t> plain_existing;
+        if (read_file_bytes(key_file, plain_existing, plain_found) && plain_found && plain_existing.size() == 32u) {
+            std::copy(plain_existing.begin(), plain_existing.end(), master_key_.begin());
+            secure_zero(plain_existing.data(), plain_existing.size());
+        } else if (!random_bytes(master_key_.data(), master_key_.size())) {
+            return LH_ERR_CRYPTO;
+        }
+        std::vector<std::uint8_t> new_wrapped;
+        if (wrap_fn(master_key_, new_wrapped) && !new_wrapped.empty() && write_file_owner_only(wrapped_key_file, new_wrapped)) {
+            if (plain_found) {
+                std::error_code rm_ec;
+                std::filesystem::remove(key_file, rm_ec);
+            }
+            key_loaded_ = true;
+            key_out = master_key_;
+            return LH_OK;
+        }
+        secure_zero(master_key_.data(), master_key_.size());
+        return LH_ERR_CRYPTO;
+    }
 
 #if defined(__APPLE__)
     if (use_os_keychain_) {
@@ -419,7 +488,14 @@ lh_error_t SealedFileKeyStore::ensure_master_key_locked(std::array<std::uint8_t,
             }
             CFRelease(result);
         }
-        if (!random_bytes(master_key_.data(), master_key_.size())) {
+        bool have_key = false;
+        std::vector<std::uint8_t> existing_file;
+        if (read_file_bytes(key_file, existing_file, found) && found && existing_file.size() == 32u) {
+            std::copy(existing_file.begin(), existing_file.end(), master_key_.begin());
+            secure_zero(existing_file.data(), existing_file.size());
+            have_key = true;
+        }
+        if (!have_key && !random_bytes(master_key_.data(), master_key_.size())) {
             CFRelease(svc);
             CFRelease(acct);
             return LH_ERR_CRYPTO;
@@ -444,6 +520,18 @@ lh_error_t SealedFileKeyStore::ensure_master_key_locked(std::array<std::uint8_t,
             key_out = master_key_;
             return LH_OK;
         }
+        if (have_key) {
+            key_loaded_ = true;
+            key_out = master_key_;
+            return LH_OK;
+        }
+        if (!write_file_owner_only(key_file, master_key_)) {
+            secure_zero(master_key_.data(), master_key_.size());
+            return LH_ERR_IO;
+        }
+        key_loaded_ = true;
+        key_out = master_key_;
+        return LH_OK;
     }
 #else
     (void)use_os_keychain_;

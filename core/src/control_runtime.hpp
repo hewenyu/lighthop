@@ -97,6 +97,8 @@ public:
     lh_error_t probe_p2p(std::string_view ip, std::uint16_t port);
     lh_error_t start_hosting();
     lh_error_t reset_input_state();
+    lh_error_t send_key_event(std::uint16_t hid_usage, bool pressed, std::uint8_t modifier_mask = 0);
+    lh_error_t send_ctrl_alt_del();
     lh_error_t disconnect_session();
     SessionMetrics current_metrics() const;
 
@@ -142,7 +144,7 @@ private:
     crypto::Ed25519KeyPair identity_;
     bool identity_loaded_ = false;
     std::unique_ptr<crypto::IKeyStore> keystore_;
-    std::unique_ptr<control::ControlClient> client_;
+    std::shared_ptr<control::ControlClient> client_;
 
     std::mutex sig_mu_;
     std::condition_variable sig_cv_;

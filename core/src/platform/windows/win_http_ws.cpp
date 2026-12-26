@@ -81,6 +81,30 @@ bool verify_custom_ca_for_handle(HINTERNET req, const std::string& ca_pem) {
     return ok;
 }
 
+struct CustomCaContext {
+    const std::string* ca_pem = nullptr;
+    bool failed = false;
+    bool closed_in_cb = false;
+};
+
+void CALLBACK custom_ca_status_cb(
+    HINTERNET hInternet,
+    DWORD_PTR dwContext,
+    DWORD dwInternetStatus,
+    LPVOID,
+    DWORD
+) {
+    if (dwInternetStatus != WINHTTP_CALLBACK_STATUS_SENDING_REQUEST || dwContext == 0) return;
+    auto* ctx = reinterpret_cast<CustomCaContext*>(dwContext);
+    if (ctx->ca_pem == nullptr || ctx->ca_pem->empty()) return;
+    if (!verify_custom_ca_for_handle(hInternet, *ctx->ca_pem)) {
+        ctx->failed = true;
+        ctx->closed_in_cb = true;
+        (void)::WinHttpSetStatusCallback(hInternet, nullptr, 0, 0);
+        (void)::WinHttpCloseHandle(hInternet);
+    }
+}
+
 class WinHttpClient final : public IHttpClient {
 public:
     lh_error_t request(
@@ -111,9 +135,12 @@ public:
         HINTERNET req = ::WinHttpOpenRequest(conn, wmethod.c_str(), wtarget.c_str(), nullptr, nullptr, nullptr, flags);
         if (!req) { ::WinHttpCloseHandle(conn); ::WinHttpCloseHandle(session); return LH_ERR_IO; }
 
+        CustomCaContext ca_ctx{};
         if (parsed.is_tls && !tls.ca_cert_pem.empty()) {
             DWORD sec_flags = SECURITY_FLAG_IGNORE_UNKNOWN_CA;
             (void)::WinHttpSetOption(req, WINHTTP_OPTION_SECURITY_FLAGS, &sec_flags, sizeof(sec_flags));
+            ca_ctx.ca_pem = &tls.ca_cert_pem;
+            (void)::WinHttpSetStatusCallback(req, custom_ca_status_cb, WINHTTP_CALLBACK_FLAG_SEND_REQUEST, 0);
         }
 
         std::wstring hdrs;
@@ -127,7 +154,15 @@ public:
             body.empty() ? WINHTTP_NO_REQUEST_DATA : const_cast<char*>(body.data()),
             static_cast<DWORD>(body.size()),
             static_cast<DWORD>(body.size()),
-            0);
+            parsed.is_tls && !tls.ca_cert_pem.empty() ? reinterpret_cast<DWORD_PTR>(&ca_ctx) : 0);
+        if (!ca_ctx.closed_in_cb && parsed.is_tls && !tls.ca_cert_pem.empty()) {
+            (void)::WinHttpSetStatusCallback(req, nullptr, 0, 0);
+        }
+        if (ca_ctx.failed) {
+            if (!ca_ctx.closed_in_cb) ::WinHttpCloseHandle(req);
+            ::WinHttpCloseHandle(conn); ::WinHttpCloseHandle(session);
+            return LH_ERR_AUTH_FAILED;
+        }
         if (!sent || !::WinHttpReceiveResponse(req, nullptr)) {
             ::WinHttpCloseHandle(req); ::WinHttpCloseHandle(conn); ::WinHttpCloseHandle(session);
             return LH_ERR_IO;
@@ -194,9 +229,12 @@ public:
         }
         (void)::WinHttpSetTimeouts(req, connect_tmo, connect_tmo, connect_tmo, connect_tmo);
 
+        CustomCaContext ca_ctx{};
         if (parsed.is_tls && !tls.ca_cert_pem.empty()) {
             DWORD sec_flags = SECURITY_FLAG_IGNORE_UNKNOWN_CA;
             (void)::WinHttpSetOption(req, WINHTTP_OPTION_SECURITY_FLAGS, &sec_flags, sizeof(sec_flags));
+            ca_ctx.ca_pem = &tls.ca_cert_pem;
+            (void)::WinHttpSetStatusCallback(req, custom_ca_status_cb, WINHTTP_CALLBACK_FLAG_SEND_REQUEST, 0);
         }
         (void)::WinHttpSetOption(req, WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET, nullptr, 0);
 
@@ -208,7 +246,17 @@ public:
             req,
             hdrs.empty() ? WINHTTP_NO_ADDITIONAL_HEADERS : hdrs.c_str(),
             static_cast<DWORD>(hdrs.size()),
-            WINHTTP_NO_REQUEST_DATA, 0, 0, 0);
+            WINHTTP_NO_REQUEST_DATA, 0, 0,
+            parsed.is_tls && !tls.ca_cert_pem.empty() ? reinterpret_cast<DWORD_PTR>(&ca_ctx) : 0);
+        if (!ca_ctx.closed_in_cb && parsed.is_tls && !tls.ca_cert_pem.empty()) {
+            (void)::WinHttpSetStatusCallback(req, nullptr, 0, 0);
+        }
+        if (ca_ctx.failed) {
+            if (!ca_ctx.closed_in_cb) ::WinHttpCloseHandle(req);
+            ::WinHttpCloseHandle(conn);
+            ::WinHttpCloseHandle(sess);
+            return LH_ERR_AUTH_FAILED;
+        }
         if (!sent || !::WinHttpReceiveResponse(req, nullptr)) {
             ::WinHttpCloseHandle(req);
             ::WinHttpCloseHandle(conn);

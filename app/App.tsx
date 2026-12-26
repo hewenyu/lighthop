@@ -59,8 +59,12 @@ function App() {
   const endpoint = readEffectiveEndpoint();
   const isControllerOnly = Boolean(host.params.controllerOnly);
   const bgToken = signal(0);
+  let bridge: SessionBridge | null = null;
   host.on("app.backgrounded", () => {
     bgToken.set(bgToken() + 1);
+    if (bridge && !bridge.isClosed) {
+      void bridge.resetInputState().catch(() => {});
+    }
   });
   const draftServer = signal(defaultServer);
   const savedServer = signal(defaultServer);
@@ -97,8 +101,6 @@ function App() {
     relativeMouse: false,
     muted: false,
   });
-
-  let bridge: SessionBridge | null = null;
 
   const refreshDevices = async () => {
     if (!bridge || bridge.isClosed || !loggedInUser()) return;
@@ -743,6 +745,30 @@ function App() {
             sessionId={hudMetrics().peerDeviceId}
             profile={hudMetrics().profile}
             backgroundToken={bgToken}
+            onInputReset={() => {
+              if (bridge && !bridge.isClosed) {
+                void bridge.resetInputState().catch(() => {});
+              }
+            }}
+            onSpecialKey={(_label, hidUsage, modifiers) => {
+              if (!bridge || bridge.isClosed) return;
+              let mask = 0;
+              for (const m of modifiers) {
+                if (m === "ctrl") mask |= 1;
+                else if (m === "shift") mask |= 2;
+                else if (m === "alt") mask |= 4;
+                else if (m === "meta") mask |= 8;
+              }
+              void bridge
+                .sendKey(hidUsage, true, mask)
+                .then(() => bridge?.sendKey(hidUsage, false, mask))
+                .catch(() => {});
+            }}
+            onCtrlAltDel={() => {
+              if (bridge && !bridge.isClosed) {
+                void bridge.sendCtrlAltDel().catch(() => {});
+              }
+            }}
             onDisconnect={() => {
               void disconnectRemote();
             }}

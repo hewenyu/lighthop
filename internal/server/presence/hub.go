@@ -201,8 +201,15 @@ func (h *Hub) Connect(device store.Device, familyID string, conn *ws.Conn) uint6
 		lastSeenAt:        now,
 	}
 
-	var replaced *connEntry
-	var notifyOnline []*connEntry
+	var (
+		replaced            *connEntry
+		notifyOnline        []*connEntry
+		replacedByePeers    []struct {
+			peer   *connEntry
+			sessID string
+		}
+		replacedClearedHost []string
+	)
 
 	h.mu.Lock()
 	if h.closed {
@@ -210,11 +217,40 @@ func (h *Hub) Connect(device store.Device, familyID string, conn *ws.Conn) uint6
 		entry.closeConn()
 		return 0
 	}
+	userSet := h.byUser[device.UserID]
 	if prev := h.byDevice[device.ID]; prev != nil {
 		replaced = prev
+		if userSet != nil {
+			if prev.busySessionID != "" && prev.busyPeerDeviceID != "" {
+				if peer := userSet[prev.busyPeerDeviceID]; peer != nil && peer != prev {
+					replacedByePeers = append(replacedByePeers, struct {
+						peer   *connEntry
+						sessID string
+					}{peer: peer, sessID: prev.busySessionID})
+					if peer.busySessionID == prev.busySessionID {
+						peer.busySessionID = ""
+						peer.busyPeerDeviceID = ""
+						peer.busyAccepted = false
+						replacedClearedHost = append(replacedClearedHost, peer.deviceID)
+					}
+				}
+			}
+			for _, peer := range userSet {
+				if peer != prev && peer.busySessionID != "" && peer.busyPeerDeviceID == device.ID {
+					sid := peer.busySessionID
+					peer.busySessionID = ""
+					peer.busyPeerDeviceID = ""
+					peer.busyAccepted = false
+					replacedByePeers = append(replacedByePeers, struct {
+						peer   *connEntry
+						sessID string
+					}{peer: peer, sessID: sid})
+					replacedClearedHost = append(replacedClearedHost, peer.deviceID)
+				}
+			}
+		}
 	}
 	h.byDevice[device.ID] = entry
-	userSet := h.byUser[device.UserID]
 	if userSet == nil {
 		userSet = make(map[string]*connEntry)
 		h.byUser[device.UserID] = userSet
@@ -229,6 +265,17 @@ func (h *Hub) Connect(device store.Device, familyID string, conn *ws.Conn) uint6
 
 	if replaced != nil {
 		go replaced.closeConn()
+		for _, bp := range replacedByePeers {
+			h.sendJSON(bp.peer, SignalMessage{
+				Type:         "signal.bye",
+				SessionID:    bp.sessID,
+				FromDeviceID: device.ID,
+				Reason:       "peer_reconnected",
+			})
+		}
+		for _, hostID := range replacedClearedHost {
+			h.broadcastBusyUpdate(device.UserID, hostID, false)
+		}
 	} else {
 		h.broadcastPresence(notifyOnline, device.ID, true, false)
 	}
@@ -250,10 +297,12 @@ func (h *Hub) Disconnect(deviceID string, connID uint64) {
 		return
 	}
 	var (
-		removed     *connEntry
-		busyPeer    *connEntry
-		busySessID  string
-		notifyPeers []*connEntry
+		removed           *connEntry
+		busyPeer          *connEntry
+		busySessID        string
+		clearedBusyPeerID string
+		userID            string
+		notifyPeers       []*connEntry
 	)
 
 	h.mu.Lock()
@@ -263,6 +312,7 @@ func (h *Hub) Disconnect(deviceID string, connID uint64) {
 		return
 	}
 	removed = cur
+	userID = cur.userID
 	delete(h.byDevice, deviceID)
 	if userSet := h.byUser[cur.userID]; userSet != nil {
 		if userSet[deviceID] == cur {
@@ -276,14 +326,19 @@ func (h *Hub) Disconnect(deviceID string, connID uint64) {
 					peer.busySessionID = ""
 					peer.busyPeerDeviceID = ""
 					peer.busyAccepted = false
+					clearedBusyPeerID = peer.deviceID
 				}
 			}
 		}
 		for _, peer := range userSet {
 			if peer.busySessionID != "" && peer.busyPeerDeviceID == deviceID {
+				if busySessID == "" {
+					busySessID = peer.busySessionID
+				}
 				peer.busySessionID = ""
 				peer.busyPeerDeviceID = ""
 				peer.busyAccepted = false
+				clearedBusyPeerID = peer.deviceID
 				if busyPeer == nil {
 					busyPeer = peer
 				}
@@ -304,6 +359,9 @@ func (h *Hub) Disconnect(deviceID string, connID uint64) {
 			FromDeviceID: deviceID,
 			Reason:       "peer_disconnected",
 		})
+	}
+	if clearedBusyPeerID != "" {
+		h.broadcastBusyUpdate(userID, clearedBusyPeerID, false)
 	}
 	if len(notifyPeers) > 0 {
 		h.broadcastPresence(notifyPeers, deviceID, false, false)

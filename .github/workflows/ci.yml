@@ -13,7 +13,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-15-intel, windows-latest]
+        os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -22,7 +22,7 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 24
 
       - uses: actions/setup-go@v7.1.0
         with:
@@ -104,8 +104,10 @@ jobs:
         shell: bash
         run: |
           node scripts/governance/verify-doc-budgets.mjs
-          node scripts/governance/verify-agent-notes.mjs
+          node scripts/governance/verify-agent-notes.mjs --warn-words 900
           node scripts/governance/verify-md-links.mjs
+          node scripts/governance/verify-governance-tree.mjs --append-only internal/server/store/migrations
+          node scripts/governance/docs-context.mjs --check
           node scripts/governance/verify-boundaries.mjs
           node --test scripts/governance/verify-boundaries.test.mjs
 

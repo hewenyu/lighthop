@@ -5,6 +5,7 @@
 #include "lighthop_core.h"
 
 #include <cstdint>
+#include <cstdlib>
 #include <fstream>
 #include <mutex>
 #include <sstream>
@@ -40,6 +41,8 @@
     }
     NSFileManager *fm = [NSFileManager defaultManager];
     [fm createDirectoryAtPath:stateDir withIntermediateDirectories:YES attributes:nil error:nil];
+
+    ::setenv("LIGHTHOP_STATE_DIR", [stateDir UTF8String], 1);
 
     NSString *epPath = [stateDir stringByAppendingPathComponent:@"ipc-endpoint.json"];
     _endpointFile = std::string([epPath UTF8String]);

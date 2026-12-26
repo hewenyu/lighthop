@@ -146,6 +146,13 @@ export type SessionEvent =
       seq: string;
       handle?: string;
       text: string;
+    }
+  | {
+      v: 1;
+      event: "session.input_reset";
+      seq: string;
+      handle?: string;
+      reason: string;
     };
 
 export interface WebSocketTransport {
@@ -443,6 +450,26 @@ export class SessionBridge {
     return this.request<SessionMetricsSnapshot>("session.set_controls", params);
   }
 
+  resetInputState(): Promise<{ reset: boolean }> {
+    return this.request<{ reset: boolean }>("input.reset");
+  }
+
+  sendKey(
+    hidUsage: number,
+    pressed: boolean,
+    modifierMask = 0,
+  ): Promise<{ sent: boolean }> {
+    return this.request<{ sent: boolean }>("input.key", {
+      hidUsage,
+      pressed,
+      modifierMask,
+    });
+  }
+
+  sendCtrlAltDel(): Promise<{ sent: boolean }> {
+    return this.request<{ sent: boolean }>("input.ctrl_alt_del");
+  }
+
   disconnectRemoteSession(): Promise<{ disconnected: boolean }> {
     return this.request<{ disconnected: boolean }>("session.disconnect");
   }
@@ -455,12 +482,12 @@ export class SessionBridge {
     try {
       await this.transport.close(1000, "client close");
     } catch {
-      // Transport may already be closed.
+      void 0;
     }
     try {
       this.transport.dispose?.();
     } catch {
-      // Ignore double-dispose errors.
+      void 0;
     }
   }
 

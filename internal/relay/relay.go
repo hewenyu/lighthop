@@ -119,6 +119,12 @@ func (c Config) Validate() error {
 	if c.MaxSessions < 0 || c.MaxSessionsPerOwner < 0 {
 		return errors.New("max_sessions and max_sessions_per_owner must be non-negative")
 	}
+	if !c.PublicMode && !c.PrivateMode {
+		return errors.New("at least one of public_mode or private_mode must be enabled")
+	}
+	if c.HalfOpenTimeoutMs < 0 || c.IdleTimeoutMs < 0 {
+		return errors.New("half_open_timeout_ms and idle_timeout_ms must be non-negative")
+	}
 	return nil
 }
 

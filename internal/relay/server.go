@@ -150,6 +150,7 @@ func (e *wssEndpoint) writeLoop() {
 			if err := e.conn.WriteMessage(ws.OpcodeBinary, msg); err != nil {
 				return
 			}
+			_ = e.conn.SetWriteDeadline(time.Time{})
 		}
 	}
 }
@@ -158,6 +159,7 @@ type RelayServer struct {
 	cfg           Config
 	logger        *slog.Logger
 	clock         func() time.Time
+	idleTimeout   time.Duration
 	cookieSecret  [32]byte
 	ticketPub     ed25519.PublicKey
 	sessions      *sessionTable
@@ -167,6 +169,10 @@ type RelayServer struct {
 	udpConn    *net.UDPConn
 	httpLn     net.Listener
 	httpServer *http.Server
+
+	wssMu    sync.Mutex
+	wssConns map[*wssEndpoint]struct{}
+	stopped  bool
 
 	forwardedFrames        atomic.Uint64
 	forwardedBusinessBytes atomic.Uint64
@@ -188,19 +194,14 @@ func NewRelayServer(cfg Config, opts ...ServerOption) (*RelayServer, error) {
 			opt(&o)
 		}
 	}
+	if err := cfg.Validate(); err != nil {
+		return nil, fmt.Errorf("invalid configuration: %w", err)
+	}
 	if o.udpAddr != "" {
 		cfg.UDPListenAddr = o.udpAddr
 	}
 	if o.useWSS {
 		cfg.ListenAddr = o.wssAddr
-	}
-	if o.udpAddr == "" && !o.useWSS {
-		if err := cfg.Validate(); err != nil {
-			return nil, fmt.Errorf("invalid configuration: %w", err)
-		}
-	}
-	if !cfg.PublicMode && !cfg.PrivateMode {
-		return nil, errors.New("at least one of public_mode or private_mode must be enabled")
 	}
 
 	var ticketPub ed25519.PublicKey
@@ -262,6 +263,7 @@ func NewRelayServer(cfg Config, opts ...ServerOption) (*RelayServer, error) {
 		cfg:           cfg,
 		logger:        o.logger,
 		clock:         clock,
+		idleTimeout:   idle,
 		cookieSecret:  secret,
 		ticketPub:     ticketPub,
 		sessions:      newSessionTable(maxSess, maxPerOwner, halfOpen, idle, cfg.SessionMaxBps),
@@ -269,6 +271,7 @@ func NewRelayServer(cfg Config, opts ...ServerOption) (*RelayServer, error) {
 		stunLimiter:   NewIPLimiter(20, 40, 4096),
 		udpConn:       uc,
 		httpLn:        httpLn,
+		wssConns:      make(map[*wssEndpoint]struct{}),
 		stopCh:        make(chan struct{}),
 	}
 
@@ -350,6 +353,16 @@ func (s *RelayServer) Close() error {
 		if s.httpLn != nil {
 			_ = s.httpLn.Close()
 		}
+		s.wssMu.Lock()
+		s.stopped = true
+		conns := make([]*wssEndpoint, 0, len(s.wssConns))
+		for ep := range s.wssConns {
+			conns = append(conns, ep)
+		}
+		s.wssMu.Unlock()
+		for _, ep := range conns {
+			ep.close()
+		}
 		s.wg.Wait()
 		closeErr = errors.Join(errs...)
 	})
@@ -427,7 +440,18 @@ func (s *RelayServer) handleWSS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ep := newWSSEndpoint(conn)
+	s.wssMu.Lock()
+	if s.stopped {
+		s.wssMu.Unlock()
+		ep.close()
+		return
+	}
+	s.wssConns[ep] = struct{}{}
+	s.wssMu.Unlock()
 	defer func() {
+		s.wssMu.Lock()
+		delete(s.wssConns, ep)
+		s.wssMu.Unlock()
 		s.sessions.detachEndpoint(ep)
 		ep.close()
 	}()
@@ -439,6 +463,7 @@ func (s *RelayServer) handleWSS(w http.ResponseWriter, r *http.Request) {
 	}()
 
 	for {
+		_ = conn.SetReadDeadline(time.Now().Add(s.idleTimeout))
 		op, payload, err := conn.ReadMessage()
 		if err != nil {
 			break
@@ -622,7 +647,7 @@ func (s *RelayServer) handleForward(ep relayEndpoint, hdr wire.Header, raw []byt
 		s.droppedRateLimit.Add(1)
 		return
 	}
-	if dst.sendFrame(raw) {
+	if dst != nil && dst.sendFrame(raw) {
 		s.forwardedFrames.Add(1)
 		s.forwardedBusinessBytes.Add(uint64(len(raw)))
 	}

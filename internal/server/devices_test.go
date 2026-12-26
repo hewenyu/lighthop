@@ -352,6 +352,19 @@ func TestDevicePoPRegistrationSameUserACLAndTickets(t *testing.T) {
 			if gotHost2.Type != "signal.connect" || gotHost2.SessionID != sessID3 {
 				t.Fatalf("host did not receive subsequent signal.connect after bye: %+v", gotHost2)
 			}
+			_ = aliceCtrlWS.Close()
+			gotBye := readSignal(t, aliceHostWS, 2*time.Second)
+			for gotBye.Type == "presence.update" {
+				gotBye = readSignal(t, aliceHostWS, 2*time.Second)
+			}
+			if gotBye.Type != "signal.bye" || gotBye.SessionID != sessID3 {
+				t.Fatalf("host did not receive signal.bye on abrupt controller close: %+v", gotBye)
+			}
+			if srv.Presence().Status("alice-win").Busy {
+				t.Fatal("alice-win must not remain busy after abrupt controller disconnect")
+			}
+			aliceCtrlWS = dialPresenceWS(t, baseURL, alice.AccessToken, alice.User.ID, "alice-laptop", ctrlID)
+			defer aliceCtrlWS.Close()
 
 			// Network flap CAS test: reconnect alice-win; old connection closes 200ms later -> must NOT mark offline!
 			var offlineEvents int

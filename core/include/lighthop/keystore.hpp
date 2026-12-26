@@ -4,6 +4,7 @@
 
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <mutex>
 #include <span>
@@ -148,5 +149,10 @@ private:
     bool key_loaded_ = false;
     std::array<std::uint8_t, 32> master_key_{};
 };
+
+using MasterKeyWrapFn = std::function<bool(std::span<const std::uint8_t> raw, std::vector<std::uint8_t>& wrapped_out)>;
+using MasterKeyUnwrapFn = std::function<bool(std::span<const std::uint8_t> wrapped, std::vector<std::uint8_t>& raw_out)>;
+
+void set_platform_master_key_wrapper(MasterKeyWrapFn wrap_fn, MasterKeyUnwrapFn unwrap_fn);
 
 }

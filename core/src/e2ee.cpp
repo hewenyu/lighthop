@@ -192,11 +192,13 @@ E2eeSession::~E2eeSession() {
 }
 
 void E2eeSession::set_expected_peer_pk(std::span<const std::uint8_t, crypto::kEd25519PublicKeyBytes> pk) noexcept {
+    std::lock_guard<std::mutex> lock(mu_);
     std::copy(pk.begin(), pk.end(), expected_peer_pk_.begin());
     has_expected_peer_pk_ = true;
 }
 
 void E2eeSession::wipe() noexcept {
+    std::lock_guard<std::mutex> lock(mu_);
     crypto::secure_zero(eph_self_sk_.data(), eph_self_sk_.size());
     crypto::secure_zero(ready_token_.data(), ready_token_.size());
     active_key_.wipe();
@@ -210,6 +212,7 @@ void E2eeSession::wipe() noexcept {
 }
 
 lh_error_t E2eeSession::create_handshake_msg1(std::vector<std::uint8_t>& out_frame) {
+    std::lock_guard<std::mutex> lock(mu_);
     out_frame.clear();
     if (role_ != Role::Controller || msg1_sent_) return LH_ERR_INVALID_STATE;
     if (!crypto::ensure_initialized()) return LH_ERR_CRYPTO;
@@ -249,6 +252,7 @@ lh_error_t E2eeSession::accept_handshake_msg1_and_create_msg2(
     std::vector<std::uint8_t>& out_msg2_frame,
     std::chrono::steady_clock::time_point now
 ) {
+    std::lock_guard<std::mutex> lock(mu_);
     out_msg2_frame.clear();
     if (role_ != Role::Host || keys_established_) return LH_ERR_INVALID_STATE;
     if (!crypto::ensure_initialized()) return LH_ERR_CRYPTO;
@@ -340,6 +344,7 @@ lh_error_t E2eeSession::process_handshake_msg2(
     std::vector<std::uint8_t>& out_ready_frame,
     std::chrono::steady_clock::time_point now
 ) {
+    std::lock_guard<std::mutex> lock(mu_);
     out_ready_frame.clear();
     if (role_ != Role::Controller || !msg1_sent_ || keys_established_) return LH_ERR_INVALID_STATE;
     if (!crypto::ensure_initialized()) return LH_ERR_CRYPTO;
@@ -522,6 +527,7 @@ lh_error_t E2eeSession::encrypt_inner(
     std::vector<std::uint8_t>& out_frame,
     std::chrono::steady_clock::time_point
 ) {
+    std::lock_guard<std::mutex> lock(mu_);
     if (!keys_established_) return LH_ERR_INVALID_STATE;
     if (role_ == Role::Host && !ready_ &&
         inner_type != kInnerPathChallenge && inner_type != kInnerPathResponse &&
@@ -536,6 +542,7 @@ lh_error_t E2eeSession::maybe_rekey(
     bool force,
     std::chrono::steady_clock::time_point now
 ) {
+    std::lock_guard<std::mutex> lock(mu_);
     out_rekey_frame.clear();
     if (!keys_established_ || !ready_) return LH_ERR_INVALID_STATE;
     const bool need = force || tx_packets_on_key_ >= rekey_packet_threshold_ || (now - key_started_at_) >= rekey_interval_;
@@ -554,6 +561,7 @@ lh_error_t E2eeSession::decrypt_frame(
     DecryptedFrame& out,
     std::chrono::steady_clock::time_point now
 ) {
+    std::lock_guard<std::mutex> lock(mu_);
     out = {};
     if (!keys_established_) return LH_ERR_INVALID_STATE;
 

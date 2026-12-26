@@ -27,7 +27,7 @@
 Windows 从 Vista 起禁止 Session 0 系统服务直接访问用户桌面或捕获 UAC 安全桌面（`Winlogon`），因此被控端分为两个协作进程：
 
 1. **Session 0 系统服务**：以 `LocalSystem`（`SYSTEM`）常驻运行，监听活动控制台会话与桌面切换（`Default` / `Winlogon` / 锁屏），并在需要时通过 `WTSQueryUserToken` / `CreateProcessAsUser` 在目标桌面拉起交互工作进程。
-2. **交互会话工作进程**：运行在当前登录桌面或 `Winlogon` 安全桌面中，执行 DXGI/WGC 抓屏、WASAPI 回环音频采集、MediaFoundation 编码与 `SendInput` 输入注入。
+2. **交互会话工作进程**：运行在当前登录桌面或 `Winlogon` 安全桌面中，执行 DXGI 抓屏（D3D11 staging 读回）、WASAPI 回环音频采集（无音频端点时退回静音 PCM）、GDI `StretchDIBits` 窗口呈现与 `SendInput` 输入注入（当前 `win_codec.cpp` 仍使用 `SyntheticAvBackend` 帧封装，硬件 MediaFoundation 编解码待后续接入）。
 
 ### Protected-DACL 命名管道安全边界
 

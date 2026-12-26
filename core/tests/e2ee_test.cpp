@@ -3,13 +3,17 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <mutex>
 #include <random>
+#include <set>
 #include <string>
+#include <thread>
 #include <vector>
 
 #define CHECK(cond)                                                               \
@@ -244,12 +248,100 @@ int test_sealed_file_keystore_no_plaintext_seed() {
     return 0;
 }
 
+int test_concurrent_encrypt_rekey_unique_nonces() {
+    crypto::InMemoryKeyStore ks;
+    crypto::Ed25519KeyPair ctrl_id, host_id;
+    CHECK(ks.load_or_create_device_identity("ctrl-mt", ctrl_id) == LH_OK);
+    CHECK(ks.load_or_create_device_identity("host-mt", host_id) == LH_OK);
+
+    e2ee::SessionContext ctx{
+        make_session_id(0x70),
+        "user-mt",
+        "dev-ctrl",
+        "dev-host",
+        "https://ctrl.local",
+    };
+
+    e2ee::HostSessionAuthorizer auth;
+    auth.preauthorize(ctx, ctrl_id.pk);
+
+    e2ee::E2eeSession ctrl(e2ee::Role::Controller, ctx, ctrl_id, 50);
+    e2ee::E2eeSession host(e2ee::Role::Host, ctx, host_id, 50);
+
+    std::vector<std::uint8_t> msg1, msg2, ready;
+    CHECK(ctrl.create_handshake_msg1(msg1) == LH_OK);
+    CHECK(host.accept_handshake_msg1_and_create_msg2(msg1, auth, msg2) == LH_OK);
+    crypto::TofuResult tofu{};
+    CHECK(ctrl.process_handshake_msg2(msg2, ks, tofu, ready) == LH_OK);
+    e2ee::DecryptedFrame dec{};
+    CHECK(host.decrypt_frame(ready, dec) == LH_OK);
+
+    constexpr int kThreads = 4;
+    constexpr int kFramesPerThread = 200;
+    std::vector<std::vector<std::uint8_t>> produced;
+    produced.reserve(kThreads * kFramesPerThread + 16);
+    std::mutex vec_mu;
+    std::atomic<bool> failed{false};
+
+    std::vector<std::thread> workers;
+    workers.reserve(kThreads);
+    for (int t = 0; t < kThreads; ++t) {
+        workers.emplace_back([&, t]() {
+            for (int i = 0; i < kFramesPerThread; ++i) {
+                std::vector<std::uint8_t> frame;
+                const std::string body = "t" + std::to_string(t) + "-" + std::to_string(i);
+                if (ctrl.encrypt_inner(e2ee::kInnerAppData, to_bytes(body), frame) != LH_OK) {
+                    failed.store(true);
+                    return;
+                }
+                {
+                    std::lock_guard<std::mutex> lock(vec_mu);
+                    produced.push_back(std::move(frame));
+                }
+                if (i == 100 && t < 2) {
+                    std::vector<std::uint8_t> rk;
+                    if (ctrl.maybe_rekey(rk, true) != LH_OK) {
+                        failed.store(true);
+                        return;
+                    }
+                    if (!rk.empty()) {
+                        std::lock_guard<std::mutex> lock(vec_mu);
+                        produced.push_back(std::move(rk));
+                    }
+                }
+            }
+        });
+    }
+    for (auto& w : workers) w.join();
+    CHECK(!failed.load());
+    CHECK(produced.size() == kThreads * kFramesPerThread + 2u);
+
+    std::set<std::pair<std::uint32_t, std::uint64_t>> seen_nonces;
+    for (const auto& f : produced) {
+        wire::Header hdr{};
+        CHECK(wire::validate_frame(f, &hdr) == wire::WireError::Ok);
+        CHECK(seen_nonces.emplace(hdr.key_id, hdr.tx_seq).second);
+    }
+
+    std::sort(produced.begin(), produced.end(), [](const auto& a, const auto& b) {
+        wire::Header ha{}, hb{};
+        (void)wire::validate_frame(a, &ha);
+        (void)wire::validate_frame(b, &hb);
+        return ha.tx_seq < hb.tx_seq;
+    });
+    for (const auto& f : produced) {
+        CHECK(host.decrypt_frame(f, dec) == LH_OK);
+    }
+    return 0;
+}
+
 }
 
 int main() {
     if (test_full_handshake_out_of_order_and_rekey() != 0) return 1;
     if (test_negative_tamper_poison_replay_and_tofu() != 0) return 1;
     if (test_sealed_file_keystore_no_plaintext_seed() != 0) return 1;
+    if (test_concurrent_encrypt_rekey_unique_nonces() != 0) return 1;
     std::puts("e2ee_test: ok");
     return 0;
 }

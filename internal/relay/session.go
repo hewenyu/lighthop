@@ -203,6 +203,9 @@ func (st *sessionTable) resolveForward(tag [16]byte, from relayEndpoint, rawLen 
 	default:
 		return nil, false, false
 	}
+	if dst == nil {
+		return nil, false, false
+	}
 
 	s.lastActiveAt = now
 	if s.limiter != nil && !s.limiter.AllowN(now, rawLen) {

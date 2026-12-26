@@ -95,6 +95,7 @@ public:
     }
 
     lh_error_t set_relative_mouse_lock(bool locked) override {
+        if (locked_ == locked) return LH_OK;
         locked_ = locked;
         const CGError err = CGAssociateMouseAndMouseCursorPosition(!locked);
         if (locked) CGDisplayHideCursor(CGMainDisplayID());

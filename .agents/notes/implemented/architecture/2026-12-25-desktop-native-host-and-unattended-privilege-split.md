@@ -1,10 +1,10 @@
-# Agent Note: Desktop native host adapters and unattended privilege split
+# Agent Note: Desktop native host adapters and unattended privilege split over monolithic elevated host
 
 Status: implemented
 
 ## Problem
 
-Windows 与 macOS 被控端需支持开机自启、锁屏远程唤醒与提权交互（如 Windows UAC），同时保持纯 C++20 核心跨平台可测且与未来移动端主控专用构建（`LIGHTHOP_CONTROLLER_ONLY=ON`）严格隔离。若将抓屏、输入注入或服务级 IPC 直接混入跨平台主逻辑，不仅会污染移动端二进制并引入多余权限，还会让普通用户界面进程持有不必要的系统级权限。
+Windows 与 macOS 被控端需支持开机自启、锁屏远程唤醒与提权交互（如 Windows UAC），同时保持纯 C++20 核心跨平台可测并与移动端主控专用构建（`LIGHTHOP_CONTROLLER_ONLY=ON`）严格隔离。若将抓屏、输入注入或服务级 IPC 直接混入跨平台主逻辑，不仅会污染移动端二进制并引入多余权限，还会让普通用户界面进程持有不必要的系统级权限。
 
 ## Decision
 
@@ -12,7 +12,7 @@ Windows 与 macOS 被控端需支持开机自启、锁屏远程唤醒与提权�
 
 - **统一平台契约（`core/include/lighthop/platform.hpp`、`core/src/platform/platform_common.cpp`）**：抽象抓屏音频采集、视频编解码、会话渲染窗口、输入注入与剪贴板接口，保持核心状态机可在无图形环境的 CI 上运行单元回归。
 - **macOS 适配器（`core/src/platform/macos/*.mm`）**：采用 `ScreenCaptureKit`（弱链接以兼容版本差异）、`VideoToolbox` / `Metal` 会话窗口、`CGEvent` 输入注入与 `LaunchDaemon` + `LaunchAgent` 拆分配置。
-- **Windows 适配器（`core/src/platform/windows/*.cpp`）**：采用 DXGI/WGC 抓屏、WASAPI 回环音频、`MediaFoundation` / D3D11 会话窗口、Session 0 系统服务与交互会话工作进程拆分，并通过 `SYSTEM`-only 受保护 DACL 命名管道（`D:P(A;;GA;;;SY)`）隔离普通用户进程。
+- **Windows 适配器（`core/src/platform/windows/*.cpp`）**：采用 DXGI 抓屏与 D3D11 staging 读回、WASAPI 回环音频、GDI `StretchDIBits` 会话窗口、`win_codec.cpp` 当前为 `SyntheticAvBackend` 帧封装，以及 Session 0 系统服务与交互会话工作进程拆分，并通过 `SYSTEM`-only 受保护 DACL 命名管道（`D:P(A;;GA;;;SY)`）隔离普通用户进程。
 - **主控专用裁剪**：定义 `LIGHTHOP_CONTROLLER_ONLY`（在 `IOS` / `ANDROID` 自动开启，定义 `LH_CONTROLLER_ONLY=1`）；开启后排除全部抓屏、输入注入与无人值守实现源文件与系统库链接。
 
 ## Alternatives considered

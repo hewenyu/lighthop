@@ -231,7 +231,6 @@ public:
     }
 
     lh_error_t send_text(std::string_view text) override {
-        if (!is_open() || task_ == nil) return LH_ERR_IO;
         @autoreleasepool {
             NSString* s = [[NSString alloc] initWithBytes:text.data() length:text.size() encoding:NSUTF8StringEncoding];
             NSURLSessionWebSocketMessage* msg = [[NSURLSessionWebSocketMessage alloc] initWithString:s];
@@ -240,7 +239,6 @@ public:
     }
 
     lh_error_t send_binary(std::span<const std::uint8_t> data) override {
-        if (!is_open() || task_ == nil) return LH_ERR_IO;
         @autoreleasepool {
             NSData* d = [NSData dataWithBytes:data.data() length:data.size()];
             NSURLSessionWebSocketMessage* msg = [[NSURLSessionWebSocketMessage alloc] initWithData:d];
@@ -290,6 +288,12 @@ public:
 private:
     lh_error_t send_message(NSURLSessionWebSocketMessage* msg) {
         std::lock_guard<std::mutex> send_lock(send_mu_);
+        NSURLSessionWebSocketTask* t = nil;
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            if (!open_ || failed_ || task_ == nil) return LH_ERR_IO;
+            t = task_;
+        }
         struct SendState {
             std::mutex mu;
             std::condition_variable cv;
@@ -297,7 +301,7 @@ private:
             lh_error_t rc = LH_OK;
         };
         auto st = std::make_shared<SendState>();
-        [task_ sendMessage:msg completionHandler:^(NSError* error) {
+        [t sendMessage:msg completionHandler:^(NSError* error) {
             std::lock_guard<std::mutex> lock(st->mu);
             st->rc = (error == nil) ? LH_OK : LH_ERR_IO;
             st->done = true;

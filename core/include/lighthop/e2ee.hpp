@@ -34,6 +34,7 @@ inline constexpr std::uint8_t kInnerPing = 0x05;
 inline constexpr std::uint8_t kInnerPong = 0x06;
 inline constexpr std::uint8_t kInnerAppData = 0x10;
 inline constexpr std::uint8_t kInnerInputReset = 0x11;
+inline constexpr std::uint8_t kInnerKeyEvent = 0x12;
 
 enum class Role : std::uint8_t {
     Controller = 1,
@@ -112,12 +113,30 @@ public:
 
     Role role() const noexcept { return role_; }
     const SessionContext& context() const noexcept { return ctx_; }
-    bool is_ready() const noexcept { return ready_; }
-    bool handshake_complete() const noexcept { return keys_established_; }
-    std::uint32_t active_tx_key_id() const noexcept { return active_key_.key_id; }
-    std::uint64_t last_tx_seq() const noexcept { return tx_seq_; }
-    std::uint64_t highest_rx_seq() const noexcept { return replay_.highest(); }
-    const std::array<std::uint8_t, crypto::kEd25519PublicKeyBytes>& peer_identity_pk() const noexcept { return peer_pk_; }
+    bool is_ready() const noexcept {
+        std::lock_guard<std::mutex> lock(mu_);
+        return ready_;
+    }
+    bool handshake_complete() const noexcept {
+        std::lock_guard<std::mutex> lock(mu_);
+        return keys_established_;
+    }
+    std::uint32_t active_tx_key_id() const noexcept {
+        std::lock_guard<std::mutex> lock(mu_);
+        return active_key_.key_id;
+    }
+    std::uint64_t last_tx_seq() const noexcept {
+        std::lock_guard<std::mutex> lock(mu_);
+        return tx_seq_;
+    }
+    std::uint64_t highest_rx_seq() const noexcept {
+        std::lock_guard<std::mutex> lock(mu_);
+        return replay_.highest();
+    }
+    std::array<std::uint8_t, crypto::kEd25519PublicKeyBytes> peer_identity_pk() const noexcept {
+        std::lock_guard<std::mutex> lock(mu_);
+        return peer_pk_;
+    }
 
     lh_error_t create_handshake_msg1(std::vector<std::uint8_t>& out_frame);
 
@@ -175,6 +194,7 @@ private:
         std::vector<std::uint8_t>& out_frame
     );
 
+    mutable std::mutex mu_;
     Role role_;
     SessionContext ctx_;
     crypto::Ed25519KeyPair local_id_;

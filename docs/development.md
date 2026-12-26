@@ -8,7 +8,7 @@
 |---|---|
 | Go 控制服务端与中继 | Go `1.27.3`（`go.mod` 声明 `go 1.27.0`，全仓支持 `CGO_ENABLED=0` 纯 Go 构建）；PostgreSQL `16`（`initdb`/`pg_ctl` 或设置 `LIGHTHOP_TEST_PG_DSN`，用于运行真实双驱动集成测试） |
 | C++20 客户端核心 | CMake `3.22+`、支持 C11 与 C++20 的 C/C++ 编译器；兼容 Unix Makefiles 与 Windows Visual Studio 多配置生成器，不依赖 `ninja` 或 `pkg-config` |
-| NSH 桌面控制面 | Node.js `20+`（运行治理脚本）；NSH CLI `v0.6.1` |
+| NSH 桌面控制面 | Node.js `22+`（CI 使用 `24` 运行治理脚本）；NSH CLI `v0.6.1` |
 
 NSH 安装命令：
 
@@ -30,18 +30,24 @@ irm https://nsh.dev/install.ps1 | iex
 ```sh
 node scripts/governance/verify-doc-budgets.mjs --list
 node scripts/governance/verify-doc-budgets.mjs
-node scripts/governance/verify-agent-notes.mjs
+node scripts/governance/verify-agent-notes.mjs --warn-words 900
 node scripts/governance/verify-md-links.mjs
+node scripts/governance/verify-governance-tree.mjs --append-only internal/server/store/migrations --base main
+node scripts/governance/docs-context.mjs --manifest scripts/governance/docs-ownership.manifest.json --check
+node scripts/governance/verify-diff-hygiene.mjs --base main --strict-warnings
 node scripts/governance/verify-boundaries.mjs
 node --test scripts/governance/verify-boundaries.test.mjs
 ```
 
-- `verify-doc-budgets.mjs`：按 [doc-budgets.manifest.json](../scripts/governance/doc-budgets.manifest.json) 校验常驻文档字数上限；`--list` 打印各文档用量与占比，`--base origin/main` 阻止无理由抬高上限。
-- `verify-agent-notes.mjs`：校验 `.agents/notes/` 的路径与格式；`--base origin/main` 冻结 `archived/` 与 `rejected/` 笔记。
+- `verify-doc-budgets.mjs`：按 [doc-budgets.manifest.json](../scripts/governance/doc-budgets.manifest.json) 校验常驻文档字数上限；`--list` 打印用量与占比，`--base origin/main` 阻止无理由抬高上限。
+- `verify-agent-notes.mjs`：校验 `.agents/notes/` 的路径、标题与格式；`--base origin/main` 冻结 `archived/` 与 `rejected/` 笔记，`--warn-words 900` 检查超长笔记。
 - `verify-md-links.mjs`：校验仓内 Markdown 相对链接与锚点。
-- `verify-boundaries.mjs`：校验单一根 `go.mod`（模块路径、Server / Relay / Wire 双向依赖隔离，以及 Relay 禁止依赖 `database/sql`、SQL 驱动与 `argon2`）、零业务 Rust（含全仓 `nsh.json`）、自有许可证一致性（`LicenseRef-MITNC-1.0`），以及第三方依赖许可证白名单台账 [dependency-licenses.json](../scripts/governance/dependency-licenses.json)。台账每条依赖登记 `ecosystem`（`go` / `npm` / `cmake` / `third_party`）、`name`、`version`、`license`，`allowed_spdx` 限定允许的宽松 SPDX 集合；含依赖的 `package.json`（含 `third_party/`）仅接受标准 JSON `package-lock.json`（拒绝 `pnpm-lock.yaml`、`pnpm-workspace.yaml`、`yarn.lock`、`bun.lock`、`bun.lockb`、`npm-shrinkwrap.json` 及指向禁用锁文件/受检清单/Rust/`third_party/` 的符号链接）。回归测试位于 `scripts/governance/verify-boundaries.test.mjs`，设计取舍见[门禁与多平台 CI 决策笔记](../.agents/notes/implemented/process/2026-12-23-mechanical-boundary-license-gates-and-multi-os-ci.md)。
+- `verify-governance-tree.mjs`：校验治理目录约束、只追加迁移目录（`internal/server/store/migrations`）与变更面一致性。
+- `docs-context.mjs`：按 [docs-ownership.manifest.json](../scripts/governance/docs-ownership.manifest.json) 校验文档归属路径存在且可映射。
+- `verify-diff-hygiene.mjs`：基于比较基线检查改动文件的注释与卫生问题，`--strict-warnings` 将警告视为失败。
+- `verify-boundaries.mjs`：校验单一根 `go.mod`（Server / Relay / Wire 依赖隔离及 Relay 禁止依赖 `database/sql` / SQL 驱动 / `argon2`）、零业务 Rust（含全仓 `nsh.json`）、自有许可证（`LicenseRef-MITNC-1.0`）及第三方依赖白名单 [dependency-licenses.json](../scripts/governance/dependency-licenses.json)（拒绝非 `package-lock.json` 锁文件及越界符号链接）。回归测试位于 `scripts/governance/verify-boundaries.test.mjs`，取舍见[门禁与多平台 CI 决策笔记](../.agents/notes/implemented/process/2026-12-23-mechanical-boundary-license-gates-and-multi-os-ci.md)。
 
-4 个脚本均支持 `--root <dir>`、`--help`、`--version`，退出码 `0` 通过、`1` 违规、`2` 用法或环境错误。
+上述治理脚本均支持 `--root <dir>`（或清单路径）与 `--help`，退出码 `0` 通过、`1` 违规、`2` 用法或环境错误。
 
 ## Go
 
@@ -103,4 +109,4 @@ node scripts/verify-mobile-isolation.mjs \
 
 ## CI
 
-[.github/workflows/ci.yml](../.github/workflows/ci.yml) 在 `ubuntu-latest`、`macos-15-intel`、`windows-latest` 上依次执行治理脚本、Go 构建与测试、C++20 CMake 构建与 CTest（含 `-DLIGHTHOP_CONTROLLER_ONLY=ON`）、NSH 静态检查/无头测试/字节码构建、`verify-desktop-ipc-e2e.mjs`、`verify-desktop-full-e2e.mjs`，并在 Linux 与 macOS 分别构建验证 Android APK 与 iOS Simulator `.app` 及符号隔离门禁；[.github/workflows/governance.yml](../.github/workflows/governance.yml) 执行基于变更基线的治理门禁。
+[.github/workflows/ci.yml](../.github/workflows/ci.yml) 在 `ubuntu-latest`、`macos-latest`、`windows-latest` 上依次执行治理脚本、Go 构建与测试、C++20 CMake 构建与 CTest（含 `-DLIGHTHOP_CONTROLLER_ONLY=ON`）、NSH 静态检查/无头测试/字节码构建、`verify-desktop-ipc-e2e.mjs`、`verify-desktop-full-e2e.mjs`，并在 Linux 与 macOS 分别构建验证 Android APK 与 iOS Simulator `.app` 及符号隔离门禁；[.github/workflows/governance.yml](../.github/workflows/governance.yml) 执行基于变更基线的治理门禁。

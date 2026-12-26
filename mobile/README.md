@@ -6,7 +6,7 @@
 
 - `android/`：Android Controller-Only 薄宿主（包名 `dev.lighthop.mobile`，`minSdkVersion=26`，仅声明 `android.permission.INTERNET`）。
   - `cpp/`：NDK `arm64-v8a` JNI 桥接（强制 `LIGHTHOP_CONTROLLER_ONLY=ON`、`16 KB` 页对齐 `-Wl,-z,max-page-size=16384`），提供 `AMediaCodec` / `ANativeWindow` 硬件解码视图与退后台 `INPUT_RESET`。
-  - `src/main/java/dev/lighthop/mobile/`：`MainActivity`（嵌入 `com.longbridge.nsh.NshView`）、`LighthopVideoComponent`（注册 `"lighthop.video"`）、`KeystoreBridge`（Android Keystore AES-256-GCM）、`LighthopCoreBridge`。
+  - `src/main/java/dev/lighthop/mobile/`：`MainActivity`（嵌入 `com.longbridge.nsh.NshView`）、`LighthopVideoComponent`（注册 `"lighthop.video"`）、`KeystoreBridge`（Android Keystore AES-256-GCM 主密钥加解封）、`AndroidNetBridge`（零第三方依赖系统 TLS / 自定义 CA PEM HTTP 与 RFC 6455 WSS 桥接）、`LighthopCoreBridge`。
 - `ios/`：iOS Controller-Only 薄宿主（Bundle ID `dev.lighthop.mobile`，`MinimumOSVersion=15.0`，无 ReplayKit 广播扩展）。
   - `Bridge/`：Objective-C++ `LighthopCoreBridge`，托管进程内 C++ 核心与 `AVSampleBufferDisplayLayer` / `VideoToolbox` 硬件解码视图。
   - `Sources/`：`AppDelegate`、`LighthopViewController`（嵌入 `NativeShell.NshAppView`）与 `LighthopVideoComponent`（注册 `"lighthop.video"`）。

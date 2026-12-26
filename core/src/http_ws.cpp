@@ -207,18 +207,31 @@ public:
         return LH_OK;
     }
 
-    bool wait_readable(int timeout_ms) const noexcept {
-        if (sock_ == kBadSock) return false;
+    bool has_tls_pending() const noexcept {
 #if defined(LIGHTHOP_HAS_OPENSSL)
-        if (ssl_ != nullptr && ::SSL_pending(ssl_) > 0) return true;
+        return ssl_ != nullptr && ::SSL_pending(ssl_) > 0;
+#else
+        return false;
 #endif
+    }
+
+    NativeSock raw_socket() const noexcept { return sock_; }
+
+    static bool poll_socket_readable(NativeSock s, int timeout_ms) noexcept {
+        if (s == kBadSock) return false;
 #ifdef _WIN32
-        WSAPOLLFD pfd{sock_, POLLRDNORM, 0};
+        WSAPOLLFD pfd{s, POLLRDNORM, 0};
         return ::WSAPoll(&pfd, 1, timeout_ms) > 0;
 #else
-        struct pollfd pfd{sock_, POLLIN, 0};
+        struct pollfd pfd{s, POLLIN, 0};
         return ::poll(&pfd, 1, timeout_ms) > 0;
 #endif
+    }
+
+    bool wait_readable(int timeout_ms) const noexcept {
+        if (sock_ == kBadSock) return false;
+        if (has_tls_pending()) return true;
+        return poll_socket_readable(sock_, timeout_ms);
     }
 
     lh_error_t write_all(std::span<const std::uint8_t> data) noexcept {
@@ -400,7 +413,8 @@ public:
         const std::map<std::string, std::string>& headers,
         const TlsOptions& tls
     ) override {
-        close();
+        std::lock_guard<std::mutex> lock(io_mu_);
+        close_locked();
         ParsedUrl parsed{};
         if (!parse_url(url, parsed)) return LH_ERR_INVALID_ARG;
         if (parsed.scheme != "ws" && parsed.scheme != "wss") return LH_ERR_INVALID_ARG;
@@ -410,7 +424,7 @@ public:
 
         std::array<std::uint8_t, 16> nonce{};
         if (!crypto::random_bytes(nonce.data(), nonce.size())) {
-            close();
+            close_locked();
             return LH_ERR_CRYPTO;
         }
         const std::string sec_key = base64_encode(nonce);
@@ -436,7 +450,7 @@ public:
 
         if (stream_.write_all(std::span<const std::uint8_t>(
                 reinterpret_cast<const std::uint8_t*>(req.data()), req.size())) != LH_OK) {
-            close();
+            close_locked();
             return LH_ERR_IO;
         }
 
@@ -444,32 +458,36 @@ public:
         std::size_t header_end = std::string::npos;
         while (header_end == std::string::npos) {
             const auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now()).count();
-            if (rem <= 0) { close(); return LH_ERR_TIMEOUT; }
+            if (rem <= 0) { close_locked(); return LH_ERR_TIMEOUT; }
             if (!stream_.wait_readable(static_cast<int>(std::min<std::int64_t>(rem, 500)))) continue;
             char buf[2048];
             const int n = stream_.read_some(buf, sizeof(buf));
-            if (n <= 0) { close(); return LH_ERR_IO; }
+            if (n <= 0) { close_locked(); return LH_ERR_IO; }
             buf_.append(buf, static_cast<std::size_t>(n));
-            if (buf_.size() > 16384u) { close(); return LH_ERR_IO; }
+            if (buf_.size() > 16384u) { close_locked(); return LH_ERR_IO; }
             header_end = buf_.find("\r\n\r\n");
         }
 
         const std::string head = buf_.substr(0, header_end);
         buf_.erase(0, header_end + 4u);
         if (head.find(" 101 ") == std::string::npos) {
-            close();
+            close_locked();
             return (head.find(" 401 ") != std::string::npos || head.find(" 403 ") != std::string::npos)
                 ? LH_ERR_AUTH_FAILED : LH_ERR_IO;
         }
         if (head.find(expected_accept) == std::string::npos) {
-            close();
+            close_locked();
             return LH_ERR_IO;
         }
         return LH_OK;
     }
 
     lh_error_t send_frame(std::uint8_t opcode, std::span<const std::uint8_t> data) {
-        std::lock_guard<std::mutex> lock(send_mu_);
+        std::lock_guard<std::mutex> lock(io_mu_);
+        return send_frame_locked(opcode, data);
+    }
+
+    lh_error_t send_frame_locked(std::uint8_t opcode, std::span<const std::uint8_t> data) {
         if (!stream_.is_open()) return LH_ERR_IO;
         std::array<std::uint8_t, 4> mask{};
         if (!crypto::random_bytes(mask.data(), mask.size())) return LH_ERR_CRYPTO;
@@ -508,79 +526,108 @@ public:
 
     lh_error_t recv(WsMessage& out, int timeout_ms) override {
         out = {};
-        if (!stream_.is_open()) return LH_ERR_IO;
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms > 0 ? timeout_ms : 500);
         while (true) {
-            if (buf_.size() >= 2u) {
-                const std::uint8_t b0 = static_cast<std::uint8_t>(buf_[0]);
-                const std::uint8_t b1 = static_cast<std::uint8_t>(buf_[1]);
-                const std::uint8_t op = static_cast<std::uint8_t>(b0 & 0x0Fu);
-                const bool masked = (b1 & 0x80u) != 0u;
-                std::uint64_t len = b1 & 0x7Fu;
-                std::size_t hdr = 2u;
-                if (len == 126u) {
-                    if (buf_.size() < 4u) goto need_more;
-                    len = (static_cast<std::uint64_t>(static_cast<std::uint8_t>(buf_[2])) << 8)
-                        | static_cast<std::uint8_t>(buf_[3]);
-                    hdr = 4u;
-                } else if (len == 127u) {
-                    if (buf_.size() < 10u) goto need_more;
-                    len = 0;
-                    for (std::size_t i = 0; i < 8u; ++i) {
-                        len = (len << 8) | static_cast<std::uint8_t>(buf_[2u + i]);
-                    }
-                    hdr = 10u;
-                }
-                if (masked) hdr += 4u;
-                if (len > (256u << 10)) { close(); return LH_ERR_IO; }
-                if (buf_.size() >= hdr + static_cast<std::size_t>(len)) {
-                    std::vector<std::uint8_t> payload(
-                        buf_.begin() + static_cast<std::ptrdiff_t>(hdr),
-                        buf_.begin() + static_cast<std::ptrdiff_t>(hdr + static_cast<std::size_t>(len)));
-                    if (masked) {
-                        const std::size_t mask_off = hdr - 4u;
-                        for (std::size_t i = 0; i < payload.size(); ++i) {
-                            payload[i] ^= static_cast<std::uint8_t>(buf_[mask_off + (i & 3u)]);
+            bool tls_ready = false;
+            NativeSock sock = kBadSock;
+            {
+                std::lock_guard<std::mutex> lock(io_mu_);
+                if (!stream_.is_open()) return LH_ERR_IO;
+                if (buf_.size() >= 2u) {
+                    const std::uint8_t b0 = static_cast<std::uint8_t>(buf_[0]);
+                    const std::uint8_t b1 = static_cast<std::uint8_t>(buf_[1]);
+                    const std::uint8_t op = static_cast<std::uint8_t>(b0 & 0x0Fu);
+                    const bool masked = (b1 & 0x80u) != 0u;
+                    std::uint64_t len = b1 & 0x7Fu;
+                    std::size_t hdr = 2u;
+                    bool complete_hdr = true;
+                    if (len == 126u) {
+                        if (buf_.size() < 4u) complete_hdr = false;
+                        else {
+                            len = (static_cast<std::uint64_t>(static_cast<std::uint8_t>(buf_[2])) << 8)
+                                | static_cast<std::uint8_t>(buf_[3]);
+                            hdr = 4u;
+                        }
+                    } else if (len == 127u) {
+                        if (buf_.size() < 10u) complete_hdr = false;
+                        else {
+                            len = 0;
+                            for (std::size_t i = 0; i < 8u; ++i) {
+                                len = (len << 8) | static_cast<std::uint8_t>(buf_[2u + i]);
+                            }
+                            hdr = 10u;
                         }
                     }
-                    buf_.erase(0, hdr + static_cast<std::size_t>(len));
-                    if (op == 0x9u) {
-                        (void)send_frame(0xAu, payload);
-                        continue;
+                    if (complete_hdr) {
+                        if (masked) hdr += 4u;
+                        if (len > (256u << 10)) {
+                            close_locked();
+                            return LH_ERR_IO;
+                        }
+                        if (buf_.size() >= hdr + static_cast<std::size_t>(len)) {
+                            std::vector<std::uint8_t> payload(
+                                buf_.begin() + static_cast<std::ptrdiff_t>(hdr),
+                                buf_.begin() + static_cast<std::ptrdiff_t>(hdr + static_cast<std::size_t>(len)));
+                            if (masked) {
+                                const std::size_t mask_off = hdr - 4u;
+                                for (std::size_t i = 0; i < payload.size(); ++i) {
+                                    payload[i] ^= static_cast<std::uint8_t>(buf_[mask_off + (i & 3u)]);
+                                }
+                            }
+                            buf_.erase(0, hdr + static_cast<std::size_t>(len));
+                            if (op == 0x9u) {
+                                (void)send_frame_locked(0xAu, payload);
+                                continue;
+                            }
+                            if (op == 0xAu) continue;
+                            if (op == 0x8u) {
+                                close_locked();
+                                return LH_ERR_IO;
+                            }
+                            if (op == 0x1u || op == 0x2u) {
+                                out.opcode = (op == 0x1u) ? WsOpcode::Text : WsOpcode::Binary;
+                                out.data = std::move(payload);
+                                return LH_OK;
+                            }
+                            continue;
+                        }
                     }
-                    if (op == 0xAu) continue;
-                    if (op == 0x8u) {
-                        close();
-                        return LH_ERR_IO;
-                    }
-                    if (op == 0x1u || op == 0x2u) {
-                        out.opcode = (op == 0x1u) ? WsOpcode::Text : WsOpcode::Binary;
-                        out.data = std::move(payload);
-                        return LH_OK;
-                    }
-                    continue;
                 }
+                tls_ready = stream_.has_tls_pending();
+                sock = stream_.raw_socket();
             }
-need_more:
             const auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now()).count();
             if (rem <= 0) return LH_ERR_TIMEOUT;
-            if (!stream_.wait_readable(static_cast<int>(std::min<std::int64_t>(rem, 100)))) continue;
+            if (!tls_ready && !TcpTlsStream::poll_socket_readable(sock, static_cast<int>(std::min<std::int64_t>(rem, 100)))) continue;
+            std::lock_guard<std::mutex> lock(io_mu_);
+            if (!stream_.is_open() || stream_.raw_socket() != sock) return LH_ERR_IO;
             char tmp[4096];
             const int n = stream_.read_some(tmp, sizeof(tmp));
-            if (n <= 0) { close(); return LH_ERR_IO; }
+            if (n <= 0) {
+                close_locked();
+                return LH_ERR_IO;
+            }
             buf_.append(tmp, static_cast<std::size_t>(n));
         }
     }
 
     void close() noexcept override {
+        std::lock_guard<std::mutex> lock(io_mu_);
+        close_locked();
+    }
+
+    bool is_open() const noexcept override {
+        std::lock_guard<std::mutex> lock(io_mu_);
+        return stream_.is_open();
+    }
+
+private:
+    void close_locked() noexcept {
         stream_.close();
         buf_.clear();
     }
 
-    bool is_open() const noexcept override { return stream_.is_open(); }
-
-private:
-    std::mutex send_mu_;
+    mutable std::mutex io_mu_;
     TcpTlsStream stream_;
     std::string buf_;
 };

@@ -449,7 +449,9 @@ func (c *Conn) ReadMessage() (opcode byte, payload []byte, err error) {
 
 		switch op {
 		case OpcodePing:
+			_ = c.conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
 			_ = c.writeFrame(OpcodePong, data)
+			_ = c.conn.SetWriteDeadline(time.Time{})
 			continue
 		case OpcodePong:
 			c.pongMu.Lock()
@@ -460,7 +462,9 @@ func (c *Conn) ReadMessage() (opcode byte, payload []byte, err error) {
 			}
 			continue
 		case OpcodeClose:
+			_ = c.conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
 			_ = c.writeFrame(OpcodeClose, nil)
+			_ = c.conn.SetWriteDeadline(time.Time{})
 			_ = c.Close()
 			return 0, nil, io.EOF
 		case OpcodeText, OpcodeBinary:

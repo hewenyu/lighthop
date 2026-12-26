@@ -45,6 +45,15 @@ int main() {
             bool ext = false;
             CHECK(platform::hid_to_win_scancode(hid, ext).has_value());
         }
+        for (std::uint16_t hid = 0x3A; hid <= 0x45; ++hid) {
+            CHECK(platform::hid_to_macos_keycode(hid).has_value());
+            bool ext = false;
+            CHECK(platform::hid_to_win_scancode(hid, ext).has_value());
+            CHECK(!ext);
+        }
+        bool del_ext = false;
+        CHECK(platform::hid_to_macos_keycode(0x4C).has_value());
+        CHECK(platform::hid_to_win_scancode(0x4C, del_ext).has_value() && del_ext);
         bool ext = false;
         CHECK(platform::hid_to_win_scancode(0xE4, ext).has_value() && ext);
     }

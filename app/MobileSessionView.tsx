@@ -1,4 +1,4 @@
-import { nativeComponent, signal, Text, View } from "nsh";
+import { effect, nativeComponent, signal, Text, View } from "nsh";
 import {
   MobileTouchController,
   SPECIAL_KEYS,
@@ -59,6 +59,9 @@ export function MobileSessionView(props: MobileSessionViewProps) {
       props.onInputReset?.();
     }
   };
+  effect(() => {
+    syncBackgroundReset();
+  });
 
   const applySnapshot = (snap = controller.snapshot()) => {
     mode.set(snap.mode);

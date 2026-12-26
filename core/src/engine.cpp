@@ -356,14 +356,14 @@ lh_error_t lh_engine_destroy(lh_engine_t* engine) {
             engine->shutting_down = true;
         }
 
-        {
-            std::lock_guard<std::mutex> ctrl_lock(engine->control_mu);
-            engine->control_runtime.reset();
-        }
-
         const lh_error_t ipc_rc = lighthop::stop_ipc_serialized(engine);
         if (ipc_rc == LH_ERR_WOULD_DEADLOCK) {
             return LH_ERR_WOULD_DEADLOCK;
+        }
+
+        {
+            std::lock_guard<std::mutex> ctrl_lock(engine->control_mu);
+            engine->control_runtime.reset();
         }
 
         const auto active_sessions = engine->sessions.snapshot();

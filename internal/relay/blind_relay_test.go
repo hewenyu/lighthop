@@ -358,8 +358,65 @@ func TestBlindRelayPrivateTicketRejectionsAndWSSSlowReader(t *testing.T) {
 		t.Fatal("sender blocked by slow WSS reader")
 	}
 
-	// Ensure private host bind still works on healthy UDP session.
 	_ = goodHostTok
+}
+
+func TestBlindRelayWSSDisconnectDoesNotPanicOnSurvivingUDPPeer(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.RelayID = "relay-nil-ep"
+	cfg.PublicMode = true
+	cfg.PrivateMode = false
+	cfg.ListenAddr = "127.0.0.1:9443"
+	srv, err := NewRelayServer(cfg, WithUDPListenAddr("127.0.0.1:0"), WithWSSListenAddr("127.0.0.1:0"))
+	if err != nil {
+		t.Fatalf("NewRelayServer: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _ = srv.Serve(ctx) }()
+	defer srv.Close()
+
+	wssURL := "ws://" + srv.WSSAddr() + "/relay/v1/ws"
+	wCtrl, _, err := ws.Dial(ctx, wssURL, http.Header{}, nil, wire.MaxFrameBytes)
+	if err != nil {
+		t.Fatalf("dial wss ctrl: %v", err)
+	}
+	udpAddr, err := net.ResolveUDPAddr("udp", srv.UDPAddr())
+	if err != nil {
+		t.Fatalf("resolve udp: %v", err)
+	}
+	cHost, err := net.DialUDP("udp", nil, udpAddr)
+	if err != nil {
+		t.Fatalf("dial udp host: %v", err)
+	}
+	defer cHost.Close()
+
+	var tag, s1, s2 [16]byte
+	_, _ = rand.Read(tag[:])
+	_, _ = rand.Read(s1[:])
+	_, _ = rand.Read(s2[:])
+	var zeroNonce [16]byte
+	zeroCookie := make([]byte, 32)
+	if err := wCtrl.WriteMessage(ws.OpcodeBinary, makeBindProof(tag, BindModePublic, RoleController, zeroNonce, 0, zeroCookie, s1, "")); err != nil {
+		t.Fatalf("wss ctrl proof: %v", err)
+	}
+	if _, ack, err := wCtrl.ReadMessage(); err != nil || ack[wire.HeaderBytes] != AckOK {
+		t.Fatalf("wss ctrl ack err=%v", err)
+	}
+	if st := bindUDP(t, cHost, tag, BindModePublic, RoleHost, s2, ""); st != AckOK {
+		t.Fatalf("udp host bind status=%d", st)
+	}
+
+	_ = wCtrl.Close()
+	time.Sleep(50 * time.Millisecond)
+
+	cipher := bytes.Repeat([]byte{0x7A}, 48)
+	f, _ := wire.EncodeFrame(wire.Frame{Header: wire.Header{Type: wire.TypeE2eeData, SessionTag: tag, KeyID: 1, TxSeq: 1}, Payload: cipher})
+	if _, err := cHost.Write(f); err != nil {
+		t.Fatalf("send data: %v", err)
+	}
+	time.Sleep(50 * time.Millisecond)
+	_ = srv.Stats()
 }
 
 func TestAllowNRateLimiterDropsExcessWithoutBlocking(t *testing.T) {

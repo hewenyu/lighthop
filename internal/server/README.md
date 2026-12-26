@@ -6,6 +6,7 @@
 
 - `internal/server/store`：SQLite（`modernc.org/sqlite`，纯 Go 零 CGO）与 PostgreSQL（`github.com/jackc/pgx/v5/stdlib`）双驱动连接池、追加式 SQL 迁移引擎（`migrations/*.sql`）与基于驱动错误码的精确错误映射（`ErrNotFound`、`ErrConflict`、`ErrForeignKey`、`ErrConstraint`、`ErrBusy`、`ErrTokenReplayed`）。
 - `internal/server/auth`：Argon2id 密码哈希（默认 `m=65536, t=3, p=1`）、有界并发信号量、防枚举常量路径 Dummy 哈希、有界分片 LRU 登录限流器、透明令牌签发/轮换/重放检测与 `RevocationHub` 订阅扩展点。
+- `internal/server/presence`：WebSocket 在线状态机、递增 `conn_id` CAS 清理、同账号信令路由、单被控端忙态（`ERR_HOST_BUSY`）与吊销实时踢线（`session.terminated`）。
 - `internal/server/pgtest`：测试用真实 PostgreSQL 集群自举器与每用例独立随机 `SCHEMA` 隔离工具（优先读取 `LIGHTHOP_TEST_PG_DSN`，未设置时通过本机 `initdb`/`pg_ctl` 拉起临时集群，禁止静默跳过）。
 
 ## 存储与迁移契约
