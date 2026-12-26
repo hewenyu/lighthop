@@ -1,4 +1,4 @@
-import { Image, Scroll, signal, Text, View, windowSize } from "nsh";
+import { Image, platform, Scroll, signal, Text, View, windowSize } from "nsh";
 import { Action, Icon, IconButton, Notice, Panel, Status, Wordmark } from "./Design";
 import type { DeviceEntry, SessionMetricsSnapshot, TofuMismatchEvent } from "./SessionBridge";
 import beacon from "./assets/beacon.svg";
@@ -17,12 +17,14 @@ function platformLabel(id: string) {
 function DeviceRow(props: {
   device: DeviceEntry;
   busy: boolean;
+  connected: boolean;
   connecting: boolean;
   connect: () => void;
 }) {
   const mobile = () => ["android", "ios"].includes(props.device.platform.toLowerCase());
-  const available = () => !props.device.isSelf && props.device.canHost && props.device.online && !props.device.busy;
+  const available = () => !props.connected && !props.device.isSelf && props.device.canHost && props.device.online && !props.device.busy;
   const description = () => {
+    if (props.connected) return "已连接";
     if (!props.device.online) return "离线";
     if (props.device.busy) return "使用中";
     if (!props.device.canHost) return "仅主控";
@@ -138,6 +140,7 @@ export function Devices(props: {
   mouse: () => void;
 }) {
   const short = () => windowSize().height < 500;
+  const narrow = () => windowSize().width < 440;
   const others = () => props.devices.filter((d) => !d.isSelf).sort((a, b) =>
     Number(b.online && b.canHost) - Number(a.online && a.canHost) || Number(b.online) - Number(a.online));
   const peer = () => others().find((d) => d.id === props.metrics.peerDeviceId);
@@ -161,13 +164,15 @@ export function Devices(props: {
           <If when={props.metrics.active}>
             <View testID="session-hud" class="rounded-2xl bg-[#102c5e] gap-4 p-5">
               <View class="flex-row gap-3 items-center">
-                <Icon name="bars" color="#61ebd5" size={26} />
+                <If when={!narrow()}>
+                  <Icon name="bars" color="#61ebd5" size={26} />
+                </If>
                 <View class="flex-1 gap-1">
                   <Text class="text-white text-base font-semibold" style={{ numberOfLines: 1 }}>
                     {(sharing() ? "正在共享给 " : "已连接 ") + (peer()?.name ?? props.metrics.peerDeviceId)}
                   </Text>
-                  <Text class="text-sm text-[#cee5ff]">
-                    {props.metrics.path + "  ·  " + props.metrics.rttMs + " ms  ·  " + props.metrics.fps + " fps"}
+                  <Text class="text-[#cee5ff]" style={{ fontSize: narrow() ? 13 : 14 }}>
+                    {props.metrics.path + " · " + props.metrics.rttMs + "\u00a0ms · " + props.metrics.fps + "\u00a0fps"}
                   </Text>
                 </View>
                 <Action id="hud-disconnect" label="断开" tone="danger" press={props.disconnect} />
@@ -178,7 +183,9 @@ export function Devices(props: {
                     tone="plain" press={props.profile} />
                   <Action id="hud-relative-mouse" label={props.metrics.relativeMouse ? "解锁鼠标 · Esc" : "锁定鼠标"}
                     tone="plain" press={props.mouse} />
-                  <Action id="hud-mute" label={props.metrics.muted ? "取消静音" : "静音"} tone="plain" press={props.mute} />
+                  <If when={platform.os !== "linux" && peer()?.platform.toLowerCase() !== "linux"}>
+                    <Action id="hud-mute" label={props.metrics.muted ? "取消静音" : "静音"} tone="plain" press={props.mute} />
+                  </If>
                 </View>
               </If>
             </View>
@@ -204,6 +211,7 @@ export function Devices(props: {
           </If>
           {others().map((d) => (
             <DeviceRow device={d} busy={props.busy || props.metrics.active}
+              connected={props.metrics.active && props.metrics.peerDeviceId === d.id}
               connecting={props.connecting === d.id} connect={() => props.connect(d)} />
           ))}
         </View>
