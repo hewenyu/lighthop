@@ -608,9 +608,10 @@ async function runDriverSuite(driver, pgBins, daemonPath, serverBin, relayBin) {
     await ctrl.request('session.send_clipboard', { text: canaryPostRotate })
     await host.waitForEvent((e) => e.event === 'clipboard.received' && e.text === canaryPostRotate, 5000, 'post-rotation clipboard')
     assertNoPlaintextCanary(relayProxy.captured, canaryPostRotate)
+    host.events.length = 0
     await ctrl.request('session.disconnect')
+    await host.waitForEvent(e => e.event === 'session.metrics' && !e.active, 5000, 'controller disconnected without signaling')
     if (verifyDesktop) checkViewerClosed()
-    await host.request('session.disconnect')
 
     const refreshed = await host.request('devices.list')
     const self = refreshed.devices.find(d => d.isSelf)
@@ -632,17 +633,24 @@ async function runDriverSuite(driver, pgBins, daemonPath, serverBin, relayBin) {
     host.events.length = 0
     await ctrl.request('session.send_clipboard', { text: canaryWss })
     await host.waitForEvent((e) => e.event === 'clipboard.received' && e.text === canaryWss, 5000, 'WSS Relay canary clipboard')
+    relayProxy.setDrop(false)
     if (verifyDesktop) {
       ctrl.events.length = 0
       await setSharing(false)
       await ctrl.waitForEvent(e => e.event === 'session.metrics' && !e.active, 5000, 'desktop sharing off')
       checkViewerClosed()
       await setSharing(true)
+      ctrl.events.length = 0
+      await ctrl.request('devices.connect', { targetDeviceId: hostAuth.deviceId, profile: 'office' })
+      await ctrl.waitForEvent(e => e.event === 'session.metrics' && e.active && e.fps > 0, 8000, 'desktop before outage')
       await restartServer(async () => {
+        ctrl.events.length = 0
         await host.request('devices.set_host_enabled', { enabled: false }).catch(error => {
           if (!error.message.startsWith('RPC -9:')) throw error
         })
         if ((await host.request('auth.status')).canHost) throw new Error('Offline host did not revoke local access')
+        await ctrl.waitForEvent(e => e.event === 'session.metrics' && !e.active, 5000, 'host disconnected without signaling')
+        checkViewerClosed()
       })
       await host.request('devices.list')
       const devices = await ctrl.request('devices.list')
@@ -654,9 +662,8 @@ async function runDriverSuite(driver, pgBins, daemonPath, serverBin, relayBin) {
     } else {
       await ctrl.request('session.disconnect')
     }
-    relayProxy.setDrop(false)
 
-    console.log(`verify-desktop-full-e2e: [${driver}] all phases passed (P2P=0B relay, UDP Relay canary=0 leaks, server restart and WSS Relay without another login)`)
+    console.log(`verify-desktop-full-e2e: [${driver}] all phases passed (P2P=0B relay, UDP Relay canary=0 leaks, disconnect without signaling, server restart and WSS Relay without another login)`)
   } finally {
     ctrl?.close()
     host?.close()

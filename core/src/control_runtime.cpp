@@ -21,6 +21,7 @@ namespace {
 constexpr std::string_view kDeviceIdKey = "device.local_id";
 constexpr std::string_view kRelayPolicyKey = "control.relay_policy";
 constexpr std::string_view kDeviceSlot = "device.identity";
+constexpr std::uint64_t kPeerTimeoutUs = 30'000'000;
 
 std::string extract_str(const ipc_json::Value* obj, std::string_view key) {
     if (obj == nullptr) return {};
@@ -833,10 +834,17 @@ bool ControlRuntime::start_session_pump(
 #endif
         auto stream = std::make_unique<DesktopStream>(*session, video_sink_, host, desktop);
         auto last_emit = now_us();
+        auto last_received = last_emit;
+        auto received_frames = session->stats().rx_frames;
+        bool peer_ended = false;
         bool ended = false;
         while (session_gen_.load() == generation) {
             (void)session->poll_once([&](const e2ee::DecryptedFrame& f, transport::PathKind) {
-                if (session_gen_.load() != generation) return;
+                if (session_gen_.load() != generation || peer_ended) return;
+                if (f.inner_type == e2ee::kInnerSessionEnd && f.payload.empty()) {
+                    peer_ended = true;
+                    return;
+                }
                 const auto timestamp = now_us();
                 if (stream->receive(f, timestamp)) return;
                 if (f.inner_type == e2ee::kInnerInputReset) {
@@ -876,6 +884,7 @@ bool ControlRuntime::start_session_pump(
                     broadcast_event("clipboard.received", "\"text\":" + ipc_json::escape_string(text));
                 }
             }, 10);
+            if (peer_ended) break;
             const auto now = now_us();
 #if !defined(LH_CONTROLLER_ONLY) || !LH_CONTROLLER_ONLY
             if (host) ledger.check_timeout(now, sink);
@@ -898,6 +907,13 @@ bool ControlRuntime::start_session_pump(
             if (now - last_emit >= 500000u) {
                 last_emit = now;
                 const auto stats = session->stats();
+                if (stats.rx_frames != received_frames) {
+                    last_received = now;
+                    received_frames = stats.rx_frames;
+                } else if (now - last_received >= kPeerTimeoutUs) {
+                    ended = true;
+                    break;
+                }
                 std::lock_guard guard(session_mu_);
                 if (!metrics_.active || session_gen_.load() != generation) break;
                 metrics_.path = transport::path_kind_name(stats.active_path);
@@ -913,7 +929,7 @@ bool ControlRuntime::start_session_pump(
         if (host) ledger.on_disconnect(sink);
 #endif
         stream.reset();
-        if (ended) stop_active_session(true, session_id);
+        if (ended || peer_ended) stop_active_session(!peer_ended, session_id);
     });
     lock.unlock();
     if (retired.joinable()) retired.join();
@@ -944,6 +960,7 @@ void ControlRuntime::stop_active_session(bool notify_peer, std::string_view expe
     }
     if (old_th.joinable()) old_th.join();
     if (!old_t) return;
+    if (notify_peer) (void)old_t->send_app_data(e2ee::kInnerSessionEnd, {});
     old_t->close();
     if (notify_peer && !old_sid.empty() && !old_peer.empty()) {
         std::lock_guard<std::mutex> lock(mu_);
