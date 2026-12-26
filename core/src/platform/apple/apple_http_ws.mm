@@ -70,7 +70,7 @@ didReceiveChallenge:(NSURLAuthenticationChallenge*)challenge
     const std::string pem = [self.customPem UTF8String] ?: "";
     auto ders = lighthop::net::parse_pem_certs(pem);
     NSMutableArray* anchors = [NSMutableArray array];
-    for (NSData* der in ders) {
+    for (NSData* der : ders) {
         SecCertificateRef cert = SecCertificateCreateWithData(kCFAllocatorDefault, (__bridge CFDataRef)der);
         if (cert != NULL) {
             [anchors addObject:(__bridge_transfer id)cert];
