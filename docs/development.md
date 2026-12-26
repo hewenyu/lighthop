@@ -71,7 +71,7 @@ go run ./cmd/lighthop-relay --validate-config
 ```sh
 cmake -S core -B build/core -DCMAKE_BUILD_TYPE=Release
 cmake --build build/core --config Release
-ctest --test-dir build/core -C Release --output-on-failure --no-tests=error
+ctest --test-dir build/core -C Release --output-on-failure --no-tests=error --timeout 120
 ```
 
 Windows 多配置生成器下 `--config Release` 与 `-C Release` 选择 Release 配置。CMake 经 `core/cmake/dependencies.cmake` 通过 `FetchContent` 拉取并校验 `libsodium-1.0.23` 与 `opus-1.6.1` 静态依赖；`wire_test` 经 CTest 参数读取 `protocol/wire-v1-vectors.json`。
@@ -101,7 +101,7 @@ node scripts/verify-desktop-full-e2e.mjs --require-postgres
 ```sh
 bash scripts/build-linux.sh
 cmake --build build/core --parallel
-ctest --test-dir build/core -C Release --output-on-failure --no-tests=error
+ctest --test-dir build/core -C Release --output-on-failure --no-tests=error --timeout 120
 bash scripts/verify-linux-package.sh
 bash scripts/verify-linux-desktop.sh --require-postgres
 ```
