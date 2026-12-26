@@ -16,6 +16,8 @@
 
 Android 默认使用 HTTPS。本机 HTTP 联调须在界面显式允许，网络安全配置仅放行 `127.0.0.1`、`localhost` 和模拟器宿主地址 `10.0.2.2`。两端使用同一个控制服务端地址，见[连接指南](../docs/cookbook/linux-android.md)。
 
+Android 的每条 WebSocket 连接由一个后台线程按入队顺序写帧。发送成功表示数据已复制并入队，最多缓存 64 帧。队列已满或连接已关闭时返回 `LH_ERR_IO`。主动断开时最多等待 250 毫秒发完剩余数据。运行 `bash scripts/verify-android-network.sh` 可验证慢连接、写入顺序、断开和分段读取。
+
 在已安装 APK 并解锁的测试设备上运行 `bash scripts/verify-android-relaunch.sh`。脚本通过 ADB 启动应用、按 Home，再模拟点击桌面图标，检查任务栈中只保留原来的 `MainActivity`。连接多台设备时用 `ANDROID_SERIAL` 指定目标。
 
 ```sh

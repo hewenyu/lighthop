@@ -1,6 +1,7 @@
 package dev.lighthop.mobile;
 
 import java.io.BufferedReader;
+import java.io.DataInputStream;
 import java.io.InputStreamReader;
 import java.net.InetAddress;
 import java.net.ServerSocket;
@@ -11,6 +12,7 @@ import java.util.Arrays;
 import java.util.Base64;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 
 public final class AndroidNetBridgeTest {
     private static void upgrade(Socket peer) throws Exception {
@@ -27,9 +29,14 @@ public final class AndroidNetBridgeTest {
         peer.getOutputStream().write(reply.getBytes(StandardCharsets.US_ASCII));
     }
 
-    public static void main(String[] args) throws Exception {
+    private interface SocketCheck {
+        void run(Socket peer, long id) throws Exception;
+    }
+
+    private static void withPeer(SocketCheck check) throws Exception {
         try (ServerSocket server = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))) {
             server.setSoTimeout(5000);
+            server.setReceiveBufferSize(4096);
             String url = "ws://127.0.0.1:" + server.getLocalPort() + "/relay";
             var connection = CompletableFuture.supplyAsync(() ->
                 AndroidNetBridge.wsConnect(url, null, "", true, 5000));
@@ -39,23 +46,75 @@ public final class AndroidNetBridgeTest {
                 long id = connection.get(5, TimeUnit.SECONDS);
                 if (id <= 0) throw new AssertionError("connection failed");
                 try {
-                    var output = peer.getOutputStream();
-                    output.write(new byte[]{(byte) 0x82, 4, 11});
-                    output.flush();
-                    if (!Arrays.equals(AndroidNetBridge.wsRecv(id, 100), new byte[0])) {
-                        throw new AssertionError("expected timeout on partial frame");
-                    }
-                    output.write(new byte[]{12, 13, 14, (byte) 0x82, 1, 21});
-                    output.flush();
-                    if (!Arrays.equals(AndroidNetBridge.wsRecv(id, 500), new byte[]{2, 11, 12, 13, 14})
-                            || !Arrays.equals(AndroidNetBridge.wsRecv(id, 500), new byte[]{2, 21})) {
-                        throw new AssertionError("lost WebSocket frame across a read timeout");
-                    }
+                    check.run(peer, id);
                 } finally {
-                    AndroidNetBridge.wsClose(id);
+                    CompletableFuture.runAsync(() -> AndroidNetBridge.wsClose(id)).get(3, TimeUnit.SECONDS);
                 }
+                if (AndroidNetBridge.wsIsOpen(id)) throw new AssertionError("connection still open after close");
             }
         }
-        System.out.println("Android WebSocket partial-frame test passed");
+    }
+
+    private static void checkBackpressure(Socket peer, long id) throws Exception {
+        var count = CompletableFuture.supplyAsync(() -> {
+            byte[] data = new byte[64 * 1024];
+            for (int i = 0; i < 512; ++i) {
+                if (AndroidNetBridge.wsSend(id, 2, data) != 0) return i;
+            }
+            return 512;
+        });
+        try {
+            int accepted = count.get(5, TimeUnit.SECONDS);
+            if (accepted <= 0 || accepted == 512) throw new AssertionError("expected a bounded write queue");
+        } catch (TimeoutException blocked) {
+            throw new AssertionError("slow WebSocket peer blocked the caller", blocked);
+        }
+    }
+
+    private static void expectByteFrame(DataInputStream input, int opcode, int expected) throws Exception {
+        if (input.readUnsignedByte() != (0x80 | opcode) || input.readUnsignedByte() != 0x81) {
+            throw new AssertionError("expected masked one-byte frame with opcode " + opcode);
+        }
+        int mask = input.readInt() >>> 24;
+        if ((input.readUnsignedByte() ^ mask) != expected) throw new AssertionError("frame changed or delivered out of order");
+    }
+
+    private static void checkWriteOrder(Socket peer, long id) throws Exception {
+        byte[] data = new byte[1];
+        for (int i = 0; i < 32; ++i) {
+            data[0] = (byte) i;
+            if (AndroidNetBridge.wsSend(id, 2, data) != 0) throw new AssertionError("frame rejected");
+        }
+        AndroidNetBridge.wsClose(id);
+        var input = new DataInputStream(peer.getInputStream());
+        for (int i = 0; i < 32; ++i) expectByteFrame(input, 2, i);
+        if (input.read() != -1 || AndroidNetBridge.wsSend(id, 2, data) == 0) throw new AssertionError("write after close");
+    }
+
+    private static void checkReadTimeoutAndPing(Socket peer, long id) throws Exception {
+        var output = peer.getOutputStream();
+        output.write(new byte[]{(byte) 0x82, 4, 11});
+        output.flush();
+        if (!Arrays.equals(AndroidNetBridge.wsRecv(id, 100), new byte[0])) {
+            throw new AssertionError("expected timeout on partial frame");
+        }
+        output.write(new byte[]{12, 13, 14, (byte) 0x89, 1, 42, (byte) 0x82, 1, 21});
+        output.flush();
+        if (!Arrays.equals(AndroidNetBridge.wsRecv(id, 500), new byte[]{2, 11, 12, 13, 14})
+                || !Arrays.equals(AndroidNetBridge.wsRecv(id, 500), new byte[]{2, 21})) {
+            throw new AssertionError("lost WebSocket frame across a read timeout");
+        }
+        expectByteFrame(new DataInputStream(peer.getInputStream()), 0xA, 42);
+        peer.shutdownOutput();
+        if (AndroidNetBridge.wsRecv(id, 500) != null || AndroidNetBridge.wsIsOpen(id)) {
+            throw new AssertionError("ignored peer disconnect");
+        }
+    }
+
+    public static void main(String[] args) throws Exception {
+        withPeer(AndroidNetBridgeTest::checkBackpressure);
+        withPeer(AndroidNetBridgeTest::checkWriteOrder);
+        withPeer(AndroidNetBridgeTest::checkReadTimeoutAndPing);
+        System.out.println("Android WebSocket backpressure, write order, close, ping and partial-frame tests passed");
     }
 }
