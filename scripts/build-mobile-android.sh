@@ -4,7 +4,13 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 CACHE_DIR="${ROOT_DIR}/build/cache"
 OUT_DIR="${ROOT_DIR}/build/mobile-android"
-CMAKE_DIR="${OUT_DIR}/cmake-arm64-v8a"
+ABI="${ANDROID_ABI:-arm64-v8a}"
+case "${ABI}" in
+  arm64-v8a) ;;
+  x86_64) OUT_DIR="${OUT_DIR}/x86_64" ;;
+  *) echo "Unsupported ANDROID_ABI: ${ABI} (use arm64-v8a or x86_64)" >&2; exit 2 ;;
+esac
+CMAKE_DIR="${OUT_DIR}/cmake-${ABI}"
 AAR_DIR="${OUT_DIR}/nsh-aar"
 ASSETS_DIR="${OUT_DIR}/assets"
 GEN_DIR="${OUT_DIR}/gen"
@@ -27,15 +33,16 @@ verify_sha256() {
 
 mkdir -p "${CACHE_DIR}" "${OUT_DIR}" "${AAR_DIR}" "${ASSETS_DIR}/nsh" "${GEN_DIR}" "${CLASSES_DIR}"
 
-if [ ! -f "${ANDROID_ZIP}" ]; then
-  curl -fSL -o "${ANDROID_ZIP}" "${ANDROID_URL}"
+if [ ! -f "${ANDROID_ZIP}" ] || ! verify_sha256 "${ANDROID_ZIP}" "${ANDROID_SHA256}"; then
+  archive="$(mktemp "${ANDROID_ZIP}.XXXXXX")"
+  trap 'rm -f "$archive"' EXIT
+  curl --retry 3 -fSL -o "${archive}" "${ANDROID_URL}"
+  verify_sha256 "${archive}" "${ANDROID_SHA256}"
+  mv "${archive}" "${ANDROID_ZIP}"
 fi
-verify_sha256 "${ANDROID_ZIP}" "${ANDROID_SHA256}"
 
-if [ ! -f "${CACHE_DIR}/nsh.aar" ]; then
-  unzip -p "${ANDROID_ZIP}" "nsh-embed-android/nsh.aar" > "${CACHE_DIR}/nsh.aar"
-fi
-unzip -o -q "${CACHE_DIR}/nsh.aar" classes.jar jni/arm64-v8a/libnsh.so -d "${AAR_DIR}"
+unzip -p "${ANDROID_ZIP}" "nsh-embed-android/nsh.aar" > "${AAR_DIR}/nsh.aar"
+unzip -o -q "${AAR_DIR}/nsh.aar" classes.jar "jni/${ABI}/libnsh.so" -d "${AAR_DIR}"
 
 SDK_DIR="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/opt/android-sdk}}"
 if [ ! -d "${SDK_DIR}" ]; then
@@ -52,44 +59,32 @@ if [ -z "${NDK_DIR}" ] || [ ! -f "${NDK_DIR}/build/cmake/android.toolchain.cmake
   exit 1
 fi
 
-PLATFORM_JAR=""
-for api in 35 36 34; do
-  if [ -f "${SDK_DIR}/platforms/android-${api}/android.jar" ]; then
-    PLATFORM_JAR="${SDK_DIR}/platforms/android-${api}/android.jar"
-    break
-  fi
-done
+PLATFORM_JAR="$(find "${SDK_DIR}/platforms" -name android.jar -path '*/android-[0-9]*/android.jar' | sort -V | tail -n 1)"
 if [ -z "${PLATFORM_JAR}" ]; then
   echo "android.jar not found under ${SDK_DIR}/platforms" >&2
   exit 1
 fi
 
-BT_DIR=""
-for ver in 35.0.0 34.0.0 33.0.2; do
-  if [ -d "${SDK_DIR}/build-tools/${ver}" ]; then
-    BT_DIR="${SDK_DIR}/build-tools/${ver}"
-    break
-  fi
-done
-if [ -z "${BT_DIR}" ]; then
-  BT_DIR="$(ls -d "${SDK_DIR}"/build-tools/* 2>/dev/null | sort -V | tail -n 1 || true)"
-fi
-if [ -z "${BT_DIR}" ] || [ ! -x "${BT_DIR}/aapt2" ]; then
-  echo "Android build-tools not found under ${SDK_DIR}/build-tools" >&2
+BT_DIR="$(find "${SDK_DIR}/build-tools" -mindepth 1 -maxdepth 1 -type d -name '[0-9]*' | sort -V | tail -n 1)"
+BT_VERSION="${BT_DIR##*/}"
+if [[ ! -x "${BT_DIR}/aapt2" || ! "${BT_VERSION}" =~ ^[0-9]+\. || "${BT_VERSION%%.*}" -lt 35 ]]; then
+  echo "Android build-tools 35+ required for 16 KiB zip alignment" >&2
   exit 1
 fi
 
 cmake -S "${ROOT_DIR}/mobile/android/cpp" -B "${CMAKE_DIR}" \
   -DCMAKE_TOOLCHAIN_FILE="${NDK_DIR}/build/cmake/android.toolchain.cmake" \
-  -DANDROID_ABI=arm64-v8a \
+  -DANDROID_ABI="${ABI}" \
   -DANDROID_PLATFORM=android-26 \
   -DANDROID_STL=c++_static \
   -DCMAKE_BUILD_TYPE=Release \
   -DLIGHTHOP_CONTROLLER_ONLY=ON
-cmake --build "${CMAKE_DIR}" --config Release -j
+cmake --build "${CMAKE_DIR}" --config Release --parallel "${CMAKE_BUILD_PARALLEL_LEVEL:-4}"
 
 export PATH="${HOME}/.local/bin:${PATH}"
+rm -rf "${ASSETS_DIR:?}/nsh"
 (cd "${ROOT_DIR}/app" && nsh build --release --out "${ASSETS_DIR}/nsh")
+rm -f "${ASSETS_DIR}/nsh/bundle.js" "${ASSETS_DIR}/nsh/bundle.js.map"
 
 rm -rf "${CLASSES_DIR:?}"/* "${GEN_DIR:?}"/*
 "${BT_DIR}/aapt2" compile --dir "${ROOT_DIR}/mobile/android/res" -o "${OUT_DIR}/res.zip"
@@ -101,23 +96,26 @@ rm -rf "${CLASSES_DIR:?}"/* "${GEN_DIR:?}"/*
   --java "${GEN_DIR}" \
   "${OUT_DIR}/res.zip"
 
-find "${GEN_DIR}" "${ROOT_DIR}/mobile/android/src/main/java" -name "*.java" > "${OUT_DIR}/sources.list"
-javac --release 17 -encoding UTF-8 -classpath "${PLATFORM_JAR}:${AAR_DIR}/classes.jar" -d "${CLASSES_DIR}" @"${OUT_DIR}/sources.list"
+sources=()
+while IFS= read -r -d '' source; do
+  sources+=("$source")
+done < <(find "${GEN_DIR}" "${ROOT_DIR}/mobile/android/src/main/java" -name "*.java" -print0)
+javac --release 17 -encoding UTF-8 -classpath "${PLATFORM_JAR}:${AAR_DIR}/classes.jar" -d "${CLASSES_DIR}" "${sources[@]}"
 jar cf "${OUT_DIR}/app-classes.jar" -C "${CLASSES_DIR}" .
 
 "${BT_DIR}/d8" --min-api 26 --lib "${PLATFORM_JAR}" --output "${OUT_DIR}" "${OUT_DIR}/app-classes.jar" "${AAR_DIR}/classes.jar"
 
 STAGE_DIR="${OUT_DIR}/apk-stage"
 rm -rf "${STAGE_DIR}"
-mkdir -p "${STAGE_DIR}/lib/arm64-v8a"
+mkdir -p "${STAGE_DIR}/lib/${ABI}"
 cp "${OUT_DIR}/classes.dex" "${STAGE_DIR}/classes.dex"
-cp "${AAR_DIR}/jni/arm64-v8a/libnsh.so" "${STAGE_DIR}/lib/arm64-v8a/libnsh.so"
-cp "${CMAKE_DIR}/liblighthop_jni.so" "${STAGE_DIR}/lib/arm64-v8a/liblighthop_jni.so"
+cp "${AAR_DIR}/jni/${ABI}/libnsh.so" "${STAGE_DIR}/lib/${ABI}/"
+cmake --install "${CMAKE_DIR}" --component apk --prefix "${STAGE_DIR}" --strip
 
 cp "${OUT_DIR}/base.apk" "${OUT_DIR}/unaligned.apk"
-(cd "${STAGE_DIR}" && zip -q -0 -r "${OUT_DIR}/unaligned.apk" classes.dex lib/arm64-v8a/libnsh.so lib/arm64-v8a/liblighthop_jni.so)
+(cd "${STAGE_DIR}" && zip -q -0 "${OUT_DIR}/unaligned.apk" classes.dex lib/"${ABI}"/*.so)
 
-"${BT_DIR}/zipalign" -f -p 4 "${OUT_DIR}/unaligned.apk" "${OUT_DIR}/aligned.apk"
+"${BT_DIR}/zipalign" -f -P 16 4 "${OUT_DIR}/unaligned.apk" "${OUT_DIR}/aligned.apk"
 
 KEYSTORE="${OUT_DIR}/debug.keystore"
 if [ ! -f "${KEYSTORE}" ]; then
@@ -129,4 +127,5 @@ FINAL_APK="${OUT_DIR}/lighthop-mobile-debug.apk"
 "${BT_DIR}/apksigner" sign --ks "${KEYSTORE}" --ks-pass pass:android --key-pass pass:android \
   --out "${FINAL_APK}" "${OUT_DIR}/aligned.apk"
 "${BT_DIR}/apksigner" verify "${FINAL_APK}"
+"${BT_DIR}/zipalign" -c -P 16 4 "${FINAL_APK}"
 echo "Built and verified Android controller-only APK: ${FINAL_APK}"

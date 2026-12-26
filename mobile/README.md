@@ -5,7 +5,7 @@
 ## 目录结构
 
 - `android/`：Android Controller-Only 薄宿主（包名 `dev.lighthop.mobile`，`minSdkVersion=26`，仅声明 `android.permission.INTERNET`）。
-  - `cpp/`：NDK `arm64-v8a` JNI 桥接（强制 `LIGHTHOP_CONTROLLER_ONLY=ON`、`16 KB` 页对齐 `-Wl,-z,max-page-size=16384`），提供 `AMediaCodec` / `ANativeWindow` 硬件解码视图与退后台 `INPUT_RESET`。
+  - `cpp/` 使用 NDK 构建 `arm64-v8a` 或 `x86_64` 的 JNI 桥接，强制主控裁剪。APK 中的原生库不压缩，ELF 和 ZIP 均按 16 KiB 对齐。视频经有界队列送入 `AMediaCodec`，通过 `ANativeWindow` 渲染到 `TextureView`。退后台发送 `INPUT_RESET`。
   - `src/main/java/dev/lighthop/mobile/`：`MainActivity`（嵌入 `com.longbridge.nsh.NshView`）、`LighthopVideoComponent`（注册 `"lighthop.video"`）、`KeystoreBridge`（Android Keystore AES-256-GCM 主密钥加解封）、`AndroidNetBridge`（零第三方依赖系统 TLS / 自定义 CA PEM HTTP 与 RFC 6455 WSS 桥接）、`LighthopCoreBridge`。
 - `ios/`：iOS Controller-Only 薄宿主（Bundle ID `dev.lighthop.mobile`，`MinimumOSVersion=15.0`，无 ReplayKit 广播扩展）。
   - `Bridge/`：Objective-C++ `LighthopCoreBridge`，托管进程内 C++ 核心与 `AVSampleBufferDisplayLayer` / `VideoToolbox` 硬件解码视图。
@@ -13,9 +13,13 @@
 
 ## 构建与隔离验证
 
+Android 默认使用 HTTPS。本机 HTTP 联调须在界面显式允许，网络安全配置仅放行 `127.0.0.1`、`localhost` 和模拟器宿主地址 `10.0.2.2`。两端使用同一个控制服务端地址，见[连接指南](../docs/cookbook/linux-android.md)。
+
 ```sh
-# Android arm64-v8a APK（需 Android SDK 与 NDK r27c）
+# Android 网络回归、手机与模拟器调试包
+bash scripts/verify-android-network.sh
 bash scripts/build-mobile-android.sh
+ANDROID_ABI=x86_64 bash scripts/build-mobile-android.sh
 
 # iOS Simulator arm64 .app（仅 macOS + Xcode）
 bash scripts/build-mobile-ios.sh
