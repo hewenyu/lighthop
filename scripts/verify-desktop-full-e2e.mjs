@@ -7,7 +7,7 @@ import { request as httpRequest } from 'node:http'
 import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
-import { checkViewerClosed, startDesktopCheck } from './linux-desktop-check.mjs'
+import { checkConnectionTimeouts, checkViewerClosed, startDesktopCheck } from './linux-desktop-check.mjs'
 
 function parseArgs(argv) {
   let selfTestCanary = false
@@ -558,6 +558,7 @@ async function runDriverSuite(driver, pgBins, daemonPath, serverBin, relayBin) {
     if (verifyDesktop) {
       await setSharing(false)
       await setSharing(true)
+      await checkConnectionTimeouts(ctrl, ctrlProc, host, hostProc, hostAuth.deviceId)
     }
 
     const p2pMetrics = await ctrl.request('devices.connect', { targetDeviceId: hostAuth.deviceId, profile: 'office' })

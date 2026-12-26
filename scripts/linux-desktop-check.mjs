@@ -58,3 +58,45 @@ export function checkViewerClosed() {
   const result = spawnSync('xdotool', ['search', '--name', '^Lighthop .* Remote$'], { timeout: 3000 })
   if (result.status !== 1 || result.stdout.length) throw new Error('Remote desktop window survived disconnect')
 }
+
+async function whilePaused(child, check) {
+  if (!child.kill('SIGSTOP')) throw new Error('Could not pause the test client')
+  try {
+    await check()
+  } finally {
+    child.kill('SIGCONT')
+  }
+}
+
+export async function checkConnectionTimeouts(ctrl, ctrlProc, host, hostProc, targetDeviceId) {
+  const { policy } = await ctrl.request('relays.get_policy')
+  await ctrl.request('relays.set_policy', { policy: 'p2p_only' })
+  const presence = e => e.event === 'presence.updated' && e.deviceId === targetDeviceId && e.online
+  const attempt = () => ctrl.request('devices.connect', { targetDeviceId, disableP2p: true }, 16000)
+    .then(() => null, error => error)
+  const expectTimeout = failure => {
+    if (!failure?.message.startsWith('RPC -18:')) throw new Error('Expected a controller timeout, got ' + failure)
+  }
+  const checkRelease = async (client, busy, label) => {
+    const start = client.events.indexOf(busy)
+    await client.waitForEvent((e, i) => i > start && presence(e) && !e.busy, 8000, label)
+    const { devices } = await client.request('devices.list')
+    const target = devices.find(d => d.id === targetDeviceId)
+    if (!target?.online || !target.canHost || target.busy) throw new Error('Host did not become available again')
+  }
+
+  host.events.length = 0
+  const pending = attempt()
+  const busy = await host.waitForEvent(e => presence(e) && e.busy, 5000, 'busy host')
+  await whilePaused(ctrlProc, () => checkRelease(host, busy, 'host to release a stalled connection'))
+  expectTimeout(await pending)
+
+  ctrl.events.length = 0
+  await whilePaused(hostProc, async () => {
+    expectTimeout(await attempt())
+    const offer = await ctrl.waitForEvent(e => presence(e) && e.busy, 5000, 'pending offer')
+    await checkRelease(ctrl, offer, 'controller to cancel an unanswered offer')
+  })
+  await ctrl.request('relays.set_policy', { policy })
+  console.log('Linux desktop released the host after both connection timeouts')
+}

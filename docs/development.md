@@ -106,7 +106,7 @@ bash scripts/verify-linux-package.sh
 bash scripts/verify-linux-desktop.sh --require-postgres
 ```
 
-`build-linux.sh` 打开 `LIGHTHOP_ENABLE_X11` 并构建完整桌面包。两项脚本验证依赖 `xvfb xauth xdotool x11-utils x11-xserver-utils imagemagick`。前者从压缩包启动窗口，检查核心存活与退出清理。后者在两个隔离的 X 服务器上运行全链路测试，分别验证直连、UDP 中继与 WSS 中继的画面和键鼠事件。
+`build-linux.sh` 打开 `LIGHTHOP_ENABLE_X11` 并构建完整桌面包。两项脚本验证依赖 `xvfb xauth xdotool x11-utils x11-xserver-utils imagemagick`。前者从压缩包启动窗口，检查核心存活与退出清理。后者在两个隔离的 X 服务器上运行全链路测试，依次暂停被控端和主控端进程，检查连接超时后主机能否恢复可用，再验证直连、UDP 中继与 WSS 中继的画面和键鼠事件。
 
 ## 移动端主控专用薄宿主
 

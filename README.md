@@ -8,7 +8,7 @@
 
 ## 连接 Linux 桌面
 
-[构建 Linux 客户端和 Android APK，完成第一次连接](docs/cookbook/linux-android.md)。在原生 X11 桌面上登录并开启远控，使用同一账号登录手机或另一台 Linux，点设备旁的「连接」。
+[构建 Linux 客户端和 Android APK，完成第一次连接](docs/cookbook/linux-android.md)。在原生 X11 桌面上登录并开启远控，使用同一账号登录手机或另一台 Linux，点设备旁的「连接」。连接超时后，待主机恢复「在线」即可重试。
 
 <p align="center">
   <img src="docs/images/linux-login.png" width="68%" alt="Linux 桌面的登录页与远控授权选项">

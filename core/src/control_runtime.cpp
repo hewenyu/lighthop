@@ -82,6 +82,12 @@ bool is_valid_relay_policy(std::string_view policy) noexcept {
     return policy == "p2p_only" || policy == "public_fallback" || policy == "private_relay";
 }
 
+void send_session_bye(control::ControlClient& client, std::string_view session_id, std::string_view peer_id) {
+    const std::string bye = "{\"type\":\"signal.bye\",\"session_id\":" + ipc_json::escape_string(session_id)
+        + ",\"target_device_id\":" + ipc_json::escape_string(peer_id) + "}";
+    (void)client.send_signal_json(bye);
+}
+
 struct NetCandidate {
     std::string ip;
     std::uint16_t port = 0;
@@ -723,12 +729,9 @@ void ControlRuntime::handle_incoming_offer(const control::SignalEvent& ev) {
         + ",\"payload\":" + ipc_json::escape_string(ans_payload) + "}";
     if (c->send_signal_json(accept_msg) != LH_OK) return;
 
-    if (host_t->perform_handshake_host(authorizer, 3500) != LH_OK) {
-        host_t->close();
-        return;
-    }
-
-    if (!start_session_pump(host_t, "host", ev.from_device_id, generation, ev.session_id, profile, desktop)) {
+    if (host_t->perform_handshake_host(authorizer, 3500) != LH_OK ||
+        !start_session_pump(host_t, "host", ev.from_device_id, generation, ev.session_id, profile, desktop)) {
+        send_session_bye(*c, ev.session_id, ev.from_device_id);
         host_t->close();
     }
 #endif
@@ -921,9 +924,7 @@ void ControlRuntime::stop_active_session(bool notify_peer, std::string_view expe
     if (notify_peer && !old_sid.empty() && !old_peer.empty()) {
         std::lock_guard<std::mutex> lock(mu_);
         if (client_ && client_->ws_connected()) {
-            const std::string bye = "{\"type\":\"signal.bye\",\"session_id\":" + ipc_json::escape_string(old_sid)
-                + ",\"target_device_id\":" + ipc_json::escape_string(old_peer) + "}";
-            (void)client_->send_signal_json(bye);
+            send_session_bye(*client_, old_sid, old_peer);
         }
     }
     SessionMetrics snap{};
@@ -1086,6 +1087,8 @@ lh_error_t ControlRuntime::connect_device(
         if (!sig_cv_.wait_for(lock, std::chrono::milliseconds(3000), [this, &sid_hex]() {
                 return pending_answer_.ready && (pending_answer_.session_id.empty() || pending_answer_.session_id == sid_hex);
             })) {
+            lock.unlock();
+            send_session_bye(*c, sid_hex, target_device_id);
             ctrl_t->close();
             out_error_code = "ERR_TIMEOUT";
             return LH_ERR_TIMEOUT;
@@ -1141,9 +1144,7 @@ lh_error_t ControlRuntime::connect_device(
             pending_tofu_device_id_.assign(target_device_id);
             pending_tofu_received_hex_ = received_hex;
         }
-        const std::string bye = "{\"type\":\"signal.bye\",\"session_id\":" + ipc_json::escape_string(sid_hex)
-            + ",\"target_device_id\":" + ipc_json::escape_string(target_device_id) + "}";
-        (void)c->send_signal_json(bye);
+        send_session_bye(*c, sid_hex, target_device_id);
         out_error_code = "ERR_PEER_KEY_MISMATCH";
         broadcast_event("session.tofu_mismatch",
             "\"targetDeviceId\":" + ipc_json::escape_string(target_device_id)
@@ -1153,14 +1154,13 @@ lh_error_t ControlRuntime::connect_device(
     }
     if (hrc != LH_OK) {
         ctrl_t->close();
-        const std::string bye = "{\"type\":\"signal.bye\",\"session_id\":" + ipc_json::escape_string(sid_hex)
-            + ",\"target_device_id\":" + ipc_json::escape_string(target_device_id) + "}";
-        (void)c->send_signal_json(bye);
+        send_session_bye(*c, sid_hex, target_device_id);
         out_error_code = "ERR_HANDSHAKE_FAILED";
         return hrc;
     }
 
     if (!start_session_pump(ctrl_t, "controller", std::string(target_device_id), generation, sid_hex, prof, desktop)) {
+        send_session_bye(*c, sid_hex, target_device_id);
         ctrl_t->close();
         return LH_ERR_INVALID_STATE;
     }
