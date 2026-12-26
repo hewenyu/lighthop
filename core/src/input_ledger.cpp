@@ -1,4 +1,5 @@
 #include "lighthop/input_ledger.hpp"
+#include "lighthop_core.h"
 
 #include <array>
 
@@ -47,6 +48,42 @@ std::uint32_t read_u32_be(const std::uint8_t* src) noexcept {
 
 }
 
+bool PointerEvent::valid() const noexcept {
+    switch (action) {
+        case LH_POINTER_ABSOLUTE:
+        case LH_POINTER_TAP:
+            return x >= 0 && y >= 0 && x <= 65535 && y <= 65535;
+        case LH_POINTER_RELATIVE:
+        case LH_POINTER_SCROLL:
+            return x >= -32768 && y >= -32768 && x <= 32767 && y <= 32767;
+        case LH_POINTER_BUTTON_DOWN:
+        case LH_POINTER_BUTTON_UP:
+        case LH_POINTER_CLICK:
+            return y == 0 && (x == kMouseLeft || x == kMouseRight || x == kMouseMiddle);
+        default:
+            return false;
+    }
+}
+
+std::vector<std::uint8_t> encode_pointer(const PointerEvent& event) {
+    if (!event.valid()) return {};
+    std::vector<std::uint8_t> out(5);
+    out[0] = static_cast<std::uint8_t>(event.action);
+    write_u16_be(out.data() + 1, static_cast<std::uint16_t>(event.x));
+    write_u16_be(out.data() + 3, static_cast<std::uint16_t>(event.y));
+    return out;
+}
+
+bool decode_pointer(const std::uint8_t* data, std::size_t len, PointerEvent& out) noexcept {
+    if (!data || len != 5) return false;
+    out = {data[0], read_u16_be(data + 1), read_u16_be(data + 3)};
+    if (out.action == LH_POINTER_RELATIVE || out.action == LH_POINTER_SCROLL) {
+        out.x = static_cast<std::int16_t>(out.x);
+        out.y = static_cast<std::int16_t>(out.y);
+    }
+    return out.valid();
+}
+
 AntiStuckKeyLedger::AntiStuckKeyLedger(std::uint64_t heartbeat_timeout_us)
     : heartbeat_timeout_us_(heartbeat_timeout_us) {}
 
@@ -54,7 +91,10 @@ void AntiStuckKeyLedger::reconcile_modifiers(std::uint8_t desired_mask, IInputSi
     for (const auto& pair : kModPairs) {
         const bool want_down = (desired_mask & pair.bit) != 0u;
         const bool is_down = held_keys_.count(pair.hid) > 0u;
-        if (!want_down && is_down) {
+        if (want_down && !is_down) {
+            held_keys_.insert(pair.hid);
+            sink.on_key(pair.hid, true);
+        } else if (!want_down && is_down) {
             held_keys_.erase(pair.hid);
             sink.on_key(pair.hid, false);
         }
@@ -66,6 +106,8 @@ bool AntiStuckKeyLedger::apply_key(const KeyEvent& ev, std::uint64_t now_us, IIn
         return false;
     }
     last_heartbeat_us_ = now_us;
+    const bool modifier = ev.hid_usage >= kHidLCtrl && ev.hid_usage <= kHidRGui;
+    if (ev.pressed && !modifier) reconcile_modifiers(ev.modifier_mask, sink);
     if (ev.pressed) {
         held_keys_.insert(ev.hid_usage);
         sink.on_key(ev.hid_usage, true);
@@ -73,7 +115,7 @@ bool AntiStuckKeyLedger::apply_key(const KeyEvent& ev, std::uint64_t now_us, IIn
         held_keys_.erase(ev.hid_usage);
         sink.on_key(ev.hid_usage, false);
     }
-    reconcile_modifiers(ev.modifier_mask, sink);
+    if (!ev.pressed && !modifier) reconcile_modifiers(ev.modifier_mask, sink);
     return true;
 }
 

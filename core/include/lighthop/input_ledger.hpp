@@ -45,6 +45,16 @@ struct MouseButtonEvent {
     std::uint32_t desktop_generation = 0;
 };
 
+struct PointerEvent {
+    std::uint32_t action = 0;
+    std::int32_t x = 0;
+    std::int32_t y = 0;
+    bool valid() const noexcept;
+};
+
+std::vector<std::uint8_t> encode_pointer(const PointerEvent& event);
+bool decode_pointer(const std::uint8_t* data, std::size_t len, PointerEvent& out) noexcept;
+
 class IInputSink {
 public:
     virtual ~IInputSink() = default;

@@ -10,6 +10,7 @@ export interface EngineStatusResult {
   abiVersion: number;
   coreVersion: string;
   activeSessions: number;
+  canShareDesktop?: boolean;
 }
 
 export interface SessionCreateResult {
@@ -240,6 +241,7 @@ export class SessionBridge {
   private readonly listeners = new Set<(event: SessionEvent) => void>();
   private nextId = 1;
   private closed = false;
+  private readonly closedListeners = new Set<() => void>();
 
   private constructor(transport: WebSocketTransport, defaultTimeoutMs: number) {
     this.transport = transport;
@@ -265,6 +267,12 @@ export class SessionBridge {
 
   get isClosed(): boolean {
     return this.closed;
+  }
+
+  onClosed(listener: () => void): () => void {
+    if (this.closed) listener();
+    else this.closedListeners.add(listener);
+    return () => this.closedListeners.delete(listener);
   }
 
   onEvent(listener: (event: SessionEvent) => void): () => void {
@@ -375,6 +383,7 @@ export class SessionBridge {
     stateDir?: string;
     deviceName?: string;
     canHost?: boolean;
+    desktop?: boolean;
   }): Promise<RuntimeStatusResult> {
     return this.request<RuntimeStatusResult>("server.configure", params);
   }
@@ -397,6 +406,14 @@ export class SessionBridge {
 
   listDevices(): Promise<DevicesListResult> {
     return this.request<DevicesListResult>("devices.list");
+  }
+
+  setHostEnabled(enabled: boolean): Promise<{ enabled: boolean }> {
+    return this.request<{ enabled: boolean }>("devices.set_host_enabled", { enabled });
+  }
+
+  renameDevice(name: string): Promise<{ name: string }> {
+    return this.request<{ name: string }>("devices.rename", { name });
   }
 
   getRelayPolicy(): Promise<RelayPolicyResult> {
@@ -464,6 +481,10 @@ export class SessionBridge {
       pressed,
       modifierMask,
     });
+  }
+
+  tapKey(hidUsage: number, modifierMask = 0): Promise<{ sent: boolean }> {
+    return this.request<{ sent: boolean }>("input.key_tap", { hidUsage, modifierMask });
   }
 
   sendCtrlAltDel(): Promise<{ sent: boolean }> {
@@ -557,5 +578,7 @@ export class SessionBridge {
       entry.reject(error);
     }
     this.listeners.clear();
+    for (const listener of this.closedListeners) listener();
+    this.closedListeners.clear();
   }
 }

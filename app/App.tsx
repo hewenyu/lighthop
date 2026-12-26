@@ -1,13 +1,16 @@
-import { host, mount, signal, Text, View } from "nsh";
-import { Input } from "nsh/base";
+import { cleanup, host, mount, platform, signal, Storage, View } from "nsh";
+import { BackHandler } from "nsh/mobile";
+import { Devices, TrustPrompt } from "./Devices";
+import { Diagnostics } from "./Diagnostics";
+import { Login } from "./Login";
 import { MobileSessionView } from "./MobileSessionView";
+import { Settings } from "./Settings";
 import {
   IpcRpcError,
   parseEndpointConfig,
   readEndpointFromEnv,
   SessionBridge,
   type DeviceEntry,
-  type IpcEndpointConfig,
   type QualityProfile,
   type RelayPolicy,
   type SessionEvent,
@@ -15,766 +18,411 @@ import {
   type TofuMismatchEvent,
 } from "./SessionBridge";
 
-function readEffectiveEndpoint(): IpcEndpointConfig | null {
-  const fromEnv = readEndpointFromEnv();
-  if (fromEnv) return fromEnv;
-  if (typeof host.params.LH_ENDPOINT === "string" && host.params.LH_ENDPOINT.trim().length > 0) {
-    try {
-      return parseEndpointConfig(host.params.LH_ENDPOINT);
-    } catch {
-      return null;
-    }
+function readEffectiveEndpoint() {
+  if (typeof host.params.LH_ENDPOINT !== "string") return readEndpointFromEnv();
+  try {
+    return parseEndpointConfig(host.params.LH_ENDPOINT);
+  } catch {
+    return null;
   }
-  return null;
 }
 
-const defaultServer = "https://lighthop.local";
-const paths = ["P2P 直连", "盲转发中继"] as const;
-const qualityModes = ["文字清晰", "高帧率低延迟"] as const;
-const relayPolicies: readonly RelayPolicy[] = [
-  "p2p_only",
-  "public_fallback",
-  "private_relay",
-];
+const idle: SessionMetricsSnapshot = {
+  active: false, role: "", peerDeviceId: "", path: "", rttMs: 0,
+  fps: 0, bitrateKbps: 0, profile: "office", relativeMouse: false, muted: false,
+};
 
-type ConnectionPath = (typeof paths)[number];
-type QualityMode = (typeof qualityModes)[number];
+const serverAddress = /^https?:\/\/[^\s/?#@]+\/?$/;
+const androidDebugAddress = /^http:\/\/(?:localhost|127\.0\.0\.1|10\.0\.2\.2)(?::[0-9]+)?\/?$/i;
 
-function next<T extends string>(options: readonly T[], current: T): T {
-  return options[(options.indexOf(current) + 1) % options.length];
-}
-
-function relayPolicyLabel(policy: RelayPolicy): string {
-  if (policy === "p2p_only") return "仅 P2P 直连";
-  if (policy === "private_relay") return "私有自建中继";
-  return "公共盲中继兜底";
-}
-
-function shortFingerprint(hex: string): string {
-  if (hex.length <= 16) return hex;
-  return `${hex.slice(0, 8)}…${hex.slice(-8)}`;
+function messageFor(error: unknown, fallback: string) {
+  if (!(error instanceof IpcRpcError)) return fallback;
+  switch (error.code) {
+    case -9: return "无法连接服务器，请检查地址和网络";
+    case -14: return "无法建立安全连接，请确认两端的服务器地址一致";
+    case -15: return "这台设备正在使用中，请稍后重试";
+    case -16: return "目标设备未授权远程控制";
+    case -17: return "此设备不支持该操作";
+    case -18: return "连接超时，请检查两台设备的网络";
+    default: return fallback;
+  }
 }
 
 function App() {
+  const mobile = !!host.params.controllerOnly || platform.os === "android" || platform.os === "ios";
   const endpoint = readEffectiveEndpoint();
-  const isControllerOnly = Boolean(host.params.controllerOnly);
-  const bgToken = signal(0);
-  let bridge: SessionBridge | null = null;
-  host.on("app.backgrounded", () => {
-    bgToken.set(bgToken() + 1);
-    if (bridge && !bridge.isClosed) {
-      void bridge.resetInputState().catch(() => {});
-    }
-  });
-  const draftServer = signal(defaultServer);
-  const savedServer = signal(defaultServer);
-  const allowInsecureHttp = signal(false);
-  const connectionPath = signal<ConnectionPath>(paths[0]);
-  const qualityMode = signal<QualityMode>(qualityModes[0]);
-  const relayPolicy = signal<RelayPolicy>("public_fallback");
-
-  const coreStatus = signal(endpoint ? "核心就绪" : "核心离线");
-  const sessionState = signal("无会话");
-  const windowState = signal("窗口未打开");
-  const lastEvent = signal("无事件");
-  const activeHandle = signal<string | null>(null);
-
+  const core = signal<SessionBridge | null>(null);
+  const status = signal("核心离线");
+  const busy = signal(false);
+  const settings = signal(false);
+  const notice = signal("");
+  const server = signal("https://lighthop.local");
+  const httpBlocked = () => platform.os === "android" && server().trim().startsWith("http://") &&
+    !androidDebugAddress.test(server().trim());
+  const saved = signal(server());
+  const insecure = signal(false);
+  const sharing = signal(!mobile && platform.os !== "linux");
+  const canShare = signal(!mobile && platform.os !== "linux");
   const username = signal("");
-  const password = signal("");
-  const loggedInUser = signal<string | null>(null);
-  const authNotice = signal("");
+  const account = signal<string | null>(null);
   const devices = signal<DeviceEntry[]>([]);
-  const localDeviceId = signal("");
+  const syncError = signal("");
+  const connecting = signal("");
+  const alert = signal<TofuMismatchEvent | null>(null);
+  const metrics = signal(idle);
+  const profile = signal<QualityProfile>("office");
+  const relay = signal<RelayPolicy>("public_fallback");
+  const backgroundToken = signal(0);
 
-  const tofuAlert = signal<TofuMismatchEvent | null>(null);
-  const tofuConfirmChecked = signal(false);
+  let disposed = false;
+  let editedServer = false;
+  let editedQuality = false;
+  let latestRefresh = 0;
+  let changingSharing = false;
+  void Storage.getItem("lighthop.server").then((address) => {
+    if (!disposed && !editedServer && address && serverAddress.test(address)) {
+      server.set(address);
+      saved.set(address);
+    }
+  }).catch(() => {});
+  void Storage.getItem("lighthop.quality").then((value) => {
+    if (!disposed && !editedQuality && (value === "office" || value === "gaming")) profile.set(value);
+  }).catch(() => {});
 
-  const hudMetrics = signal<SessionMetricsSnapshot>({
-    active: false,
-    role: "",
-    peerDeviceId: "",
-    path: "未连接",
-    rttMs: 0,
-    fps: 0,
-    bitrateKbps: 0,
-    profile: "office",
-    relativeMouse: false,
-    muted: false,
+  function selectProfile(value: QualityProfile) {
+    editedQuality = true;
+    profile.set(value);
+    void Storage.setItem("lighthop.quality", value).catch(() => notice.set("无法保存画质偏好"));
+  }
+
+  cleanup(() => {
+    disposed = true;
+    void core()?.close();
+  });
+  host.on("app.backgrounded", () => backgroundToken.update((n) => n + 1));
+  if (platform.os === "android") BackHandler.on("press", () => {
+    if (!settings()) return false;
+    settings.set(false);
+    return true;
   });
 
-  const refreshDevices = async () => {
-    if (!bridge || bridge.isClosed || !loggedInUser()) return;
+  function signOut() {
+    account.set(null);
+    devices.set([]);
+    syncError.set("");
+    metrics.set(idle);
+    alert.set(null);
+    settings.set(false);
+    sharing.set(!mobile && platform.os !== "linux");
+  }
+
+  async function refresh() {
+    const client = core();
+    const user = account();
+    if (!client || !user) return;
+    const request = ++latestRefresh;
     try {
-      const res = await bridge.listDevices();
-      localDeviceId.set(res.localDeviceId);
-      devices.set(res.devices);
-    } catch {
-      authNotice.set("设备列表刷新失败");
+      const result = await client.listDevices();
+      if (request !== latestRefresh || client !== core() || user !== account()) return;
+      devices.set(result.devices);
+      syncError.set("");
+    } catch (e) {
+      if (request === latestRefresh && client === core() && user === account()) {
+        syncError.set(messageFor(e, "设备列表刷新失败，请重试"));
+      }
     }
-  };
+  }
 
-  const handleGlobalEvent = (event: SessionEvent) => {
-    if (event.event === "session.state" || event.event === "session.custom") {
-      const currentHandle = activeHandle();
-      if (!currentHandle || event.handle !== currentHandle) {
+  function onEvent(event: SessionEvent) {
+    switch (event.event) {
+      case "presence.updated":
+        if ((event.online && !event.busy) || !devices().some((d) => d.id === event.deviceId)) void refresh();
+        devices.update((list) => list.map((d) => d.id === event.deviceId
+          ? { ...d, online: event.online, busy: event.busy } : d));
         return;
-      }
-      if (event.event === "session.state") {
-        sessionState.set(event.state === "running" ? "会话运行中" : "会话已停止");
-        windowState.set(event.windowOpen ? "窗口已打开" : "窗口已关闭");
-      } else {
-        lastEvent.set(`帧回执 ${event.eventValue}`);
-      }
-      return;
+      case "auth.revoked":
+        signOut();
+        notice.set("登录已失效，请重新登录");
+        return;
+      case "session.tofu_mismatch":
+        notice.set("");
+        alert.set(event);
+        return;
+      case "session.metrics":
+        // Changing sharing already refreshes on success and reports local revocation on failure.
+        if (!event.active && metrics().active && !changingSharing) void refresh();
+        if (event.active && !metrics().active) settings.set(false);
+        metrics.set(event);
+        return;
+      case "session.error":
+        notice.set("会话连接失败，请确认对方在线并允许远程控制");
     }
-    if (event.event === "presence.updated") {
-      devices.update((list) =>
-        list.map((d) =>
-          d.id === event.deviceId
-            ? { ...d, online: event.online, busy: event.busy }
-            : d,
-        ),
-      );
-      return;
-    }
-    if (event.event === "auth.revoked") {
-      loggedInUser.set(null);
-      devices.set([]);
-      authNotice.set("登录已失效，请重新登录");
-      return;
-    }
-    if (event.event === "session.tofu_mismatch") {
-      tofuConfirmChecked.set(false);
-      tofuAlert.set(event);
-      authNotice.set("检测到目标设备身份密钥变化");
-      return;
-    }
-    if (event.event === "session.metrics") {
-      hudMetrics.set({
-        active: event.active,
-        role: event.role,
-        peerDeviceId: event.peerDeviceId,
-        path: event.path,
-        rttMs: event.rttMs,
-        fps: event.fps,
-        bitrateKbps: event.bitrateKbps,
-        profile: event.profile,
-        relativeMouse: event.relativeMouse,
-        muted: event.muted,
-      });
-      return;
-    }
-    if (event.event === "session.error") {
-      authNotice.set(`连接错误: ${event.code}`);
-    }
-  };
+  }
 
-  const connectCore = async () => {
+  async function connectCore() {
+    if (busy() || core()) return;
     if (!endpoint) {
-      coreStatus.set("核心离线");
+      notice.set("请先连接本机核心");
       return;
     }
+    busy.set(true);
+    status.set("正在连接核心…");
+    notice.set("");
+    let client: SessionBridge | null = null;
     try {
-      if (bridge && !bridge.isClosed) {
-        await bridge.close();
-      }
-      activeHandle.set(null);
-      bridge = await SessionBridge.connect(endpoint);
-      bridge.onEvent(handleGlobalEvent);
-      const status = await bridge.engineStatus();
-      coreStatus.set(`核心已连接 v${status.coreVersion}`);
-      const st = await bridge.authStatus();
-      if (st.configured && st.serverUrl) {
-        draftServer.set(st.serverUrl);
-        savedServer.set(st.serverUrl);
-        allowInsecureHttp.set(st.insecureHttp);
-      }
-      relayPolicy.set(st.relayPolicy);
-      localDeviceId.set(st.deviceId);
-      if (st.loggedIn) {
-        loggedInUser.set(st.username);
-        await refreshDevices();
-      }
-    } catch {
-      coreStatus.set("核心连接失败");
-    }
-  };
-
-  const saveServerAddress = async () => {
-    const url = draftServer().trim();
-    savedServer.set(url);
-    if (!bridge || bridge.isClosed) return;
-    try {
-      const st = await bridge.configureServer({
-        url,
-        allowInsecureHttp: allowInsecureHttp(),
-      });
-      savedServer.set(st.serverUrl);
-      authNotice.set(st.insecureHttp ? "已启用明文 HTTP（仅限内网调试）" : "Server 已配置");
-    } catch (err: unknown) {
-      authNotice.set(err instanceof IpcRpcError ? err.message : "Server 配置失败");
-    }
-  };
-
-  const loginAccount = async () => {
-    if (!bridge || bridge.isClosed) return;
-    try {
-      const st = await bridge.authLogin(username().trim(), password());
-      password.set("");
-      loggedInUser.set(st.username);
-      localDeviceId.set(st.deviceId);
-      authNotice.set(`已登录 ${st.username}`);
-      await refreshDevices();
-    } catch (err: unknown) {
-      password.set("");
-      authNotice.set(err instanceof IpcRpcError ? err.message : "登录失败");
-    }
-  };
-
-  const registerAccount = async () => {
-    if (!bridge || bridge.isClosed) return;
-    try {
-      const st = await bridge.authRegister(username().trim(), password());
-      password.set("");
-      loggedInUser.set(st.username);
-      localDeviceId.set(st.deviceId);
-      authNotice.set(`已注册并登录 ${st.username}`);
-      await refreshDevices();
-    } catch (err: unknown) {
-      password.set("");
-      authNotice.set(err instanceof IpcRpcError ? err.message : "注册失败");
-    }
-  };
-
-  const logoutAccount = async () => {
-    if (!bridge || bridge.isClosed) return;
-    try {
-      await bridge.authLogout();
-      loggedInUser.set(null);
-      devices.set([]);
-      authNotice.set("已退出登录");
-    } catch {
-      authNotice.set("退出登录失败");
-    }
-  };
-
-  const cycleRelayPolicy = async () => {
-    const nextPolicy = next(relayPolicies, relayPolicy());
-    relayPolicy.set(nextPolicy);
-    connectionPath.set(nextPolicy === "p2p_only" ? "P2P 直连" : "盲转发中继");
-    if (!bridge || bridge.isClosed) return;
-    try {
-      await bridge.setRelayPolicy(nextPolicy);
-    } catch {
-      authNotice.set("中继策略更新失败");
-    }
-  };
-
-  const connectRemoteDevice = async (device: DeviceEntry) => {
-    if (!bridge || bridge.isClosed || device.isSelf) return;
-    const profile: QualityProfile =
-      qualityMode() === "高帧率低延迟" ? "gaming" : "office";
-    try {
-      const m = await bridge.connectDevice(device.id, profile);
-      hudMetrics.set(m);
-      authNotice.set(`已连接 ${device.name}`);
-    } catch (err: unknown) {
-      if (err instanceof IpcRpcError && err.code === -12) {
+      client = await SessionBridge.connect(endpoint, { requestTimeoutMs: 12000 });
+      const version = await client.engineStatus();
+      const state = await client.authStatus();
+      if (disposed) {
+        await client.close();
         return;
       }
-      authNotice.set(err instanceof IpcRpcError ? err.message : "远控连接失败");
-    }
-  };
-
-  const resolveTofuDecision = async (accept: boolean) => {
-    const alert = tofuAlert();
-    if (!alert || !bridge || bridge.isClosed) {
-      tofuAlert.set(null);
-      return;
-    }
-    if (accept && !tofuConfirmChecked()) {
-      authNotice.set("请先勾选确认设备已重装");
-      return;
-    }
-    try {
-      await bridge.resolveTofu(alert.targetDeviceId, accept, alert.receivedPubkeyHex);
-      tofuAlert.set(null);
-      tofuConfirmChecked.set(false);
-      authNotice.set(accept ? "已更新设备指纹信任" : "已阻断本次连接");
-    } catch {
-      authNotice.set("处理设备指纹变更失败");
-    }
-  };
-
-  const toggleHudProfile = async () => {
-    const nextMode = next(qualityModes, qualityMode());
-    qualityMode.set(nextMode);
-    if (!bridge || bridge.isClosed || !hudMetrics().active) return;
-    try {
-      const m = await bridge.setSessionControls({
-        profile: nextMode === "高帧率低延迟" ? "gaming" : "office",
+      core.set(client);
+      if (!mobile && platform.os === "linux") canShare.set(!!version.canShareDesktop);
+      status.set("核心已连接 v" + version.coreVersion);
+      client.onEvent(onEvent);
+      client.onClosed(() => {
+        if (disposed || client !== core()) return;
+        core.set(null);
+        status.set("核心离线");
+        signOut();
+        notice.set("与本机核心的连接已断开，请重试");
       });
-      hudMetrics.set(m);
-    } catch {
-      authNotice.set("画质模式切换失败");
-    }
-  };
-
-  const toggleHudMouse = async () => {
-    if (!bridge || bridge.isClosed || !hudMetrics().active) return;
-    try {
-      const m = await bridge.setSessionControls({
-        relativeMouse: !hudMetrics().relativeMouse,
-      });
-      hudMetrics.set(m);
-    } catch {
-      authNotice.set("鼠标锁定切换失败");
-    }
-  };
-
-  const toggleHudMute = async () => {
-    if (!bridge || bridge.isClosed || !hudMetrics().active) return;
-    try {
-      const m = await bridge.setSessionControls({
-        muted: !hudMetrics().muted,
-      });
-      hudMetrics.set(m);
-    } catch {
-      authNotice.set("静音切换失败");
-    }
-  };
-
-  const disconnectRemote = async () => {
-    if (!bridge || bridge.isClosed) return;
-    try {
-      await bridge.disconnectRemoteSession();
-      authNotice.set("远控会话已断开");
-    } catch {
-      authNotice.set("断开远控失败");
-    }
-  };
-
-  const startSession = async () => {
-    if (!bridge || bridge.isClosed) return;
-    try {
-      let handle = activeHandle();
-      if (!handle) {
-        const created = await bridge.createSession();
-        handle = created.handle;
-        activeHandle.set(handle);
+      if (state.configured && state.serverUrl) {
+        editedServer = true;
+        server.set(state.serverUrl);
+        saved.set(state.serverUrl);
+        insecure.set(state.insecureHttp);
+        sharing.set(canShare() && state.canHost);
       }
-      const started = await bridge.startSession(handle);
-      sessionState.set(started.state === "running" ? "会话运行中" : "会话已停止");
-      windowState.set(started.windowOpen ? "窗口已打开" : "窗口已关闭");
+      relay.set(state.relayPolicy);
+      if (state.loggedIn) {
+        account.set(state.username);
+        username.set(state.username);
+        await refresh();
+      }
     } catch {
-      sessionState.set("会话启动失败");
+      await client?.close();
+      status.set("核心连接失败");
+    } finally {
+      busy.set(false);
     }
-  };
+  }
 
-  const emitFrameAck = async () => {
-    const handle = activeHandle();
-    if (!bridge || bridge.isClosed || !handle) return;
+  async function run(task: (client: SessionBridge) => Promise<void>, failure: string) {
+    if (busy()) return;
+    const client = core();
+    if (!client || client.isClosed) {
+      notice.set("请先连接本机核心");
+      return;
+    }
+    busy.set(true);
+    notice.set("");
     try {
-      await bridge.emitSessionEvent(handle, 1001, "9001");
-    } catch {
-      lastEvent.set("事件发送失败");
+      await task(client);
+    } catch (e) {
+      if (!(e instanceof IpcRpcError && e.code === -12 && alert())) notice.set(messageFor(e, failure));
+    } finally {
+      busy.set(false);
     }
-  };
+  }
 
-  const stopSession = async () => {
-    const handle = activeHandle();
-    if (!bridge || bridge.isClosed || !handle) return;
-    try {
-      const stopped = await bridge.stopSession(handle);
-      sessionState.set(stopped.state === "running" ? "会话运行中" : "会话已停止");
-      windowState.set(stopped.windowOpen ? "窗口已打开" : "窗口已关闭");
-    } catch {
-      sessionState.set("会话停止失败");
+  async function configure(client: SessionBridge) {
+    const url = server().trim();
+    if (!serverAddress.test(url)) {
+      notice.set("请输入完整的服务器地址，例如 https://server.example.com");
+      return false;
     }
-  };
-
-  const destroySession = async () => {
-    const handle = activeHandle();
-    if (!bridge || bridge.isClosed || !handle) return;
-    try {
-      await bridge.destroySession(handle);
-      activeHandle.set(null);
-      sessionState.set("会话已销毁");
-      windowState.set("窗口已关闭");
-      await bridge.close();
-      bridge = null;
-    } catch {
-      sessionState.set("会话销毁失败");
+    if (httpBlocked()) return false;
+    if (url.startsWith("http://") && !insecure()) {
+      notice.set("请使用 HTTPS 或明确允许此地址使用 HTTP");
+      return false;
     }
-  };
+    const alias = await Storage.getItem("lighthop.deviceName").catch(() => null);
+    const state = await client.configureServer({
+      url, allowInsecureHttp: insecure(), canHost: canShare() && sharing(),
+      deviceName: alias || (typeof host.params.deviceName === "string" ? host.params.deviceName : undefined),
+      desktop: !mobile && platform.os === "linux",
+    });
+    editedServer = true;
+    saved.set(state.serverUrl);
+    server.set(state.serverUrl);
+    await Storage.setItem("lighthop.server", state.serverUrl).catch(() => {
+      notice.set("服务器地址仅在本次启动有效");
+    });
+    return true;
+  }
 
-  const isInsecureDraft = () => draftServer().trim().startsWith("http://");
+  function submit(password: string, register: boolean) {
+    const name = username().trim();
+    if (!name || !password) {
+      notice.set("请填写用户名和密码");
+      return;
+    }
+    if (register && !/^[A-Za-z0-9][A-Za-z0-9._-]{1,30}[A-Za-z0-9]$/.test(name)) {
+      notice.set("用户名为 3–32 位英文字母、数字、点、下划线或短横线，首尾须为字母或数字");
+      return;
+    }
+    void run(async (client) => {
+      if (!(await configure(client))) return;
+      const state = register ? await client.authRegister(name, password) : await client.authLogin(name, password);
+      sharing.set(canShare() && state.canHost);
+      account.set(state.username);
+      await refresh();
+    }, register ? "注册失败，请检查账号、密码和服务器注册权限" : "登录失败，请检查用户名和密码");
+  }
 
+  function cyclePolicy() {
+    const next: Record<RelayPolicy, RelayPolicy> = {
+      public_fallback: "private_relay", private_relay: "p2p_only", p2p_only: "public_fallback",
+    };
+    const policy = next[relay()];
+    if (!core()) relay.set(policy);
+    else void run(async (client) => {
+      relay.set((await client.setRelayPolicy(policy)).policy);
+    }, "中继策略更新失败");
+  }
+
+  function controls(change: { profile?: QualityProfile; relativeMouse?: boolean; muted?: boolean }) {
+    void run(async (client) => {
+      const updated = await client.setSessionControls(change);
+      metrics.set(updated);
+      if (change.profile) selectProfile(updated.profile);
+    }, "会话设置更新失败");
+  }
+
+  function cycleProfile() {
+    const next = profile() === "office" ? "gaming" : "office";
+    if (!metrics().active) selectProfile(next);
+    else controls({ profile: next });
+  }
+
+  function connect(device: DeviceEntry) {
+    if (!device.online || device.isSelf || device.busy || !device.canHost || metrics().active) return;
+    void run(async (client) => {
+      connecting.set(device.id);
+      try {
+        metrics.set(await client.connectDevice(device.id, profile()));
+      } finally {
+        connecting.set("");
+      }
+    }, "无法连接目标设备，请刷新后重试");
+  }
+
+  function disconnect() {
+    void run(async (client) => {
+      await client.disconnectRemoteSession();
+      metrics.set(idle);
+      await refresh();
+    }, "断开远控失败");
+  }
+
+  function toggleHost() {
+    const enable = !sharing();
+    void run(async (client) => {
+      changingSharing = true;
+      try {
+        sharing.set((await client.setHostEnabled(enable)).enabled);
+      } catch (error) {
+        sharing.set((await client.authStatus()).canHost);
+        if (account() && error instanceof IpcRpcError && (error.code === -9 || error.code === -18)) {
+          syncError.set(!enable && !sharing()
+            ? "本机已关闭远控。服务恢复后，请刷新设备列表以同步更改。"
+            : "未能同步远控权限，请检查网络后刷新设备列表");
+          return;
+        }
+        throw error;
+      } finally {
+        changingSharing = false;
+      }
+      await refresh();
+    }, "无法同步远程控制权限，请重新登录");
+  }
+
+  async function renameDevice(name: string) {
+    let renamed = false;
+    await run(async (client) => {
+      const result = await client.renameDevice(name);
+      devices.update(list => list.map(d => d.isSelf ? { ...d, name: result.name } : d));
+      renamed = true;
+      await Storage.setItem("lighthop.deviceName", result.name).catch(() => {
+        notice.set("本次已改名，但无法将名称保存在本机");
+      });
+    }, "设备改名失败，请检查网络或缩短名称");
+    return renamed;
+  }
+
+  if (endpoint) void connectCore();
+  const inSession = () => mobile && metrics().active;
   return (
-    <View class="flex-1 pt-[env(safe-area-inset-top)] pr-[env(safe-area-inset-right)] pb-[env(safe-area-inset-bottom)] pl-[env(safe-area-inset-left)] items-center justify-center gap-4 bg-background">
-      <Text class="text-3xl font-semibold text-foreground">Lighthop</Text>
-
-      <View class="w-full max-w-md gap-2">
-        <Text class="text-sm text-muted-foreground">Server 地址</Text>
-        <Input
-          testID="server-address"
-          value={draftServer()}
-          placeholder="https://server.example.com"
-          onChange={(event) => draftServer.set(event.value)}
-        />
-        <If when={isInsecureDraft()}>
-          <View class="rounded-(--radius) border border-destructive px-3 py-2 gap-1">
-            <Text class="text-xs text-destructive">
-              警告：明文 HTTP 仅用于本地调试，生产环境请使用 HTTPS。
-            </Text>
-            <View
-              testID="allow-insecure-http"
-              role="button"
-              class="rounded-(--radius) bg-secondary px-3 py-1"
-              onPress={() => allowInsecureHttp.update((v) => !v)}
-            >
-              <Text class="text-xs text-foreground">
-                {allowInsecureHttp() ? "已允许 HTTP 调试" : "允许 HTTP 调试"}
-              </Text>
-            </View>
-          </View>
-        </If>
-        <View
-          testID="save-server"
-          role="button"
-          class="rounded-(--radius) bg-primary px-5 py-3 active:bg-primary/90"
-          onPress={() => {
-            void saveServerAddress();
+    <View class="flex-1 bg-background pl-[env(safe-area-inset-left)] pr-[env(safe-area-inset-right)]">
+      <If when={!account() && !settings()}>
+        <Login server={server()} saved={saved()} online={!!core()} status={status()} retry={connectCore}
+          updateServer={(s) => {
+            if (s === server()) return;
+            editedServer = true;
+            server.set(s);
+            insecure.set(false);
+            notice.set("");
           }}
-        >
-          <Text class="text-primary-foreground">保存地址</Text>
-        </View>
-        <Text>{savedServer()}</Text>
-      </View>
-
-      <If when={endpoint !== null && loggedInUser() === null}>
-        <View class="w-full max-w-md gap-2">
-          <Text class="text-sm text-muted-foreground">账号登录</Text>
-          <Input
-            testID="auth-username"
-            value={username()}
-            placeholder="用户名"
-            onChange={(event) => username.set(event.value)}
-          />
-          <Input
-            testID="auth-password"
-            value={password()}
-            placeholder="密码"
-            onChange={(event) => password.set(event.value)}
-          />
-          <View class="flex-row gap-2">
-            <View
-              testID="auth-login"
-              role="button"
-              class="flex-1 rounded-(--radius) bg-primary px-4 py-2"
-              onPress={() => {
-                void loginAccount();
-              }}
-            >
-              <Text class="text-primary-foreground">登录</Text>
-            </View>
-            <View
-              testID="auth-register"
-              role="button"
-              class="flex-1 rounded-(--radius) bg-secondary px-4 py-2"
-              onPress={() => {
-                void registerAccount();
-              }}
-            >
-              <Text class="text-foreground">注册</Text>
-            </View>
+          save={() => run(async (client) => {
+            if (await configure(client) && !notice()) notice.set("已保存服务器地址");
+          }, "服务器配置失败")}
+          sharing={sharing()} toggleSharing={canShare() ? () => sharing.set(!sharing()) : undefined}
+          insecure={insecure()} httpBlocked={httpBlocked()}
+          toggleHttp={() => { insecure.set(!insecure()); notice.set(""); }}
+          username={username()} updateUser={username.set} submit={submit}
+          settings={() => settings.set(true)} notice={notice()} clearNotice={() => notice.set("")} busy={busy()} />
+      </If>
+      <If when={!!account() || settings()}>
+        <View class="flex-1 bg-[#102044] pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)]">
+          <View class="flex-1 bg-background">
+            <If when={settings()}>
+              <Settings back={() => settings.set(false)} username={account()} server={saved()}
+                deviceName={devices().find(d => d.isSelf)?.name} rename={renameDevice}
+                status={status()} online={!!core()} retry={connectCore} busy={busy()} notice={notice()}
+                logout={() => run(async (client) => {
+                  await client.authLogout();
+                  signOut();
+                }, "退出登录失败")}
+                profile={profile()} policy={relay()} cycleProfile={cycleProfile} cyclePolicy={cyclePolicy}
+                diagnostics={!mobile && core() ? <Diagnostics bridge={core()!} /> : undefined} />
+            </If>
+            <If when={alert()}>
+              <TrustPrompt alert={alert()!} disabled={busy()} notice={notice()}
+                resolve={(trust) => run(async (client) => {
+                  const changed = alert();
+                  if (!changed) return;
+                  await client.resolveTofu(changed.targetDeviceId, trust, changed.receivedPubkeyHex);
+                  alert.set(null);
+                  notice.set(trust ? "已更新设备指纹，请重新连接" : "已取消连接");
+                }, "处理设备指纹变更失败")} />
+            </If>
+            <If when={!alert() && !settings() && !inSession()}>
+              <Devices username={account() ?? ""} devices={devices()} busy={busy()} metrics={metrics()}
+                sharing={sharing()} toggleHost={canShare() && platform.os === "linux" ? toggleHost : undefined}
+                connecting={connecting()} notice={notice()} syncError={syncError()} refresh={() => run(refresh, "刷新失败")}
+                connect={connect} disconnect={disconnect} openSettings={() => settings.set(true)}
+                profile={cycleProfile} mouse={() => controls({ relativeMouse: !metrics().relativeMouse })}
+                mute={() => controls({ muted: !metrics().muted })} />
+            </If>
+            <If when={inSession()}>
+              <MobileSessionView sessionId={metrics().peerDeviceId} profile={metrics().profile}
+                name={devices().find((d) => d.id === metrics().peerDeviceId)?.name}
+                network={metrics().path + " · " + metrics().rttMs + " ms · " + metrics().fps + " fps"}
+                notice={notice()} onProfile={cycleProfile}
+                backgroundToken={backgroundToken} onDisconnect={disconnect}
+                onInputReset={() => { void core()?.resetInputState().catch(() => {}); }}
+                onCtrlAltDel={() => { void core()?.sendCtrlAltDel().catch(() => {}); }}
+                onSpecialKey={(_label, key, modifiers) => {
+                  const flags = { ctrl: 1, shift: 2, alt: 4, meta: 8 };
+                  const mask = modifiers.reduce((m, key) => m | flags[key], 0);
+                  void core()?.tapKey(key, mask).catch(() => {});
+                }} />
+            </If>
           </View>
         </View>
       </If>
-
-      <If when={loggedInUser() !== null}>
-        <View class="w-full max-w-md flex-row items-center justify-between">
-          <Text class="text-sm text-foreground">
-            当前账号：{loggedInUser()} ({localDeviceId()})
-          </Text>
-          <View
-            testID="auth-logout"
-            role="button"
-            class="rounded-(--radius) bg-secondary px-3 py-1"
-            onPress={() => {
-              void logoutAccount();
-            }}
-          >
-            <Text class="text-xs text-foreground">退出</Text>
-          </View>
-        </View>
-      </If>
-
-      <View class="w-full max-w-md gap-2">
-        <Text class="text-sm text-muted-foreground">个人设备</Text>
-        <If when={devices().length === 0}>
-          <Text>暂无设备</Text>
-        </If>
-        {devices().map((device) => (
-            <View
-              class="flex-row items-center justify-between rounded-(--radius) border border-border px-3 py-2"
-            >
-              <View class="gap-1">
-                <Text class="text-sm text-foreground">
-                  {device.name} {device.isSelf ? "(本机)" : ""}
-                </Text>
-                <Text class="text-xs text-muted-foreground">
-                  {device.platform} · {device.online ? (device.busy ? "占用中" : "在线") : "离线"}
-                </Text>
-              </View>
-              <If when={!device.isSelf && device.online && device.canHost}>
-                <View
-                  testID={`connect-device-${device.id}`}
-                  role="button"
-                  class="rounded-(--radius) bg-primary px-3 py-1"
-                  onPress={() => {
-                    void connectRemoteDevice(device);
-                  }}
-                >
-                  <Text class="text-xs text-primary-foreground">连接</Text>
-                </View>
-              </If>
-            </View>
-        ))}
-      </View>
-
-      <If when={tofuAlert() !== null}>
-        <View testID="tofu-modal" class="w-full max-w-md rounded-(--radius) border border-destructive p-4 gap-2">
-          <Text class="text-base font-semibold text-destructive">
-            安全警告：设备身份指纹发生变化
-          </Text>
-          <Text class="text-xs text-foreground">
-            目标设备：{tofuAlert()!.targetDeviceId}
-          </Text>
-          <Text class="text-xs text-muted-foreground">
-            原指纹：{shortFingerprint(tofuAlert()!.expectedPubkeyHex)}
-          </Text>
-          <Text class="text-xs text-muted-foreground">
-            新指纹：{shortFingerprint(tofuAlert()!.receivedPubkeyHex)}
-          </Text>
-          <View
-            testID="tofu-reject"
-            role="button"
-            class="rounded-(--radius) bg-destructive px-4 py-2"
-            onPress={() => {
-              void resolveTofuDecision(false);
-            }}
-          >
-            <Text class="text-primary-foreground">取消并阻断</Text>
-          </View>
-          <View
-            testID="tofu-confirm-checkbox"
-            role="button"
-            class="rounded-(--radius) bg-secondary px-3 py-2"
-            onPress={() => tofuConfirmChecked.update((v) => !v)}
-          >
-            <Text class="text-xs text-foreground">
-              {tofuConfirmChecked()
-                ? "[x] 我已核实设备重装"
-                : "[ ] 我已核实设备重装"}
-            </Text>
-          </View>
-          <View
-            testID="tofu-accept"
-            role="button"
-            class="rounded-(--radius) border border-destructive px-4 py-2"
-            onPress={() => {
-              void resolveTofuDecision(true);
-            }}
-          >
-            <Text class="text-xs text-destructive">信任新指纹并重绑</Text>
-          </View>
-        </View>
-      </If>
-
-      <If when={hudMetrics().active}>
-        <View testID="session-hud" class="w-full max-w-md rounded-(--radius) border border-border p-3 gap-2">
-          <Text class="text-sm font-semibold text-foreground">
-            {hudMetrics().path} · {hudMetrics().rttMs}ms · {hudMetrics().fps}fps · {hudMetrics().bitrateKbps}kbps
-          </Text>
-          <Text class="text-xs text-muted-foreground">
-            角色：{hudMetrics().role === "host" ? "被控端" : "控制端"} · 对端：{hudMetrics().peerDeviceId}
-          </Text>
-          <View class="flex-row gap-2">
-            <View
-              testID="hud-relative-mouse"
-              role="button"
-              class="rounded-(--radius) bg-secondary px-3 py-1"
-              onPress={() => {
-                void toggleHudMouse();
-              }}
-            >
-              <Text class="text-xs text-foreground">
-                {hudMetrics().relativeMouse ? "相对鼠标: 开" : "相对鼠标: 关"}
-              </Text>
-            </View>
-            <View
-              testID="hud-mute"
-              role="button"
-              class="rounded-(--radius) bg-secondary px-3 py-1"
-              onPress={() => {
-                void toggleHudMute();
-              }}
-            >
-              <Text class="text-xs text-foreground">
-                {hudMetrics().muted ? "音频: 静音" : "音频: 开启"}
-              </Text>
-            </View>
-            <View
-              testID="hud-disconnect"
-              role="button"
-              class="rounded-(--radius) bg-destructive px-3 py-1"
-              onPress={() => {
-                void disconnectRemote();
-              }}
-            >
-              <Text class="text-xs text-primary-foreground">
-                {hudMetrics().role === "host" ? "立即断开当前远控" : "断开"}
-              </Text>
-            </View>
-          </View>
-        </View>
-      </If>
-
-      <View class="w-full max-w-md gap-2">
-        <Text class="text-sm text-muted-foreground">连接路径</Text>
-        <View
-          testID="toggle-path"
-          role="button"
-          class="rounded-(--radius) bg-primary px-5 py-3 active:bg-primary/90"
-          onPress={() => connectionPath.update((current) => next(paths, current))}
-        >
-          <Text>{connectionPath()}</Text>
-        </View>
-        <View
-          testID="cycle-relay-policy"
-          role="button"
-          class="rounded-(--radius) bg-secondary px-4 py-2"
-          onPress={() => {
-            void cycleRelayPolicy();
-          }}
-        >
-          <Text class="text-xs text-foreground">{relayPolicyLabel(relayPolicy())}</Text>
-        </View>
-        <Text class="text-sm text-muted-foreground">画质模式</Text>
-        <View
-          testID="toggle-quality"
-          role="button"
-          class="rounded-(--radius) bg-primary px-5 py-3 active:bg-primary/90"
-          onPress={() => {
-            void toggleHudProfile();
-          }}
-        >
-          <Text>{qualityMode()}</Text>
-        </View>
-      </View>
-
-      <If when={authNotice().length > 0}>
-        <Text testID="auth-notice" class="text-xs text-muted-foreground">
-          {authNotice()}
-        </Text>
-      </If>
-
-      <View class="w-full max-w-md gap-2">
-        <Text class="text-sm text-muted-foreground">本机核心 IPC</Text>
-        <Text testID="core-status">{coreStatus()}</Text>
-        <Text testID="session-state">{sessionState()}</Text>
-        <Text testID="window-state">{windowState()}</Text>
-        <Text testID="last-event">{lastEvent()}</Text>
-        <If when={endpoint !== null}>
-          <View class="gap-2">
-            <View
-              testID="connect-core"
-              role="button"
-              class="rounded-(--radius) bg-primary px-5 py-2 active:bg-primary/90"
-              onPress={() => {
-                void connectCore();
-              }}
-            >
-              <Text class="text-primary-foreground">连接本机核心</Text>
-            </View>
-            <View
-              testID="start-session"
-              role="button"
-              class="rounded-(--radius) bg-primary px-5 py-2 active:bg-primary/90"
-              onPress={() => {
-                void startSession();
-              }}
-            >
-              <Text class="text-primary-foreground">启动桌面会话</Text>
-            </View>
-            <View
-              testID="emit-frame-ack"
-              role="button"
-              class="rounded-(--radius) bg-primary px-5 py-2 active:bg-primary/90"
-              onPress={() => {
-                void emitFrameAck();
-              }}
-            >
-              <Text class="text-primary-foreground">发送合成帧回执</Text>
-            </View>
-            <View
-              testID="stop-session"
-              role="button"
-              class="rounded-(--radius) bg-primary px-5 py-2 active:bg-primary/90"
-              onPress={() => {
-                void stopSession();
-              }}
-            >
-              <Text class="text-primary-foreground">停止桌面会话</Text>
-            </View>
-            <View
-              testID="destroy-session"
-              role="button"
-              class="rounded-(--radius) bg-primary px-5 py-2 active:bg-primary/90"
-              onPress={() => {
-                void destroySession();
-              }}
-            >
-              <Text class="text-primary-foreground">销毁桌面会话</Text>
-            </View>
-          </View>
-        </If>
-        <If when={isControllerOnly && hudMetrics().active}>
-          <MobileSessionView
-            sessionId={hudMetrics().peerDeviceId}
-            profile={hudMetrics().profile}
-            backgroundToken={bgToken}
-            onInputReset={() => {
-              if (bridge && !bridge.isClosed) {
-                void bridge.resetInputState().catch(() => {});
-              }
-            }}
-            onSpecialKey={(_label, hidUsage, modifiers) => {
-              if (!bridge || bridge.isClosed) return;
-              let mask = 0;
-              for (const m of modifiers) {
-                if (m === "ctrl") mask |= 1;
-                else if (m === "shift") mask |= 2;
-                else if (m === "alt") mask |= 4;
-                else if (m === "meta") mask |= 8;
-              }
-              void bridge
-                .sendKey(hidUsage, true, mask)
-                .then(() => bridge?.sendKey(hidUsage, false, mask))
-                .catch(() => {});
-            }}
-            onCtrlAltDel={() => {
-              if (bridge && !bridge.isClosed) {
-                void bridge.sendCtrlAltDel().catch(() => {});
-              }
-            }}
-            onDisconnect={() => {
-              void disconnectRemote();
-            }}
-          />
-        </If>
-      </View>
     </View>
   );
 }

@@ -349,6 +349,7 @@ public final class AndroidNetBridge {
             try {
                 conn.socket.setSoTimeout(timeoutMs > 0 ? timeoutMs : 500);
                 while (conn.open) {
+                    conn.in.mark(MAX_WS_PAYLOAD + 14);
                     int b0 = conn.in.read();
                     if (b0 < 0) {
                         conn.close();
@@ -408,6 +409,12 @@ public final class AndroidNetBridge {
                 }
                 return null;
             } catch (SocketTimeoutException e) {
+                try {
+                    conn.in.reset();
+                } catch (java.io.IOException incomplete) {
+                    conn.close();
+                    return null;
+                }
                 return new byte[0];
             } catch (Exception e) {
                 conn.close();

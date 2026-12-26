@@ -194,6 +194,7 @@ lh_error_t check_role_supported(std::uint32_t role) noexcept {
 #if (!defined(__APPLE__) || (defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE)) && !defined(_WIN32)
 namespace {
 
+#ifndef LH_X11
 class SyntheticEncoder final : public IVideoEncoder {
 public:
     av::CodecCapabilities capabilities() const noexcept override { return {true, true, true}; }
@@ -227,6 +228,9 @@ public:
     }
 };
 
+#endif
+
+#ifndef LH_X11
 class NullSessionWindow final : public ISessionWindow {
 public:
     lh_error_t open(const std::string&, std::uint32_t, std::uint32_t) override { return LH_OK; }
@@ -238,6 +242,7 @@ private:
     std::function<void()> on_reset_;
 };
 
+#endif
 class InMemoryClipboard final : public IClipboardProvider {
 public:
     lh_error_t read_text(std::string& out_utf8, std::uint64_t& out_seq, bool& out_sensitive) override {
@@ -252,6 +257,7 @@ private:
 };
 
 #if !defined(LH_CONTROLLER_ONLY) || !LH_CONTROLLER_ONLY
+#ifndef LH_X11
 class SyntheticScreenCapturer final : public IScreenCapturer {
 public:
     PermissionDiagnostic check_permissions() const override { return {true, true, false, "synthetic"}; }
@@ -260,12 +266,14 @@ public:
     void stop() noexcept override {}
 };
 
+#endif
 class SyntheticAudioCapturer final : public IAudioCapturer {
 public:
     lh_error_t start(std::function<void(const AudioChunkPcm&)>) override { return LH_OK; }
     void stop() noexcept override {}
 };
 
+#ifndef LH_X11
 class NullInputInjector final : public IInputInjector {
 public:
     PermissionDiagnostic check_permissions() const override { return {true, true, false, "synthetic"}; }
@@ -275,6 +283,7 @@ public:
     lh_error_t inject_scroll(std::int32_t, std::int32_t) override { return LH_OK; }
 };
 
+#endif
 class NullUnattendedCoordinator final : public IUnattendedCoordinator {
 public:
     bool is_secure_desktop() const noexcept override { return false; }
@@ -287,15 +296,21 @@ public:
 }
 
 #if !defined(LH_CONTROLLER_ONLY) || !LH_CONTROLLER_ONLY
+#ifndef LH_X11
 std::unique_ptr<IScreenCapturer> create_platform_screen_capturer() { return std::make_unique<SyntheticScreenCapturer>(); }
-std::unique_ptr<IAudioCapturer> create_platform_audio_capturer() { return std::make_unique<SyntheticAudioCapturer>(); }
 std::unique_ptr<IInputInjector> create_platform_input_injector() { return std::make_unique<NullInputInjector>(); }
+#endif
+std::unique_ptr<IAudioCapturer> create_platform_audio_capturer() { return std::make_unique<SyntheticAudioCapturer>(); }
 std::unique_ptr<IUnattendedCoordinator> create_platform_unattended_coordinator() { return std::make_unique<NullUnattendedCoordinator>(); }
 #endif
 
+#ifndef LH_X11
 std::unique_ptr<IVideoEncoder> create_platform_video_encoder() { return std::make_unique<SyntheticEncoder>(); }
 std::unique_ptr<IVideoDecoder> create_platform_video_decoder() { return std::make_unique<SyntheticDecoder>(); }
+#endif
+#ifndef LH_X11
 std::unique_ptr<ISessionWindow> create_platform_session_window() { return std::make_unique<NullSessionWindow>(); }
+#endif
 std::unique_ptr<IClipboardProvider> create_platform_clipboard_provider() { return std::make_unique<InMemoryClipboard>(); }
 #endif
 

@@ -17,8 +17,9 @@
 |---|---|---|---|
 | Windows | 支持 | 支持 | 开机自启、锁屏界面远程输密码唤醒、UAC 提权弹窗可见可操作 |
 | macOS | 支持 | 支持 | 开机自启、锁屏界面远程输密码唤醒 |
+| Linux | 支持 | 支持 | X11 桌面构建，用户在当前图形会话内主动授权共享 |
 | iOS | 支持 | 不支持 | 触控板指针模式与触屏直点模式切换 |
-| Android | 支持 | 不支持 | 触控板指针模式与触屏直点模式切换 |
+| Android | 支持 | 不支持 | MediaCodec 解码视频，支持触控板、直点、缩放和组合键 |
 
 ## 连接与数据流
 
@@ -42,7 +43,7 @@ flowchart LR
 
 - **端到端加密边界**：会话密钥仅在主控端与被控端协商与持有；无论接入公共还是私有 `Relay`，中继节点只能看到并转发加密密文，无法解密画面、音频、输入事件或剪贴板内容。
 - **控制与中继独立部署**：`Server` 不承载媒体数据面流量，可独立扩缩容与自托管；`Relay` 可独立增删并支持公共与私有节点共存。
-- **体验双目标**：数据通道同时满足办公写代码场景的文字清晰度与游戏场景的高帧率低延迟音画同步，并支持系统音频与纯文本剪贴板同步。
+- **媒体与输入**：NSH 负责会话控制与状态展示。Linux 与 Android 的 H.264 画面在原生组件与核心之间传递，指针和键盘事件沿加密会话返回被控端。平台能力见 [core/README.md](../core/README.md) 和 [mobile/README.md](../mobile/README.md)。
 - **免设备码直连**：主控端通过自托管 `Server` 获取个人名下在线设备列表后直接发起连接，不依赖临时设备码配对。
 
 ## 工程模块与协议边界
@@ -54,6 +55,7 @@ flowchart LR
 
 ## 部署与运维手册
 
+- [在 Linux 与 Android 之间连接桌面](cookbook/linux-android.md)
 - [部署 `lighthop-server` 控制服务端](cookbook/deploy-server.md)
 - [部署 `lighthop-relay` 独立盲转发中继](cookbook/deploy-relay.md)
 - [桌面端无人值守配置指南（macOS / Windows）](cookbook/desktop-unattended.md)

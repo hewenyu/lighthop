@@ -12,9 +12,27 @@
 
 - 头文件仅依赖 `<stdint.h>`，可由 C11 翻译单元直接包含并链接；所有符号使用 `extern "C"`，异常在 ABI 边界内转换为错误码。
 - `LH_ABI_VERSION` 为 `1u`，`LH_INVALID_HANDLE` 为 `(lh_handle_t)0`；`lh_handle_t` 编码 `(generation << 32) | slot`。
-- 错误码覆盖 `LH_OK (0)`、`LH_ERR_INVALID_ARG (-1)`、`LH_ERR_ABI_MISMATCH (-2)`、`LH_ERR_OUT_OF_MEMORY (-3)`、`LH_ERR_INTERNAL (-4)`、`LH_ERR_INVALID_HANDLE (-5)`、`LH_ERR_WOULD_DEADLOCK (-6)`、`LH_ERR_INVALID_STATE (-7)`、`LH_ERR_AUTH_FAILED (-8)`、`LH_ERR_IO (-9)`、`LH_ERR_CRYPTO (-10)`、`LH_ERR_CODEC (-11)`、`LH_ERR_PEER_KEY_MISMATCH (-12)`、`LH_ERR_REPLAY_DETECTED (-13)`、`LH_ERR_HANDSHAKE_FAILED (-14)`、`LH_ERR_HOST_BUSY (-15)`、`LH_ERR_PERMISSION_DENIED (-16)`、`LH_ERR_UNSUPPORTED_ROLE (-17)`、`LH_ERR_TIMEOUT (-18)`、`LH_ERR_CLIPBOARD_REJECTED (-19)`；事件常量含 `LH_EVENT_SESSION_STATE (1)`、`LH_EVENT_PEER_KEY_MISMATCH (2)`、`LH_EVENT_PATH_CHANGED (3)`、`LH_EVENT_HOST_BUSY (4)`、`LH_EVENT_INPUT_RESET (5)`。
+- 错误码与事件编号以 [lighthop_core.h](include/lighthop_core.h) 为准。
 - 会话生命周期接口（`lh_session_*`）提供状态机（`STOPPED` / `STARTING` / `RUNNING` / `STOPPING`）、桌面原生窗口钩子（`lh_window_callbacks_t`，含 `struct_size` 与 `abi_version` 校验、`on_open` 失败回滚与配对 `on_close`）与回调排空栅栏：所有用户回调均在不持有引擎锁和会话锁时执行；`lh_session_destroy` 与 `lh_session_set_event_callback` 同步排空在途回调后才释放槽位或返回；在同引擎回调线程内重入销毁、解绑或停止接口立即返回 `LH_ERR_WOULD_DEADLOCK`。
 - 本机 IPC 接口（`lh_ipc_start` / `lh_ipc_stop`）仅监听 `127.0.0.1:0`（Windows 启用 `SO_EXCLUSIVEADDRUSE`），端点文件原子落盘（POSIX `0600` 且拒绝符号链接，Windows 受保护用户专属 DACL）。仅接受路径 `GET /ipc HTTP/1.1`、精确 `Host: 127.0.0.1:<port>` 与单行常量时间校验的 `Authorization: Bearer <64-hex>`；无条件拒绝携带 `Origin` 或 `Sec-Fetch-*` 的请求、未掩码客户端帧及超 `64 KiB` 消息，并在 `2000ms` 内踢出未完成握手的连接。
+
+## Linux 桌面会话
+
+完整桌面包使用 `LIGHTHOP_ENABLE_X11=ON`。可选的 X11 适配器动态链接系统 Xlib、XTest、Xfixes、OpenH264 和 libyuv。无头构建默认关闭此选项，`LIGHTHOP_CONTROLLER_ONLY=ON` 始终裁剪被控端。启动器通过 `--until-stdin-closes` 将核心生命周期绑定到自身，并将独立的回环 IPC 端点交给界面。
+
+`server.configure` 的 `desktop: true` 启用桌面会话，须显式提供 `canHost: true` 才允许共享。`devices.set_host_enabled` 更新当前设备的注册信息，关闭时先拒绝新连接并断开当前会话。`devices.rename` 更新显示名称，保持设备 ID 和密钥不变。
+
+主控端等待应答超时，或任一端在应答后建立会话失败时，仍在线的一端通过 `signal.bye` 通知服务端释放对应会话的主机占用。
+
+正常断开时，核心通过加密数据通道发送无载荷的 `kInnerSessionEnd`，并在信令连接可用时发送 `signal.bye`。接收端结束对应会话并释放输入。连续约 30 秒未收到对端的有效数据包（包括心跳）时也会结束会话。
+
+`devices.list` 和 `devices.connect` 先用当前登录会话请求设备列表。如果本机已关闭远控、服务端仍标记为可被控，核心先同步关闭状态。同步此变更或发现信令 WebSocket 已断开时，核心使用原设备身份重建连接，再读取最新的在线状态。刷新不会开启远控。
+
+X11 被控端采集根窗口并叠加光标，按比例限制在 1600 × 900 以内，输出 H.264 4:2:0。办公与高帧率模式的目标上限分别为 15 和 30 fps，静止画面降低发送频率。Linux 主控在独立 X11 窗口等比显示，Esc 解除相对鼠标锁定，窗口失焦时释放按键。移动端使用 `lh_engine_set_video_sink` 接收完整访问单元，解绑会等待当前回调退出。
+
+视频和指针使用端到端加密的内层消息，外层遵循 [Wire v1](../protocol/README.md)。视频请求携带档位和关键帧标志各一字节。视频分片在 `VideoFragmenter` 输出前附加两个大端 16 位宽高值。指针载荷为一个动作字节和两个大端 16 位参数，坐标和按键约定见 [C ABI](include/lighthop_core.h)。主控挂载显示组件时周期请求画面，被控端超过 3 秒未收到请求便停止采集。
+
+被控端在连接应答中声明 `key_tap: true` 时，主控将一次虚拟按键编码为一条 `kInnerKeyTap` 消息，载荷使用按下状态的 `KeyEvent`。被控端在同一次处理中按下按键，再松开按键和修饰键。对端未声明该能力时，主控核心连续发送按下和松开两条 `kInnerKeyEvent`。
 
 ## 内部组件
 
@@ -37,4 +55,4 @@ cmake --build build/core --config Release
 ctest --test-dir build/core -C Release --output-on-failure --no-tests=error
 ```
 
-测试覆盖 `c_abi_smoke_test`、`engine_abi_test`、`handle_table_test`、`wire_test`、`crypto_audio_test`、`session_lifecycle_test`、`ipc_server_test`、`e2ee_test`、`transport_migration_test`、`mux_input_clipboard_test`、`av_pipeline_test`、`platform_state_test`、`mobile_touch_test`、`controller_only_role_test` 以及对应平台的 `macos_platform_test` / `windows_platform_test`。工程命令见 [docs/development.md](../docs/development.md)。
+各平台测试入口由 [CMakeLists.txt](CMakeLists.txt) 定义。启用 X11 时，`linux_desktop_test` 在 Xvfb 中验证采集、编解码、输入和窗口。桌面包构建与跨进程回归命令见 [docs/development.md](../docs/development.md)。

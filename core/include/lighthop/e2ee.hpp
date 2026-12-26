@@ -35,6 +35,11 @@ inline constexpr std::uint8_t kInnerPong = 0x06;
 inline constexpr std::uint8_t kInnerAppData = 0x10;
 inline constexpr std::uint8_t kInnerInputReset = 0x11;
 inline constexpr std::uint8_t kInnerKeyEvent = 0x12;
+inline constexpr std::uint8_t kInnerVideoFragment = 0x13;
+inline constexpr std::uint8_t kInnerPointer = 0x14;
+inline constexpr std::uint8_t kInnerVideoRequest = 0x15;
+inline constexpr std::uint8_t kInnerKeyTap = 0x16;
+inline constexpr std::uint8_t kInnerSessionEnd = 0x17;
 
 enum class Role : std::uint8_t {
     Controller = 1,

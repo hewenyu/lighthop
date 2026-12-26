@@ -2,6 +2,7 @@ package dev.lighthop.mobile;
 
 import android.app.Activity;
 import android.os.Bundle;
+import android.view.WindowInsetsController;
 import com.longbridge.nsh.NshView;
 import java.io.File;
 import java.util.Collections;
@@ -30,6 +31,7 @@ public final class MainActivity extends Activity {
         Map<String, Object> params = new HashMap<>();
         params.put("LH_ENDPOINT", endpointJson);
         params.put("platform", "android");
+        params.put("deviceName", android.os.Build.MODEL);
         params.put("controllerOnly", Boolean.TRUE);
         nshView.setParams(params);
 
@@ -41,6 +43,11 @@ public final class MainActivity extends Activity {
         });
 
         setContentView(nshView);
+        if (android.os.Build.VERSION.SDK_INT >= 30) {
+            WindowInsetsController controller = getWindow().getInsetsController();
+            if (controller != null) controller.setSystemBarsAppearance(0,
+                WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS);
+        }
         nshView.loadAssetBundle("nsh");
     }
 

@@ -224,7 +224,7 @@ lh_error_t ControlClient::restore_session() {
     {
         std::lock_guard<std::mutex> lock(mu_);
         const std::string saved_url = extract_string(&(*doc), "server_url");
-        if (!saved_url.empty() && server_url_.empty()) server_url_ = saved_url;
+        if (saved_url.empty() || saved_url != server_url_) return LH_ERR_AUTH_FAILED;
         auth_.user_id = extract_string(&(*doc), "user_id");
         auth_.username = extract_string(&(*doc), "username");
         auth_.refresh_token = extract_string(&(*doc), "refresh_token");

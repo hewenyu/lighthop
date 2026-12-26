@@ -7,6 +7,7 @@ import { request as httpRequest } from 'node:http'
 import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
+import { checkConnectionTimeouts, checkViewerClosed, startDesktopCheck } from './linux-desktop-check.mjs'
 
 function parseArgs(argv) {
   let selfTestCanary = false
@@ -513,13 +514,20 @@ async function runDriverSuite(driver, pgBins, daemonPath, serverBin, relayBin) {
     const hostEpFile = join(tempDir, 'host.json')
     const ctrlState = join(tempDir, 'ctrl-state')
     const hostState = join(tempDir, 'host-state')
+    const desktop = Boolean(process.env.LH_TEST_HOST_DISPLAY)
+    const hostEnv = { ...process.env, LIGHTHOP_STATE_DIR: hostState }
+    if (desktop) {
+      hostEnv.DISPLAY = process.env.LH_TEST_HOST_DISPLAY
+      hostEnv.XAUTHORITY = process.env.LH_TEST_HOST_AUTHORITY
+    }
+    const verifyDesktop = desktop ? startDesktopCheck(hostEnv, children, tempDir) : null
     const ctrlProc = attachStderrCapture(spawn(daemonPath, ['--endpoint-file', ctrlEpFile, '--max-lifetime-ms', '90000'], {
       stdio: ['pipe', 'ignore', 'pipe'],
       env: { ...process.env, LIGHTHOP_STATE_DIR: ctrlState },
     }))
     const hostProc = attachStderrCapture(spawn(daemonPath, ['--endpoint-file', hostEpFile, '--max-lifetime-ms', '90000'], {
       stdio: ['pipe', 'ignore', 'pipe'],
-      env: { ...process.env, LIGHTHOP_STATE_DIR: hostState },
+      env: hostEnv,
     }))
     children.push(ctrlProc, hostProc)
     const ctrlEp = await waitForEndpointFile(ctrlEpFile)
@@ -531,20 +539,39 @@ async function runDriverSuite(driver, pgBins, daemonPath, serverBin, relayBin) {
     await host.connect()
 
     const serverUrl = `http://127.0.0.1:${serverPort}`
-    await ctrl.request('server.configure', { url: serverUrl, allowInsecureHttp: true, stateDir: ctrlState, deviceName: 'Ctrl', canHost: false })
-    await host.request('server.configure', { url: serverUrl, allowInsecureHttp: true, stateDir: hostState, deviceName: 'Host', canHost: true })
+    if (desktop) {
+      for (const canHost of [undefined, null, 'false']) {
+        const state = await host.request('server.configure', { url: serverUrl, allowInsecureHttp: true, desktop, canHost })
+        if (state.canHost !== false) throw new Error('Desktop sharing requires an explicit boolean opt-in')
+      }
+    }
+    await ctrl.request('server.configure', { url: serverUrl, allowInsecureHttp: true, stateDir: ctrlState, deviceName: 'Ctrl', canHost: false, desktop })
+    await host.request('server.configure', { url: serverUrl, allowInsecureHttp: true, stateDir: hostState, deviceName: 'Host', canHost: true, desktop })
     const hostAuth = await host.request('auth.register', { username: 'e2e-user', password: 'StrongPassword!99' })
     await ctrl.request('auth.login', { username: 'e2e-user', password: 'StrongPassword!99' })
+    const setSharing = async enabled => {
+      await host.request('devices.set_host_enabled', { enabled })
+      const list = await ctrl.request('devices.list')
+      const entry = list.devices.find(d => d.id === hostAuth.deviceId)
+      if (!entry?.online || entry.canHost !== enabled) throw new Error('Desktop sharing status did not update')
+    }
+    if (verifyDesktop) {
+      await setSharing(false)
+      await setSharing(true)
+      await checkConnectionTimeouts(ctrl, ctrlProc, host, hostProc, hostAuth.deviceId)
+    }
 
     const p2pMetrics = await ctrl.request('devices.connect', { targetDeviceId: hostAuth.deviceId, profile: 'office' })
     if (p2pMetrics.path !== 'P2P 直连') {
       throw new Error(`[${driver}] expected P2P 直连, got ${p2pMetrics.path}`)
     }
+    if (verifyDesktop) await verifyDesktop(ctrl, p2pMetrics.path)
     const rHealth1 = await waitForHealth(`http://127.0.0.1:${relayHttpPort}/healthz`, relayProc, 'lighthop-relay')
     if (rHealth1.forwarded_business_bytes !== 0) {
       throw new Error(`[${driver}] expected 0 forwarded_business_bytes on P2P, got ${rHealth1.forwarded_business_bytes}`)
     }
     await ctrl.request('session.disconnect')
+    if (verifyDesktop) checkViewerClosed()
 
     relayProxy.captured.length = 0
     const udpMetrics = await ctrl.request('devices.connect', {
@@ -555,6 +582,7 @@ async function runDriverSuite(driver, pgBins, daemonPath, serverBin, relayBin) {
     if (udpMetrics.path !== 'UDP Relay') {
       throw new Error(`[${driver}] expected UDP Relay, got ${udpMetrics.path}`)
     }
+    if (verifyDesktop) await verifyDesktop(ctrl, udpMetrics.path)
     const canaryUdp = 'CANARY_CLIPBOARD_E2EE_9917'
     host.events.length = 0
     await ctrl.request('session.send_clipboard', { text: canaryUdp })
@@ -565,22 +593,31 @@ async function runDriverSuite(driver, pgBins, daemonPath, serverBin, relayBin) {
       throw new Error(`[${driver}] expected >0 forwarded_business_bytes on UDP Relay`)
     }
 
-    try { serverProc.kill('SIGTERM') } catch { /* ignore */ }
-    await waitForExit(serverProc, 4000)
-    serverProc = null
-    writeServerCfg(randomBytes(32).toString('hex'))
-    serverProc = attachStderrCapture(spawn(serverBin, ['serve', '--config', serverCfgPath], { stdio: ['ignore', 'ignore', 'pipe'] }))
-    await waitForHealth(`http://127.0.0.1:${serverPort}/healthz`, serverProc, 'lighthop-server')
+    const restartServer = async whileOffline => {
+      serverProc.kill('SIGTERM')
+      await waitForExit(serverProc, 4000)
+      serverProc = null
+      if (whileOffline) await whileOffline()
+      writeServerCfg(randomBytes(32).toString('hex'))
+      serverProc = attachStderrCapture(spawn(serverBin, ['serve', '--config', serverCfgPath], { stdio: ['ignore', 'ignore', 'pipe'] }))
+      await waitForHealth(`${serverUrl}/healthz`, serverProc, 'lighthop-server')
+    }
+    await restartServer()
     const canaryPostRotate = 'CANARY_AFTER_SERVER_ROTATE_7712'
     host.events.length = 0
     await ctrl.request('session.send_clipboard', { text: canaryPostRotate })
     await host.waitForEvent((e) => e.event === 'clipboard.received' && e.text === canaryPostRotate, 5000, 'post-rotation clipboard')
     assertNoPlaintextCanary(relayProxy.captured, canaryPostRotate)
+    host.events.length = 0
     await ctrl.request('session.disconnect')
-    await host.request('session.disconnect')
+    await host.waitForEvent(e => e.event === 'session.metrics' && !e.active, 5000, 'controller disconnected without signaling')
+    if (verifyDesktop) checkViewerClosed()
 
-    await host.request('auth.login', { username: 'e2e-user', password: 'StrongPassword!99' })
-    await ctrl.request('auth.login', { username: 'e2e-user', password: 'StrongPassword!99' })
+    const refreshed = await host.request('devices.list')
+    const self = refreshed.devices.find(d => d.isSelf)
+    if (!self || self.id !== hostAuth.deviceId || !self.online || !self.canHost) {
+      throw new Error(`[${driver}] device refresh did not restore host presence after server restart`)
+    }
 
     relayProxy.setDrop(true)
     const wssMetrics = await ctrl.request('devices.connect', {
@@ -591,14 +628,42 @@ async function runDriverSuite(driver, pgBins, daemonPath, serverBin, relayBin) {
     if (wssMetrics.path !== 'WSS Relay') {
       throw new Error(`[${driver}] expected WSS Relay, got ${wssMetrics.path}`)
     }
+    if (verifyDesktop) await verifyDesktop(ctrl, wssMetrics.path)
     const canaryWss = 'CANARY_WSS_BLIND_4419'
     host.events.length = 0
     await ctrl.request('session.send_clipboard', { text: canaryWss })
     await host.waitForEvent((e) => e.event === 'clipboard.received' && e.text === canaryWss, 5000, 'WSS Relay canary clipboard')
-    await ctrl.request('session.disconnect')
     relayProxy.setDrop(false)
+    if (verifyDesktop) {
+      ctrl.events.length = 0
+      await setSharing(false)
+      await ctrl.waitForEvent(e => e.event === 'session.metrics' && !e.active, 5000, 'desktop sharing off')
+      checkViewerClosed()
+      await setSharing(true)
+      ctrl.events.length = 0
+      await ctrl.request('devices.connect', { targetDeviceId: hostAuth.deviceId, profile: 'office' })
+      await ctrl.waitForEvent(e => e.event === 'session.metrics' && e.active && e.fps > 0, 8000, 'desktop before outage')
+      await restartServer(async () => {
+        ctrl.events.length = 0
+        await host.request('devices.set_host_enabled', { enabled: false }).catch(error => {
+          if (!error.message.startsWith('RPC -9:')) throw error
+        })
+        if ((await host.request('auth.status')).canHost) throw new Error('Offline host did not revoke local access')
+        await ctrl.waitForEvent(e => e.event === 'session.metrics' && !e.active, 5000, 'host disconnected without signaling')
+        checkViewerClosed()
+      })
+      await host.request('devices.list')
+      const devices = await ctrl.request('devices.list')
+      const recovered = devices.devices.find(d => d.id === hostAuth.deviceId)
+      if (!recovered?.online || recovered.canHost !== false) {
+        throw new Error(`[${driver}] host still advertised sharing after access was revoked offline`)
+      }
+      console.log('Linux desktop synchronized the offline sharing change after refresh')
+    } else {
+      await ctrl.request('session.disconnect')
+    }
 
-    console.log(`verify-desktop-full-e2e: [${driver}] all phases passed (P2P=0B relay, UDP Relay canary=0 leaks, server rotation independent, WSS Relay ok)`)
+    console.log(`verify-desktop-full-e2e: [${driver}] all phases passed (P2P=0B relay, UDP Relay canary=0 leaks, disconnect without signaling, server restart and WSS Relay without another login)`)
   } finally {
     ctrl?.close()
     host?.close()

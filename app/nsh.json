@@ -3,20 +3,72 @@
   "id": "io.github.hewenyu.lighthop",
   "version": "1.0.0",
   "build": 1,
+  "statusBar": {
+    "foreground": "light"
+  },
   "capabilities": {
     "statusBar": true,
     "network": {
       "http": [
         {
           "host": "127.0.0.1",
-          "schemes": ["ws"],
-          "methods": ["GET"],
-          "paths": ["/ipc"]
+          "schemes": [
+            "ws"
+          ],
+          "methods": [
+            "GET"
+          ],
+          "paths": [
+            "/ipc"
+          ]
         }
       ]
     },
     "process": {
-      "env": ["LH_ENDPOINT"]
+      "env": [
+        "LH_ENDPOINT"
+      ]
     }
-  }
+  },
+  "theme": {
+    "cssVars": {
+      "light": {
+        "background": "#f4f7fc",
+        "foreground": "#112648",
+        "muted": "#edf2fa",
+        "muted-foreground": "#546883",
+        "primary": "#205cee",
+        "primary-foreground": "#ffffff",
+        "card": "#ffffff",
+        "card-foreground": "#112648",
+        "border": "#dce4f0",
+        "input": "#ccd8e8",
+        "destructive": "#d9334d",
+        "ring": "#1755df"
+      },
+      "dark": {
+        "background": "#0b1426",
+        "foreground": "#edf4ff",
+        "muted": "#202f48",
+        "muted-foreground": "#aabbd4",
+        "primary": "#3068ef",
+        "card": "#121f35",
+        "card-foreground": "#edf4ff",
+        "border": "#31425d",
+        "input": "#394c69",
+        "ring": "#8baaff"
+      }
+    }
+  },
+  "window": {
+    "defaultSize": {
+      "width": 1000,
+      "height": 730
+    },
+    "minSize": {
+      "width": 340,
+      "height": 480
+    }
+  },
+  "icon": "assets/mark.png"
 }

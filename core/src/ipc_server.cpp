@@ -4,6 +4,7 @@
 #include "engine_internal.hpp"
 #include "ipc_json.hpp"
 #include "lighthop/crypto.hpp"
+#include "lighthop/platform.hpp"
 
 #include <algorithm>
 #include <array>
@@ -1141,8 +1142,14 @@ struct IpcServer::Impl {
         std::string reply;
         if (method == "engine.status") {
             const std::size_t active = engine->active_session_count();
+            bool can_share_desktop = false;
+#ifdef LH_X11
+            can_share_desktop = platform::create_platform_screen_capturer()->check_permissions().screen_capture_ok
+                && platform::create_platform_input_injector()->check_permissions().accessibility_ok;
+#endif
             std::string result = "{\"abiVersion\":" + std::to_string(lh_abi_version())
                 + ",\"coreVersion\":" + ipc_json::escape_string(lh_core_version())
+                + ",\"canShareDesktop\":" + (can_share_desktop ? "true" : "false")
                 + ",\"activeSessions\":" + std::to_string(active) + "}";
             reply = make_result_json(id_json, result);
         } else if (method == "session.create") {
@@ -1270,6 +1277,8 @@ struct IpcServer::Impl {
                 if (const auto* v = params->find("caCertPem"); v && v->is_string()) cfg.ca_cert_pem = v->as_string();
                 if (const auto* v = params->find("stateDir"); v && v->is_string()) cfg.state_dir = v->as_string();
                 if (const auto* v = params->find("deviceName"); v && v->is_string()) cfg.device_name = v->as_string();
+                if (const auto* v = params->find("desktop"); v && v->is_bool()) cfg.desktop = v->as_bool();
+                if (cfg.desktop) cfg.can_host = false;
                 if (const auto* v = params->find("canHost"); v && v->is_bool()) cfg.can_host = v->as_bool();
                 RuntimeStatus st{};
                 const lh_error_t rc = engine->ensure_control_runtime().configure_server(cfg, st);
@@ -1331,6 +1340,26 @@ struct IpcServer::Impl {
         } else if (method == "auth.logout") {
             (void)engine->ensure_control_runtime().auth_logout();
             reply = make_result_json(id_json, "{\"loggedIn\":false}");
+        } else if (method == "devices.rename") {
+            const auto* name = params ? params->find("name") : nullptr;
+            if (!name || !name->is_string()) {
+                reply = make_error_json(id_json, LH_ERR_INVALID_ARG, "name is required");
+            } else {
+                const auto rc = engine->ensure_control_runtime().rename_device(name->as_string());
+                if (rc != LH_OK) reply = make_error_json(id_json, rc, error_message_for_code(rc));
+                else reply = make_result_json(id_json, "{\"name\":" + ipc_json::escape_string(name->as_string()) + "}");
+            }
+#ifdef LH_X11
+        } else if (method == "devices.set_host_enabled") {
+            const auto* enabled = params ? params->find("enabled") : nullptr;
+            if (!enabled || !enabled->is_bool()) {
+                reply = make_error_json(id_json, LH_ERR_INVALID_ARG, "enabled is required");
+            } else {
+                const auto rc = engine->ensure_control_runtime().set_host_enabled(enabled->as_bool());
+                if (rc != LH_OK) reply = make_error_json(id_json, rc, error_message_for_code(rc));
+                else reply = make_result_json(id_json, enabled->as_bool() ? "{\"enabled\":true}" : "{\"enabled\":false}");
+            }
+#endif
         } else if (method == "devices.list") {
             std::string local_id;
             std::vector<control::DeviceInfo> list;
@@ -1486,23 +1515,26 @@ struct IpcServer::Impl {
         } else if (method == "input.reset") {
             (void)engine->ensure_control_runtime().reset_input_state();
             reply = make_result_json(id_json, "{\"reset\":true}");
-        } else if (method == "input.key") {
+        } else if (method == "input.key" || method == "input.key_tap") {
+            const bool tap = method == "input.key_tap";
             const auto* hid_v = params ? params->find("hidUsage") : nullptr;
             const auto* pressed_v = params ? params->find("pressed") : nullptr;
             if (!hid_v || !hid_v->is_int() || hid_v->as_int() < 1 || hid_v->as_int() > 65535
-                || !pressed_v || !pressed_v->is_bool()) {
-                reply = make_error_json(id_json, LH_ERR_INVALID_ARG, "hidUsage (1..65535) and pressed required");
+                || (tap ? pressed_v != nullptr : !pressed_v || !pressed_v->is_bool())) {
+                reply = make_error_json(id_json, LH_ERR_INVALID_ARG, "invalid hidUsage or pressed");
             } else {
                 std::uint8_t mod_mask = 0u;
-                if (const auto* m_v = params->find("modifierMask"); m_v && m_v->is_int()) {
-                    if (m_v->as_int() < 0 || m_v->as_int() > 255) {
+                if (const auto* m_v = params->find("modifierMask")) {
+                    if (!m_v->is_int() || m_v->as_int() < 0 || m_v->as_int() > 255) {
                         reply = make_error_json(id_json, LH_ERR_INVALID_ARG, "modifierMask must be 0..255");
                         goto send_reply;
                     }
                     mod_mask = static_cast<std::uint8_t>(m_v->as_int());
                 }
-                const lh_error_t rc = engine->ensure_control_runtime().send_key_event(
-                    static_cast<std::uint16_t>(hid_v->as_int()), pressed_v->as_bool(), mod_mask);
+                const auto hid = static_cast<std::uint16_t>(hid_v->as_int());
+                auto& runtime = engine->ensure_control_runtime();
+                const lh_error_t rc = tap ? runtime.send_key_tap(hid, mod_mask)
+                                          : runtime.send_key_event(hid, pressed_v->as_bool(), mod_mask);
                 if (rc != LH_OK) {
                     reply = make_error_json(id_json, rc, error_message_for_code(rc));
                 } else {

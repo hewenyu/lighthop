@@ -1,13 +1,12 @@
 #include "lighthop/http_ws.hpp"
 #include "lighthop/keystore.hpp"
 #include "lighthop_core.h"
+#include "video_decoder.hpp"
 
 #include <android/log.h>
 #include <android/native_window.h>
 #include <android/native_window_jni.h>
 #include <jni.h>
-#include <media/NdkMediaCodec.h>
-#include <media/NdkMediaFormat.h>
 
 #include <atomic>
 #include <cstdint>
@@ -316,9 +315,8 @@ private:
 struct AndroidCoreHost {
     std::mutex mu;
     lh_engine_t* engine = nullptr;
-    lh_handle_t session = LH_INVALID_HANDLE;
-    ANativeWindow* window = nullptr;
-    AMediaCodec* codec = nullptr;
+    std::unique_ptr<lighthop::android::VideoDecoder> decoder;
+    jobject video_view = nullptr;
     std::string endpoint_file;
 };
 
@@ -330,15 +328,14 @@ std::string read_text_file(const std::string& path) {
     return ss.str();
 }
 
-void release_decoder_locked(AndroidCoreHost* host) {
-    if (host->codec != nullptr) {
-        AMediaCodec_stop(host->codec);
-        AMediaCodec_delete(host->codec);
-        host->codec = nullptr;
+void release_decoder_locked(JNIEnv* env, AndroidCoreHost* host) {
+    if (host->decoder) {
+        (void)lh_engine_set_video_sink(host->engine, nullptr, nullptr);
+        host->decoder.reset();
     }
-    if (host->window != nullptr) {
-        ANativeWindow_release(host->window);
-        host->window = nullptr;
+    if (host->video_view) {
+        env->DeleteGlobalRef(host->video_view);
+        host->video_view = nullptr;
     }
 }
 
@@ -446,57 +443,66 @@ Java_dev_lighthop_mobile_LighthopCoreBridge_nativeOnBackgrounded(
 ) {
     auto* host = reinterpret_cast<AndroidCoreHost*>(handle);
     if (host == nullptr) return;
-    std::lock_guard<std::mutex> lock(host->mu);
-    if (host->engine != nullptr && host->session != LH_INVALID_HANDLE) {
-        (void)lh_session_emit_event(host->engine, host->session, 0x10FFu, 0u);
-    }
-    __android_log_print(ANDROID_LOG_INFO, "Lighthop", "backgrounded: input reset dispatched");
+    (void)lh_engine_reset_input(host->engine);
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_dev_lighthop_mobile_LighthopCoreBridge_nativePointer(
+    JNIEnv*, jclass, jlong handle, jint action, jint x, jint y
+) {
+    auto* host = reinterpret_cast<AndroidCoreHost*>(handle);
+    if (!host) return;
+    (void)lh_engine_send_pointer(host->engine, static_cast<std::uint32_t>(action), x, y);
 }
 
 extern "C" JNIEXPORT void JNICALL
 Java_dev_lighthop_mobile_LighthopCoreBridge_nativeAttachVideoSurface(
-    JNIEnv* env,
-    jclass,
-    jlong handle,
-    jobject surface
+    JNIEnv* env, jclass, jlong handle, jobject surface, jobject component
 ) {
     auto* host = reinterpret_cast<AndroidCoreHost*>(handle);
-    if (host == nullptr || surface == nullptr) return;
-    std::lock_guard<std::mutex> lock(host->mu);
-    release_decoder_locked(host);
-    host->window = ANativeWindow_fromSurface(env, surface);
-    if (host->window == nullptr) return;
-    host->codec = AMediaCodec_createDecoderByType("video/avc");
-    if (host->codec == nullptr) return;
-    AMediaFormat* fmt = AMediaFormat_new();
-    AMediaFormat_setString(fmt, AMEDIAFORMAT_KEY_MIME, "video/avc");
-    AMediaFormat_setInt32(fmt, AMEDIAFORMAT_KEY_WIDTH, 1280);
-    AMediaFormat_setInt32(fmt, AMEDIAFORMAT_KEY_HEIGHT, 720);
-    const media_status_t st = AMediaCodec_configure(host->codec, fmt, host->window, nullptr, 0);
-    AMediaFormat_delete(fmt);
-    if (st == AMEDIA_OK) {
-        AMediaCodec_start(host->codec);
-    } else {
-        AMediaCodec_delete(host->codec);
-        host->codec = nullptr;
+    if (!host || !surface || !component) return;
+    std::lock_guard lock(host->mu);
+    release_decoder_locked(env, host);
+    auto* cls = env->GetObjectClass(component);
+    if (!cls) return;
+    const auto resized = env->GetMethodID(cls, "onVideoSize", "(II)V");
+    env->DeleteLocalRef(cls);
+    if (!resized) return;
+    auto* window = ANativeWindow_fromSurface(env, surface);
+    if (!window) return;
+    host->video_view = env->NewGlobalRef(component);
+    if (!host->video_view) {
+        ANativeWindow_release(window);
+        return;
+    }
+    using Decoder = lighthop::android::VideoDecoder;
+    host->decoder = std::make_unique<Decoder>(window, [host, resized](int w, int h) {
+        ScopedJniEnv jni;
+        if (auto* thread_env = jni.get()) {
+            thread_env->CallVoidMethod(host->video_view, resized, w, h);
+            clear_jni_exception(thread_env);
+        }
+    });
+    if (lh_engine_set_video_sink(host->engine, Decoder::receive, host->decoder.get()) != LH_OK) {
+        release_decoder_locked(env, host);
     }
 }
 
 extern "C" JNIEXPORT void JNICALL
 Java_dev_lighthop_mobile_LighthopCoreBridge_nativeDetachVideoSurface(
-    JNIEnv*,
-    jclass,
-    jlong handle
+    JNIEnv* env, jclass, jlong handle, jobject component
 ) {
     auto* host = reinterpret_cast<AndroidCoreHost*>(handle);
-    if (host == nullptr) return;
-    std::lock_guard<std::mutex> lock(host->mu);
-    release_decoder_locked(host);
+    if (!host) return;
+    std::lock_guard lock(host->mu);
+    if (!env->IsSameObject(host->video_view, component)) return;
+    (void)lh_engine_reset_input(host->engine);
+    release_decoder_locked(env, host);
 }
 
 extern "C" JNIEXPORT void JNICALL
 Java_dev_lighthop_mobile_LighthopCoreBridge_nativeStopEngine(
-    JNIEnv*,
+    JNIEnv* env,
     jclass,
     jlong handle
 ) {
@@ -504,7 +510,7 @@ Java_dev_lighthop_mobile_LighthopCoreBridge_nativeStopEngine(
     if (host == nullptr) return;
     {
         std::lock_guard<std::mutex> lock(host->mu);
-        release_decoder_locked(host);
+        release_decoder_locked(env, host);
     }
     if (host->engine != nullptr) {
         (void)lh_ipc_stop(host->engine);

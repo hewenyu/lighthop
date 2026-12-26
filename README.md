@@ -4,22 +4,35 @@
 
 **Lighthop** 是一个兼顾高画质与超低延迟的跨平台远程桌面与串流工具，面向远程办公写代码的文字清晰度与游戏娱乐的高帧率音画同步。
 
-网络架构采用**控制面与数据中继面解耦**设计（类 Headscale + DERP）：优先 **P2P 打洞直连**，复杂网络下回退至**全程端到端加密（E2EE）的盲转发中继节点**（支持公共中继与私有化自建）。
+控制服务端管理账号和设备。画面和输入优先在设备之间直连，直连受限时由公共或自建中继转发端到端加密的数据。
+
+## 连接 Linux 桌面
+
+[构建 Linux 客户端和 Android APK，完成第一次连接](docs/cookbook/linux-android.md)。在原生 X11 桌面上登录并开启远控，使用同一账号登录手机或另一台 Linux，点设备旁的「连接」。连接超时后，待主机恢复「在线」即可重试。
+
+控制服务暂停期间，已建立的会话仍可传输画面、操作桌面或断开。在 Linux 关闭共享会立即断开会话，界面会确认「本机已关闭远控」。服务恢复后，刷新设备列表即可重新上线并同步关闭状态。
+
+<p align="center">
+  <img src="docs/images/linux-login.png" width="68%" alt="Linux 桌面的登录页与远控授权选项">
+  <img src="docs/images/android-devices.png" width="26%" alt="Android 设备首页，两台 Linux 主机可连接">
+</p>
+
+[Linux 深色界面](docs/images/linux-devices.png) · [Android 横屏操控](docs/images/android-landscape.png) · [Android 后台恢复验证](mobile/README.md#构建与隔离验证)
 
 ## 产品目标与平台角色
 
 - **P2P 优先 + 盲中继兜底**：打洞直连优先；中继节点（`Relay`）与控制服务端（`Server`）独立部署，公共与私有中继仅盲转发端到端加密密文。
 - **私有化控制面**：自托管 `Server` 管理个人账号与在线设备列表，支持免设备码直连。
-- **跨平台角色**：Windows / macOS 支持主控端与被控端（涵盖开机自启、锁屏远程唤醒与 Windows UAC 交互）；iOS / Android 支持主控端（触控板指针模式与触屏直点模式切换）。
+- **跨平台角色**：Linux 支持 X11 桌面主控与被控，Windows / macOS 支持主控端与被控端（涵盖开机自启、锁屏远程唤醒与 Windows UAC 交互）；iOS / Android 支持主控端（触控板指针模式与触屏直点模式切换）。
 - **办公与娱乐兼顾**：同时面向清晰文字显示、高帧率低延迟画面、系统音频同步与纯文本剪贴板同步。
 
 ## 仓库模块
 
 - **外层盲路由线协议（`protocol/`、`internal/wire`）**：固定 32 字节大端 `WireHeaderV1`、1200 字节整帧上限、同端口 STUN 分流及 Go / C++ 共享测试向量（[protocol/README.md](protocol/README.md)）。
-- **C++20 客户端核心（`core/`）**：静态库 `lighthop_core` 与守护进程 `lighthop_ipc_daemon`，覆盖 E2EE 握手/TOFU/重协商、4096-bit 防重放、P2P 打洞与盲中继热迁移、多路复用、反卡键账本、纯文本剪贴板同步、音画同步双档位、macOS/Windows 原生平台适配器与 `LIGHTHOP_CONTROLLER_ONLY` 裁剪（[core/README.md](core/README.md)）。
+- **C++20 客户端核心（`core/`）**：静态库 `lighthop_core` 与守护进程 `lighthop_ipc_daemon`，覆盖 E2EE 握手/TOFU/重协商、4096-bit 防重放、P2P 打洞与盲中继热迁移、多路复用、反卡键账本、纯文本剪贴板同步、音画同步双档位、Linux、macOS 与 Windows 原生平台适配器与 `LIGHTHOP_CONTROLLER_ONLY` 裁剪（[core/README.md](core/README.md)）。
 - **控制服务端 & 独立中继节点（`cmd/lighthop-server`、`cmd/lighthop-relay`）**：两个双向依赖隔离的 Go 独立入口；`lighthop-server` 提供 SQLite/PostgreSQL 双库持久化、Argon2id 鉴权、设备持钥注册、CAS 在线状态机、信令与无状态签票（[internal/server/README.md](internal/server/README.md)）；`lighthop-relay` 提供公共零放大与私有离线验票双模式盲转发与 WSS 兜底（[internal/relay/README.md](internal/relay/README.md)）。
-- **纯 TSX NSH 控制面与移动端薄宿主（`app/`、`mobile/`）**：基于 [NSH (Native Shell)](https://github.com/longbridge/nsh) 的纯 TSX 界面、桌面 `SessionBridge` / HUD、移动端触控/键栏组件与 iOS/Android 主控专用薄宿主（[app/README.md](app/README.md)、[mobile/README.md](mobile/README.md)），零业务 Rust。
-- **工程治理与端到端门禁（`scripts/`）**：文档预算、决策笔记、相对链接、模块隔离/零 Rust/许可证台账门禁，以及桌面 IPC、全链路故障安全 E2E 与移动端符号隔离审计。
+- **纯 TSX NSH 控制面与移动端薄宿主（`app/`、`mobile/`）**：基于 [NSH (Native Shell)](https://github.com/longbridge/nsh) 的纯 TSX 界面，支持自适应深浅色主题、桌面会话状态、移动端触控和虚拟键盘组合键。iOS 和 Android 使用主控专用薄宿主，零业务 Rust（[app/README.md](app/README.md)、[mobile/README.md](mobile/README.md)）。
+- **工程治理与端到端门禁（`scripts/`）**：文档预算、决策笔记、相对链接、模块隔离/零 Rust/许可证台账门禁，以及桌面 IPC、独立 X11 会话间的画面与输入回归、全链路故障安全 E2E 与移动端符号隔离审计。
 
 ## 开发与部署
 
@@ -27,4 +40,4 @@
 
 ## 许可证 (License)
 
-本项目采用 **[MIT + NO CLAUDE License (`MITNC-1.0`)](./LICENSE)** 协议发布（`SPDX-License-Identifier: LicenseRef-MITNC-1.0`）。
+本项目采用 **[MIT + NO CLAUDE License (`MITNC-1.0`)](./LICENSE)** 协议发布（`SPDX-License-Identifier: LicenseRef-MITNC-1.0`）。Linux 和 Android 构建包附带项目及所用运行库的许可声明。

@@ -99,11 +99,12 @@ test("App TSX UI drives live C++ Core session controls over authenticated IPC", 
   const endpoint = readEndpointFromEnv();
   expect(endpoint).not.toBeNull();
 
-  const app = await open("../App.tsx", { network: "live" });
-  expect(app.texts()).toContain("核心就绪");
-
-  await app.press("id:connect-core");
+  const app = await open("../App.tsx", { network: "live", platform: "linux", width: 1000, height: 730 });
+  await app.waitFor("核心已连接");
+  expect(app.shows("id:start-session")).toBe(false);
+  await app.press("id:open-settings");
   await app.waitFor("核心已连接 v0.1.0");
+  await app.press("id:show-diagnostics");
 
   await app.press("id:start-session");
   await app.waitFor("会话运行中");
@@ -132,6 +133,8 @@ test("App TSX UI drives live C++ Core session controls over authenticated IPC", 
 
   await app.press("id:destroy-session");
   await app.waitFor("会话已销毁");
+  await app.press("id:close-settings");
+  expect(app.texts()).toContain("核心已连接");
 });
 
 export interface DualDaemonE2eConfig {
@@ -160,7 +163,52 @@ export function registerDualDaemonE2eTest(cfg: DualDaemonE2eConfig): void {
     await busyCtrl.configureServer({ url: cfg.serverUrl, allowInsecureHttp: true, stateDir: cfg.busyStateDir, deviceName: "BusyCtrl", canHost: false });
 
     const hostReg = await host.authRegister("desktop-alice", "StrongPass!123");
-    const ctrlLogin = await ctrl.authLogin("desktop-alice", "StrongPass!123");
+    const mobile = await open("../App.tsx", {
+      width: 360, height: 740, network: "live",
+      host: { params: { controllerOnly: true, LH_ENDPOINT: cfg.ctrlEndpointRaw } },
+    });
+    await mobile.waitUntil(() => mobile.value("id:server-address") === cfg.serverUrl);
+    expect(mobile.shows("id:connect-core")).toBe(false);
+    expect(mobile.value("id:server-address")).toBe(cfg.serverUrl);
+    await mobile.type("id:auth-username", "desktop-alice");
+    await mobile.type("id:auth-password", "StrongPass!123");
+    await mobile.press("id:auth-login");
+    await mobile.waitFor("Host");
+    await mobile.waitFor("Ctrl");
+    expect(mobile.texts()).toContain("仅作为主控端");
+    await mobile.setViewport(720, 350);
+    expect(mobile.texts()).not.toContain("仅作为主控端");
+    expect(mobile.shows("id:connect-device-" + hostReg.deviceId)).toBe(true);
+    await mobile.setViewport(360, 740);
+    expect(mobile.texts()).toContain("仅作为主控端");
+    expect(mobile.shows("id:toggle-host")).toBe(false);
+    expect(mobile.storage()["lighthop.server"]).toBe(cfg.serverUrl);
+    expect(Object.keys(mobile.storage())).toEqual(["lighthop.server"]);
+    expect(mobile.shows("id:connect-device-" + hostReg.deviceId)).toBe(true);
+    expect(mobile.shows("id:allow-host")).toBe(false);
+    const ctrlLogin = await ctrl.authStatus();
+    expect(ctrlLogin.canHost).toBe(false);
+    let changeError: unknown = null;
+    try {
+      await ctrl.configureServer({ url: "https://other.example.com", canHost: true });
+    } catch (e) {
+      changeError = e;
+    }
+    expect(changeError instanceof IpcRpcError).toBe(true);
+    expect((await ctrl.authStatus()).serverUrl).toBe(cfg.serverUrl);
+    await mobile.press("id:open-settings");
+    await mobile.press("id:edit-device-name");
+    await mobile.clear("id:device-name");
+    await mobile.press("id:save-device-name");
+    expect((await ctrl.authStatus()).deviceName).toBe("Ctrl");
+    await mobile.type("id:device-name", "工作室手机");
+    await mobile.press("id:save-device-name");
+    await mobile.waitFor("工作室手机");
+    expect(mobile.storage()["lighthop.deviceName"]).toBe("工作室手机");
+    const renamed = (await host.listDevices()).devices.find(d => d.id === ctrlLogin.deviceId);
+    expect(renamed?.name).toBe("工作室手机");
+    expect(renamed?.canHost).toBe(false);
+    await mobile.press("id:close-settings");
     await busyCtrl.authLogin("desktop-alice", "StrongPass!123");
     expect(hostReg.loggedIn).toBe(true);
     expect(ctrlLogin.loggedIn).toBe(true);
@@ -177,9 +225,14 @@ export function registerDualDaemonE2eTest(cfg: DualDaemonE2eConfig): void {
     }
     expect(selfErr instanceof IpcRpcError).toBe(true);
 
+    ctrlEvents.length = 0;
     const metrics = await ctrl.connectDevice(hostReg.deviceId, "office");
     expect(metrics.active).toBe(true);
     expect(metrics.path).toBe("P2P 直连");
+    await waitForCondition(() =>
+      ctrlEvents.some((e) => e.event === "session.metrics" && e.active),
+    );
+    expect(ctrlEvents.some((e) => e.event === "session.metrics" && !e.active)).toBe(false);
 
     const updated = await ctrl.setSessionControls({ profile: "gaming", relativeMouse: true, muted: true });
     expect(updated.profile).toBe("gaming");
@@ -230,7 +283,10 @@ export function registerDualDaemonE2eTest(cfg: DualDaemonE2eConfig): void {
     const receivedKey = mismatchEv && mismatchEv.event === "session.tofu_mismatch" ? mismatchEv.receivedPubkeyHex : "";
     await waitForHostIdle();
 
-    await ctrl.resolveTofu(hostReg.deviceId, false, "");
+    await mobile.waitFor("设备身份已更改");
+    expect(mobile.texts()).toContain(receivedKey);
+    await mobile.press("id:tofu-reject");
+    await mobile.waitFor("已取消连接");
     let blockedAgain: unknown = null;
     try {
       await ctrl.connectDevice(hostReg.deviceId, "office");
@@ -241,7 +297,10 @@ export function registerDualDaemonE2eTest(cfg: DualDaemonE2eConfig): void {
     expect((blockedAgain as IpcRpcError).code).toBe(-12);
     await waitForHostIdle();
 
-    await ctrl.resolveTofu(hostReg.deviceId, true, receivedKey);
+    await mobile.waitFor("设备身份已更改");
+    await mobile.press("id:tofu-confirm-checkbox");
+    await mobile.press("id:tofu-accept");
+    await mobile.waitFor("已更新设备指纹，请重新连接");
     const repinned = await ctrl.connectDevice(hostReg.deviceId, "office");
     expect(repinned.active).toBe(true);
     hostEvents.length = 0;
@@ -271,6 +330,10 @@ export function registerDualDaemonE2eTest(cfg: DualDaemonE2eConfig): void {
     }
     expect(offErr instanceof IpcRpcError).toBe(true);
 
+    await mobile.press("id:open-settings");
+    await mobile.press("id:auth-logout");
+    await mobile.waitFor("id:auth-login");
+    expect((await ctrl.authStatus()).loggedIn).toBe(false);
     await ctrl.close();
     await host.close();
     await busyCtrl.close();
