@@ -916,7 +916,8 @@ void ControlRuntime::stop_active_session(bool notify_peer, std::string_view expe
         metrics_.relative_mouse = false;
     }
     if (old_th.joinable()) old_th.join();
-    if (old_t) old_t->close();
+    if (!old_t) return;
+    old_t->close();
     if (notify_peer && !old_sid.empty() && !old_peer.empty()) {
         std::lock_guard<std::mutex> lock(mu_);
         if (client_ && client_->ws_connected()) {

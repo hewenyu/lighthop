@@ -225,9 +225,14 @@ export function registerDualDaemonE2eTest(cfg: DualDaemonE2eConfig): void {
     }
     expect(selfErr instanceof IpcRpcError).toBe(true);
 
+    ctrlEvents.length = 0;
     const metrics = await ctrl.connectDevice(hostReg.deviceId, "office");
     expect(metrics.active).toBe(true);
     expect(metrics.path).toBe("P2P 直连");
+    await waitForCondition(() =>
+      ctrlEvents.some((e) => e.event === "session.metrics" && e.active),
+    );
+    expect(ctrlEvents.some((e) => e.event === "session.metrics" && !e.active)).toBe(false);
 
     const updated = await ctrl.setSessionControls({ profile: "gaming", relativeMouse: true, muted: true });
     expect(updated.profile).toBe("gaming");
