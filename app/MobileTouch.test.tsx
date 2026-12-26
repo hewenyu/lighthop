@@ -48,10 +48,13 @@ test("MobileTouchController resets sticky modifiers on mode switch and backgroun
 
 test("MobileSessionView switches touch mode, latches modifiers, sends Ctrl+Alt+Del, and resets on background", async () => {
   const app = await open("./e2e/mobile-touch.fixture.tsx");
+  expect(app.shows("id:mobile-key-esc")).toBe(false);
+  expect(app.shows("id:mobile-disconnect")).toBe(true);
   await app.press("id:mobile-touch-mode-toggle");
   expect(app.texts()).toContain("触屏直点");
   expect(app.texts()).toContain("resets:1");
 
+  await app.press("id:mobile-keyboard");
   await app.press("id:mobile-mod-ctrl");
   await app.press("id:mobile-key-esc");
   expect(app.texts()).toContain("key:ctrl+Esc");
@@ -61,10 +64,36 @@ test("MobileSessionView switches touch mode, latches modifiers, sends Ctrl+Alt+D
 
   await app.press("id:mobile-key-cad");
   expect(app.texts()).toContain("cad:1");
+  await app.press("id:mobile-letters");
+  await app.press("id:mobile-mod-ctrl");
+  await app.press("id:mobile-key-c");
+  expect(app.texts()).toContain("key:ctrl+C");
 
   await app.press("id:mobile-mod-shift");
   app.host.send("app.backgrounded");
   await app.press("id:mobile-mod-alt");
   expect(app.texts()).toContain("resets:3");
   expect(app.texts()).toContain("修饰键: alt");
+  await app.press("id:mobile-disconnect");
+  expect(app.texts()).toContain("resets:4");
+});
+
+test("Android back closes the remote keyboard before leaving the session", async () => {
+  const app = await open("./e2e/mobile-touch.fixture.tsx", { platform: "android" });
+  await app.press("id:mobile-keyboard");
+  await app.press("id:mobile-mod-ctrl");
+  await app.back();
+  expect(app.shows("id:mobile-key-esc")).toBe(false);
+  expect(app.shows("id:mobile-disconnect")).toBe(true);
+  expect(app.texts()).toContain("resets:1");
+});
+
+test("landscape moves controls to the side and keeps them reachable with the keyboard", async () => {
+  const app = await open("./e2e/mobile-touch.fixture.tsx", { platform: "android", width: 720, height: 360 });
+  expect(app.shows("id:landscape-tools")).toBe(true);
+  await app.press("id:mobile-touch-mode-toggle");
+  await app.press("id:mobile-keyboard");
+  await app.press("id:mobile-key-esc");
+  expect(app.texts()).toContain("key:Esc");
+  expect(app.shows("id:mobile-disconnect")).toBe(true);
 });
