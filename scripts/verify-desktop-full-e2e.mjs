@@ -608,8 +608,11 @@ async function runDriverSuite(driver, pgBins, daemonPath, serverBin, relayBin) {
     if (verifyDesktop) checkViewerClosed()
     await host.request('session.disconnect')
 
-    await host.request('auth.login', { username: 'e2e-user', password: 'StrongPassword!99' })
-    await ctrl.request('auth.login', { username: 'e2e-user', password: 'StrongPassword!99' })
+    const refreshed = await host.request('devices.list')
+    const self = refreshed.devices.find(d => d.isSelf)
+    if (!self || self.id !== hostAuth.deviceId || !self.online || !self.canHost) {
+      throw new Error(`[${driver}] device refresh did not restore host presence after server restart`)
+    }
 
     relayProxy.setDrop(true)
     const wssMetrics = await ctrl.request('devices.connect', {
@@ -635,7 +638,7 @@ async function runDriverSuite(driver, pgBins, daemonPath, serverBin, relayBin) {
     }
     relayProxy.setDrop(false)
 
-    console.log(`verify-desktop-full-e2e: [${driver}] all phases passed (P2P=0B relay, UDP Relay canary=0 leaks, server rotation independent, WSS Relay ok)`)
+    console.log(`verify-desktop-full-e2e: [${driver}] all phases passed (P2P=0B relay, UDP Relay canary=0 leaks, server restart and WSS Relay without another login)`)
   } finally {
     ctrl?.close()
     host?.close()

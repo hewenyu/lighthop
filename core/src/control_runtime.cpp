@@ -521,7 +521,16 @@ lh_error_t ControlRuntime::set_host_enabled(bool enabled) {
 }
 #endif
 
+lh_error_t ControlRuntime::refresh_devices_locked(control::ControlClient& client, std::vector<control::DeviceInfo>& devices) {
+    const auto rc = client.list_devices(devices);
+    if (rc != LH_OK || client.ws_connected()) return rc;
+    const auto connected = client.start_presence_ws(device_id_, identity_);
+    if (connected != LH_OK) return connected;
+    return client.list_devices(devices);
+}
+
 lh_error_t ControlRuntime::list_devices(std::string& out_local_device_id, std::vector<control::DeviceInfo>& out_devices) {
+    std::lock_guard auth_lock(auth_mu_);
     std::shared_ptr<control::ControlClient> c;
     {
         std::lock_guard<std::mutex> lock(mu_);
@@ -530,7 +539,7 @@ lh_error_t ControlRuntime::list_devices(std::string& out_local_device_id, std::v
         c = client_;
         out_local_device_id = device_id_;
     }
-    return c->list_devices(out_devices);
+    return refresh_devices_locked(*c, out_devices);
 }
 
 std::string ControlRuntime::get_relay_policy() const {
@@ -953,6 +962,7 @@ lh_error_t ControlRuntime::connect_device(
     out_error_code.clear();
     if (target_device_id.empty()) return LH_ERR_INVALID_ARG;
 
+    std::unique_lock auth_lock(auth_mu_);
     std::shared_ptr<control::ControlClient> c;
     crypto::IKeyStore* ks = nullptr;
     std::string local_id, uid, server_url, policy;
@@ -980,7 +990,8 @@ lh_error_t ControlRuntime::connect_device(
     }
 
     std::vector<control::DeviceInfo> devices;
-    const lh_error_t lrc = c->list_devices(devices);
+    const lh_error_t lrc = refresh_devices_locked(*c, devices);
+    auth_lock.unlock();
     if (lrc != LH_OK) return lrc;
     auto it = std::find_if(devices.begin(), devices.end(), [&](const control::DeviceInfo& d) {
         return d.id == target_device_id;

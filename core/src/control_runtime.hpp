@@ -124,6 +124,7 @@ private:
 
     void ensure_keystore_and_identity_locked();
     lh_error_t login(std::string_view username, std::string_view password, RuntimeStatus& out_status);
+    lh_error_t refresh_devices_locked(control::ControlClient& client, std::vector<control::DeviceInfo>& devices);
     void read_status_locked(RuntimeStatus& out_status);
     void setup_signal_handlers();
     void handle_signal_event(const control::SignalEvent& ev);
