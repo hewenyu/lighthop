@@ -7,6 +7,7 @@ import { request as httpRequest } from 'node:http'
 import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
+import { checkViewerClosed, startDesktopCheck } from './linux-desktop-check.mjs'
 
 function parseArgs(argv) {
   let selfTestCanary = false
@@ -513,13 +514,20 @@ async function runDriverSuite(driver, pgBins, daemonPath, serverBin, relayBin) {
     const hostEpFile = join(tempDir, 'host.json')
     const ctrlState = join(tempDir, 'ctrl-state')
     const hostState = join(tempDir, 'host-state')
+    const desktop = Boolean(process.env.LH_TEST_HOST_DISPLAY)
+    const hostEnv = { ...process.env, LIGHTHOP_STATE_DIR: hostState }
+    if (desktop) {
+      hostEnv.DISPLAY = process.env.LH_TEST_HOST_DISPLAY
+      hostEnv.XAUTHORITY = process.env.LH_TEST_HOST_AUTHORITY
+    }
+    const verifyDesktop = desktop ? startDesktopCheck(hostEnv, children, tempDir) : null
     const ctrlProc = attachStderrCapture(spawn(daemonPath, ['--endpoint-file', ctrlEpFile, '--max-lifetime-ms', '90000'], {
       stdio: ['pipe', 'ignore', 'pipe'],
       env: { ...process.env, LIGHTHOP_STATE_DIR: ctrlState },
     }))
     const hostProc = attachStderrCapture(spawn(daemonPath, ['--endpoint-file', hostEpFile, '--max-lifetime-ms', '90000'], {
       stdio: ['pipe', 'ignore', 'pipe'],
-      env: { ...process.env, LIGHTHOP_STATE_DIR: hostState },
+      env: hostEnv,
     }))
     children.push(ctrlProc, hostProc)
     const ctrlEp = await waitForEndpointFile(ctrlEpFile)
@@ -531,20 +539,38 @@ async function runDriverSuite(driver, pgBins, daemonPath, serverBin, relayBin) {
     await host.connect()
 
     const serverUrl = `http://127.0.0.1:${serverPort}`
-    await ctrl.request('server.configure', { url: serverUrl, allowInsecureHttp: true, stateDir: ctrlState, deviceName: 'Ctrl', canHost: false })
-    await host.request('server.configure', { url: serverUrl, allowInsecureHttp: true, stateDir: hostState, deviceName: 'Host', canHost: true })
+    if (desktop) {
+      for (const canHost of [undefined, null, 'false']) {
+        const state = await host.request('server.configure', { url: serverUrl, allowInsecureHttp: true, desktop, canHost })
+        if (state.canHost !== false) throw new Error('Desktop sharing requires an explicit boolean opt-in')
+      }
+    }
+    await ctrl.request('server.configure', { url: serverUrl, allowInsecureHttp: true, stateDir: ctrlState, deviceName: 'Ctrl', canHost: false, desktop })
+    await host.request('server.configure', { url: serverUrl, allowInsecureHttp: true, stateDir: hostState, deviceName: 'Host', canHost: true, desktop })
     const hostAuth = await host.request('auth.register', { username: 'e2e-user', password: 'StrongPassword!99' })
     await ctrl.request('auth.login', { username: 'e2e-user', password: 'StrongPassword!99' })
+    const setSharing = async enabled => {
+      await host.request('devices.set_host_enabled', { enabled })
+      const list = await ctrl.request('devices.list')
+      const entry = list.devices.find(d => d.id === hostAuth.deviceId)
+      if (!entry?.online || entry.canHost !== enabled) throw new Error('Desktop sharing status did not update')
+    }
+    if (verifyDesktop) {
+      await setSharing(false)
+      await setSharing(true)
+    }
 
     const p2pMetrics = await ctrl.request('devices.connect', { targetDeviceId: hostAuth.deviceId, profile: 'office' })
     if (p2pMetrics.path !== 'P2P 直连') {
       throw new Error(`[${driver}] expected P2P 直连, got ${p2pMetrics.path}`)
     }
+    if (verifyDesktop) await verifyDesktop(ctrl, p2pMetrics.path)
     const rHealth1 = await waitForHealth(`http://127.0.0.1:${relayHttpPort}/healthz`, relayProc, 'lighthop-relay')
     if (rHealth1.forwarded_business_bytes !== 0) {
       throw new Error(`[${driver}] expected 0 forwarded_business_bytes on P2P, got ${rHealth1.forwarded_business_bytes}`)
     }
     await ctrl.request('session.disconnect')
+    if (verifyDesktop) checkViewerClosed()
 
     relayProxy.captured.length = 0
     const udpMetrics = await ctrl.request('devices.connect', {
@@ -555,6 +581,7 @@ async function runDriverSuite(driver, pgBins, daemonPath, serverBin, relayBin) {
     if (udpMetrics.path !== 'UDP Relay') {
       throw new Error(`[${driver}] expected UDP Relay, got ${udpMetrics.path}`)
     }
+    if (verifyDesktop) await verifyDesktop(ctrl, udpMetrics.path)
     const canaryUdp = 'CANARY_CLIPBOARD_E2EE_9917'
     host.events.length = 0
     await ctrl.request('session.send_clipboard', { text: canaryUdp })
@@ -577,6 +604,7 @@ async function runDriverSuite(driver, pgBins, daemonPath, serverBin, relayBin) {
     await host.waitForEvent((e) => e.event === 'clipboard.received' && e.text === canaryPostRotate, 5000, 'post-rotation clipboard')
     assertNoPlaintextCanary(relayProxy.captured, canaryPostRotate)
     await ctrl.request('session.disconnect')
+    if (verifyDesktop) checkViewerClosed()
     await host.request('session.disconnect')
 
     await host.request('auth.login', { username: 'e2e-user', password: 'StrongPassword!99' })
@@ -591,11 +619,19 @@ async function runDriverSuite(driver, pgBins, daemonPath, serverBin, relayBin) {
     if (wssMetrics.path !== 'WSS Relay') {
       throw new Error(`[${driver}] expected WSS Relay, got ${wssMetrics.path}`)
     }
+    if (verifyDesktop) await verifyDesktop(ctrl, wssMetrics.path)
     const canaryWss = 'CANARY_WSS_BLIND_4419'
     host.events.length = 0
     await ctrl.request('session.send_clipboard', { text: canaryWss })
     await host.waitForEvent((e) => e.event === 'clipboard.received' && e.text === canaryWss, 5000, 'WSS Relay canary clipboard')
-    await ctrl.request('session.disconnect')
+    if (verifyDesktop) {
+      ctrl.events.length = 0
+      await setSharing(false)
+      await ctrl.waitForEvent(e => e.event === 'session.metrics' && !e.active, 5000, 'desktop sharing off')
+      checkViewerClosed()
+    } else {
+      await ctrl.request('session.disconnect')
+    }
     relayProxy.setDrop(false)
 
     console.log(`verify-desktop-full-e2e: [${driver}] all phases passed (P2P=0B relay, UDP Relay canary=0 leaks, server rotation independent, WSS Relay ok)`)

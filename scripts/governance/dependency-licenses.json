@@ -13,6 +13,36 @@
   "dependencies": [
     {
       "ecosystem": "cmake",
+      "name": "libX11",
+      "version": "system",
+      "license": "MIT"
+    },
+    {
+      "ecosystem": "cmake",
+      "name": "libXtst",
+      "version": "system",
+      "license": "MIT"
+    },
+    {
+      "ecosystem": "cmake",
+      "name": "libXfixes",
+      "version": "system",
+      "license": "MIT"
+    },
+    {
+      "ecosystem": "cmake",
+      "name": "OpenH264",
+      "version": "system",
+      "license": "BSD-2-Clause"
+    },
+    {
+      "ecosystem": "cmake",
+      "name": "libyuv",
+      "version": "system",
+      "license": "BSD-3-Clause"
+    },
+    {
+      "ecosystem": "cmake",
       "name": "libsodium",
       "version": "https://download.libsodium.org/libsodium/releases/libsodium-1.0.23.tar.gz",
       "license": "ISC"

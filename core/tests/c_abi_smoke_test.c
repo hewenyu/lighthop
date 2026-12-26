@@ -65,6 +65,13 @@ int main(void) {
     CHECK(lh_engine_create(&config, &engine) == LH_OK);
     CHECK(engine != NULL);
 
+    CHECK(lh_engine_set_video_sink(NULL, NULL, NULL) == LH_ERR_INVALID_ARG);
+    CHECK(lh_engine_set_video_sink(engine, NULL, NULL) == LH_OK);
+    CHECK(lh_engine_send_pointer(engine, LH_POINTER_TAP, -1, 65535) == LH_ERR_INVALID_ARG);
+    CHECK(lh_engine_send_pointer(engine, LH_POINTER_RELATIVE, 1, 2) == LH_ERR_INVALID_STATE);
+    CHECK(lh_engine_send_pointer(engine, LH_POINTER_CLICK, 3, 0) == LH_ERR_INVALID_ARG);
+    CHECK(lh_engine_reset_input(engine) == LH_OK);
+
     CHECK(lh_session_create(engine, &session) == LH_OK);
     CHECK(session != LH_INVALID_HANDLE);
     CHECK(lh_session_get_state(engine, session, &state) == LH_OK);

@@ -172,6 +172,13 @@ int main() {
         CHECK(ledger.apply_key({input::kHidLShift, true, input::kModLShift, ledger.desktop_generation()}, 2100000u, sink));
         CHECK(ledger.apply_key({kHidW, true, 0u, ledger.desktop_generation()}, 2200000u, sink));
         CHECK(sink.released_key(input::kHidLShift));
+
+        ledger.on_input_reset(sink);
+        sink.keys.clear();
+        CHECK(ledger.apply_key({kHidW, true, input::kModLCtrl, 0}, 2300000u, sink));
+        CHECK(sink.keys.size() == 2u && sink.keys.front().first == input::kHidLCtrl);
+        CHECK(ledger.apply_key({kHidW, false, 0u, 0}, 2400000u, sink));
+        CHECK(ledger.empty() && sink.released_key(input::kHidLCtrl));
     }
 
     // 3. Key/Mouse event wire roundtrip.

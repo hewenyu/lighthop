@@ -1,0 +1,229 @@
+#include "desktop_stream.hpp"
+
+#include "lighthop/input_ledger.hpp"
+#ifdef LH_X11
+#include "platform/linux/viewer.hpp"
+#endif
+
+#include <array>
+#include <utility>
+
+namespace lighthop {
+
+void VideoSink::set(Callback callback) {
+    std::lock_guard lock(mu_);
+    callback_ = std::move(callback);
+}
+
+bool VideoSink::attached() const {
+    std::lock_guard lock(mu_);
+    return static_cast<bool>(callback_);
+}
+
+void VideoSink::deliver(const av::VideoFrame& frame, std::uint32_t width, std::uint32_t height) {
+    std::lock_guard lock(mu_);
+    if (callback_) callback_(frame, width, height);
+}
+
+#ifdef LH_X11
+struct DesktopStream::Sender {
+    std::unique_ptr<platform::IScreenCapturer> screen = platform::create_platform_screen_capturer();
+    std::unique_ptr<platform::IVideoEncoder> codec = platform::create_platform_video_encoder();
+    av::VideoFragmenter fragmenter{1};
+    std::atomic<bool> keyframe{true};
+    std::vector<std::uint8_t> previous;
+    std::uint64_t sent_at = 0, keyframe_at = 0;
+    std::uint32_t width = 0, height = 0;
+    bool gaming = false;
+    bool running = false;
+
+    ~Sender() { stop(); }
+
+    void stop() {
+        screen->stop();
+        running = false;
+        width = height = 0;
+        previous.clear();
+    }
+
+    bool start(DesktopStream& stream, bool fast) {
+        if (running && gaming == fast) return true;
+        if (running) stop();
+        gaming = fast;
+        const unsigned fps = fast ? 30 : 15;
+        keyframe.store(true);
+        running = screen->start("root", fps, [this, &stream, fps](const platform::VideoFrameRaw& raw) {
+            if (raw.width != width || raw.height != height) {
+                if (codec->configure(av::VideoCodec::H264_420, raw.width, raw.height,
+                                     gaming ? 4000000 : 2000000, fps) != LH_OK) return;
+                width = raw.width;
+                height = raw.height;
+                keyframe.store(true);
+            }
+            const bool force = keyframe.exchange(false) || raw.pts_us - keyframe_at >= 2000000u;
+            if (!force && raw.pts_us - sent_at < 500000u && previous == raw.bgra) return;
+            av::VideoFrame frame;
+            if (codec->encode(raw, force, frame) != LH_OK || frame.bitstream.empty()) {
+                if (force) keyframe.store(true);
+                return;
+            }
+            previous = raw.bgra;
+            sent_at = raw.pts_us;
+            if (frame.keyframe) keyframe_at = sent_at;
+            auto packets = fragmenter.fragment(frame);
+            if (packets.empty()) {
+                keyframe.store(true);
+                return;
+            }
+            const std::array<std::uint8_t, 4> dimensions{
+                static_cast<std::uint8_t>(width >> 8), static_cast<std::uint8_t>(width),
+                static_cast<std::uint8_t>(height >> 8), static_cast<std::uint8_t>(height),
+            };
+            for (auto& packet : packets) {
+                packet.insert(packet.begin(), dimensions.begin(), dimensions.end());
+                if (stream.session_.send_app_data(e2ee::kInnerVideoFragment, packet) != LH_OK) {
+                    keyframe.store(true);
+                    return;
+                }
+            }
+            stream.record(frame.bitstream.size());
+        }) == LH_OK;
+        return running;
+    }
+};
+
+struct DesktopStream::Viewer {
+    std::unique_ptr<platform::IVideoDecoder> codec = platform::create_platform_video_decoder();
+    std::unique_ptr<platform::ViewerWindow> window = platform::create_viewer_window();
+    platform::VideoFrameRaw raw;
+    platform::ViewerInput input;
+    bool opened = false;
+
+    explicit Viewer(transport::TransportSession& session) {
+        input.pointer = [&session](input::PointerEvent ev) {
+            if (ev.valid()) (void)session.send_app_data(e2ee::kInnerPointer, input::encode_pointer(ev));
+        };
+        input.key = [&session](input::KeyEvent ev) {
+            (void)session.send_app_data(e2ee::kInnerKeyEvent, input::encode_key_event(ev));
+        };
+        input.reset = [&session]() { (void)session.send_app_data(e2ee::kInnerInputReset, {}); };
+        window->set_on_input_reset(input.reset);
+    }
+
+    bool show(const av::VideoFrame& frame) {
+        if (!opened && codec->configure(frame.codec) != LH_OK) return false;
+        if (codec->decode(frame, raw) != LH_OK) return false;
+        if (!opened) {
+            opened = window->open("Lighthop · Remote", raw.width, raw.height) == LH_OK;
+            if (!opened) return false;
+        }
+        return window->present(raw) == LH_OK;
+    }
+};
+#endif
+
+DesktopStream::DesktopStream(transport::TransportSession& session, VideoSink& sink, bool host, bool desktop)
+    : session_(session), sink_(sink), host_(host) {
+#ifdef LH_X11
+    if (desktop && host) sender_ = std::make_unique<Sender>();
+    if (desktop && !host) {
+        viewer_ = std::make_unique<Viewer>(session);
+        viewer_->input.unlock = [this]() { unlock_ = true; };
+    }
+#else
+    (void)desktop;
+#endif
+}
+
+DesktopStream::~DesktopStream() = default;
+
+bool DesktopStream::receive(const e2ee::DecryptedFrame& frame, std::uint64_t now_us) {
+    const auto& data = frame.payload;
+    if (frame.inner_type == e2ee::kInnerVideoRequest) {
+#ifdef LH_X11
+        if (sender_ && data.size() == 2 && (data[0] == LH_PROFILE_OFFICE || data[0] == LH_PROFILE_GAMING)) {
+            requested_gaming_ = data[0] == LH_PROFILE_GAMING;
+            last_request_ = now_us;
+            if (data[1]) sender_->keyframe.store(true);
+        }
+#endif
+        return true;
+    }
+    if (frame.inner_type != e2ee::kInnerVideoFragment) return false;
+    if (host_ || !last_request_ || data.size() < 4) return true;
+    const auto width = (static_cast<unsigned>(data[0]) << 8) | data[1];
+    const auto height = (static_cast<unsigned>(data[2]) << 8) | data[3];
+    if (width < 16 || width > 1920 || height < 16 || height > 1080 || ((width | height) & 1u)) return true;
+    av::VideoFrame video;
+    std::vector<av::NackRequest> nacks;
+    auto packet = std::span<const std::uint8_t>(data).subspan(4);
+    if (receiver_.ingest(packet, now_us, video, nacks) != av::ReassemblyStatus::Complete ||
+        video.codec != av::VideoCodec::H264_420 || video.frame_id <= last_frame_) return true;
+    if (video.frame_id != last_frame_ + 1) need_keyframe_ = true;
+    last_frame_ = video.frame_id;
+    if (need_keyframe_ && !video.keyframe) return true;
+    need_keyframe_ = false;
+#ifdef LH_X11
+    if (viewer_ && !viewer_->show(video)) {
+        need_keyframe_ = true;
+        return true;
+    }
+#endif
+    sink_.deliver(video, width, height);
+    record(video.bitstream.size());
+    return true;
+}
+
+bool DesktopStream::tick(std::uint64_t now_us, bool gaming, bool relative_mouse) {
+    bool rendering = sink_.attached();
+#ifdef LH_X11
+    if (sender_ && last_request_) {
+        if (now_us - last_request_ > 3000000u) {
+            sender_->stop();
+            last_request_ = 0;
+        } else if (!sender_->start(*this, requested_gaming_)) return false;
+    }
+    if (viewer_) {
+        rendering = true;
+        if (viewer_->opened) {
+            (void)viewer_->window->set_relative_mouse_lock(relative_mouse);
+            if (!viewer_->window->process_events(viewer_->input)) return false;
+        }
+    }
+#else
+    (void)relative_mouse;
+#endif
+    if (host_) return true;
+    if (!rendering) {
+        last_request_ = 0;
+        need_keyframe_ = true;
+        return true;
+    }
+    if (receiver_.poll_timeout_pli(now_us)) need_keyframe_ = true;
+    if (!last_request_ || now_us - last_request_ >= 500000u || requested_gaming_ != gaming) {
+        requested_gaming_ = gaming;
+        last_request_ = now_us;
+        const std::array<std::uint8_t, 2> request{
+            static_cast<std::uint8_t>(gaming ? LH_PROFILE_GAMING : LH_PROFILE_OFFICE),
+            static_cast<std::uint8_t>(need_keyframe_),
+        };
+        (void)session_.send_app_data(e2ee::kInnerVideoRequest, request);
+    }
+    return true;
+}
+
+void DesktopStream::record(std::size_t bytes) {
+    bytes_.fetch_add(bytes);
+    frames_.fetch_add(1);
+}
+
+void DesktopStream::measure(std::uint64_t now_us, std::uint32_t& fps, std::uint32_t& kbps) {
+    if (!last_measure_) last_measure_ = now_us;
+    const auto elapsed = now_us - last_measure_;
+    if (elapsed < 1000000u) return;
+    fps = static_cast<std::uint32_t>((frames_.exchange(0) * 1000000ull + elapsed / 2) / elapsed);
+    kbps = static_cast<std::uint32_t>(bytes_.exchange(0) * 8000ull / elapsed);
+    last_measure_ = now_us;
+}
+
+}

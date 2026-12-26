@@ -892,26 +892,29 @@ lh_error_t TransportSession::poll_once(
     const auto now = std::chrono::steady_clock::now();
     check_liveness_and_fallback(now);
 
+    bool check_wss = false, wss_active = false;
+    {
+        std::lock_guard lock(mu_);
+        check_wss = wss_relay_bound_;
+        wss_active = check_wss && active_path_ == PathKind::WssRelay;
+    }
     if (udp_.is_open()) {
         std::uint8_t buf[2048];
         for (int i = 0; i < 32; ++i) {
             std::string sip;
             std::uint16_t sport = 0;
-            const int n = udp_.recv_from(buf, sizeof(buf), sip, sport, i == 0 ? timeout_ms : 0);
+            const int n = udp_.recv_from(buf, sizeof(buf), sip, sport, i == 0 && !wss_active ? timeout_ms : 0);
             if (n <= 0) break;
             const PathKind pk = is_known_relay_source(sip, sport) ? PathKind::UdpRelay : PathKind::P2P;
             handle_incoming_frame(std::span<const std::uint8_t>(buf, static_cast<std::size_t>(n)), pk, sip, sport, on_app_frame);
         }
     }
 
-    bool check_wss = false;
-    {
-        std::lock_guard<std::mutex> lock(mu_);
-        check_wss = wss_relay_bound_;
-    }
     if (check_wss && wss_ && wss_->is_open()) {
-        net::WsMessage msg{};
-        if (wss_->recv(msg, 5) == LH_OK && msg.opcode == net::WsOpcode::Binary) {
+        for (int i = 0; i < 32; ++i) {
+            net::WsMessage msg{};
+            if (wss_->recv(msg, i == 0 ? 5 : 2) != LH_OK) break;
+            if (msg.opcode != net::WsOpcode::Binary) continue;
             handle_incoming_frame(msg.data, PathKind::WssRelay, {}, 0u, on_app_frame);
         }
     }

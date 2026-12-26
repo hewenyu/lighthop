@@ -1,5 +1,6 @@
 #pragma once
 
+#include "desktop_stream.hpp"
 #include "lighthop/clipboard_sync.hpp"
 #include "lighthop/control_client.hpp"
 #include "lighthop/e2ee.hpp"
@@ -28,6 +29,7 @@ struct ControlRuntimeConfig {
     std::string state_dir;
     std::string device_name;
     bool can_host = true;
+    bool desktop = false;
 };
 
 struct RuntimeStatus {
@@ -69,6 +71,10 @@ public:
     lh_error_t auth_login(std::string_view username, std::string_view password, RuntimeStatus& out_status);
     lh_error_t auth_status(RuntimeStatus& out_status);
     lh_error_t auth_logout();
+    lh_error_t rename_device(std::string name);
+#ifdef LH_X11
+    lh_error_t set_host_enabled(bool enabled);
+#endif
 
     lh_error_t list_devices(std::string& out_local_device_id, std::vector<control::DeviceInfo>& out_devices);
     std::string get_relay_policy() const;
@@ -98,6 +104,8 @@ public:
     lh_error_t start_hosting();
     lh_error_t reset_input_state();
     lh_error_t send_key_event(std::uint16_t hid_usage, bool pressed, std::uint8_t modifier_mask = 0);
+    lh_error_t send_pointer(std::uint32_t action, std::int32_t x, std::int32_t y);
+    void set_video_sink(VideoSink::Callback callback);
     lh_error_t send_ctrl_alt_del();
     lh_error_t disconnect_session();
     SessionMetrics current_metrics() const;
@@ -114,16 +122,21 @@ private:
     };
 
     void ensure_keystore_and_identity_locked();
+    lh_error_t login(std::string_view username, std::string_view password, RuntimeStatus& out_status);
+    void read_status_locked(RuntimeStatus& out_status);
     void setup_signal_handlers();
     void handle_signal_event(const control::SignalEvent& ev);
     void handle_incoming_offer(const control::SignalEvent& ev);
-    void start_session_pump(
+    bool start_session_pump(
         std::shared_ptr<transport::TransportSession> session,
         std::string role,
         std::string peer_device_id,
-        std::uint64_t generation
+        std::uint64_t generation,
+        std::string session_id,
+        std::string profile,
+        bool desktop
     );
-    void stop_active_session(bool notify_peer);
+    void stop_active_session(bool notify_peer, std::string_view expected_id = {});
     void broadcast_event(std::string_view event_name, const std::string& fields_json);
     void broadcast_metrics_snapshot(const SessionMetrics& m);
     std::string next_seq();
@@ -134,12 +147,15 @@ private:
     std::atomic<std::uint64_t> seq_{0};
 
     mutable std::mutex mu_;
+    std::mutex auth_mu_;
     std::string state_dir_;
     std::string server_url_;
     net::TlsOptions tls_;
     std::string device_id_;
     std::string device_name_;
     bool can_host_ = true;
+    bool desktop_ = false;
+    VideoSink video_sink_;
     std::string relay_policy_ = "public_fallback";
     crypto::Ed25519KeyPair identity_;
     bool identity_loaded_ = false;
@@ -160,7 +176,6 @@ private:
     mutable std::mutex session_mu_;
     std::atomic<std::uint64_t> session_gen_{0};
     std::shared_ptr<transport::TransportSession> active_transport_;
-    std::atomic<bool> pump_stop_{false};
     std::thread pump_thread_;
     SessionMetrics metrics_;
     std::string active_session_id_hex_;

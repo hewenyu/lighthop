@@ -21,6 +21,7 @@ else()
     set(_lh_default_controller_only OFF)
 endif()
 option(LIGHTHOP_CONTROLLER_ONLY "Build controller-only client without host capture/injection/unattended modules" ${_lh_default_controller_only})
+option(LIGHTHOP_ENABLE_X11 "Build the Linux X11 desktop with OpenH264" OFF)
 
 add_library(lighthop_core STATIC
     src/audio_codec.cpp
@@ -28,6 +29,7 @@ add_library(lighthop_core STATIC
     src/clipboard_sync.cpp
     src/control_client.cpp
     src/control_runtime.cpp
+    src/desktop_stream.cpp
     src/crypto.cpp
     src/e2ee.cpp
     src/engine.cpp
@@ -105,11 +107,27 @@ elseif(NOT ANDROID)
     find_package(OpenSSL REQUIRED)
     target_compile_definitions(lighthop_core PRIVATE LIGHTHOP_HAS_OPENSSL=1)
     target_link_libraries(lighthop_core PRIVATE OpenSSL::SSL OpenSSL::Crypto)
+    if(LIGHTHOP_ENABLE_X11 AND NOT LIGHTHOP_CONTROLLER_ONLY AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        find_package(X11 REQUIRED COMPONENTS Xtst Xfixes)
+        find_path(OPENH264_INCLUDE_DIR wels/codec_api.h REQUIRED)
+        find_library(OPENH264_LIBRARY openh264 REQUIRED)
+        find_path(YUV_INCLUDE_DIR libyuv.h REQUIRED)
+        find_library(YUV_LIBRARY yuv REQUIRED)
+        target_compile_definitions(lighthop_core PRIVATE LH_X11=1)
+        target_sources(lighthop_core PRIVATE
+            src/platform/linux/openh264.cpp
+            src/platform/linux/x11_viewer.cpp
+            src/platform/linux/x11_desktop.cpp)
+        target_include_directories(lighthop_core PRIVATE ${OPENH264_INCLUDE_DIR} ${YUV_INCLUDE_DIR})
+        target_link_libraries(lighthop_core PRIVATE
+            X11::X11 X11::Xtst X11::Xfixes ${OPENH264_LIBRARY} ${YUV_LIBRARY})
+    endif()
 endif()
 
 if(NOT IOS AND NOT ANDROID)
 add_executable(lighthop_ipc_daemon src/ipc_daemon.cpp)
 target_link_libraries(lighthop_ipc_daemon PRIVATE lighthop_core Threads::Threads)
+install(TARGETS lighthop_ipc_daemon RUNTIME DESTINATION . COMPONENT desktop)
 
 if(MSVC)
     target_compile_options(lighthop_ipc_daemon PRIVATE /W4)
@@ -173,6 +191,12 @@ add_test(NAME av_pipeline_test COMMAND av_pipeline_test)
 add_executable(platform_state_test tests/platform_state_test.cpp)
 target_link_libraries(platform_state_test PRIVATE lighthop_core)
 add_test(NAME platform_state_test COMMAND platform_state_test)
+
+if(LIGHTHOP_ENABLE_X11 AND NOT LIGHTHOP_CONTROLLER_ONLY AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_executable(linux_desktop_test tests/linux_desktop_test.cpp)
+    target_link_libraries(linux_desktop_test PRIVATE lighthop_core X11::X11)
+    add_test(NAME linux_desktop_test COMMAND xvfb-run -a -s "-screen 0 640x400x24 -nolisten tcp" $<TARGET_FILE:linux_desktop_test>)
+endif()
 
 add_executable(mobile_touch_test tests/mobile_touch_test.cpp)
 target_link_libraries(mobile_touch_test PRIVATE lighthop_core)
