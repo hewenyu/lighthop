@@ -124,7 +124,7 @@ jobs:
         run: |
           cmake -S core -B build/core -DCMAKE_BUILD_TYPE=Release -DLIGHTHOP_ENABLE_X11=${{ runner.os == 'Linux' && 'ON' || 'OFF' }}
           cmake --build build/core --config Release --parallel
-          ctest --test-dir build/core -C Release --output-on-failure --no-tests=error
+          ctest --test-dir build/core -C Release --output-on-failure --no-tests=error --timeout 120
 
       - name: NSH typecheck, headless tests and bytecode build
         working-directory: app
@@ -145,7 +145,7 @@ jobs:
         run: |
           cmake -S core -B build/core-ctrl -DCMAKE_BUILD_TYPE=Release -DLIGHTHOP_CONTROLLER_ONLY=ON
           cmake --build build/core-ctrl --config Release --parallel
-          ctest --test-dir build/core-ctrl -C Release --output-on-failure --no-tests=error
+          ctest --test-dir build/core-ctrl -C Release --output-on-failure --no-tests=error --timeout 120
 
       - name: Desktop full-chain fault and security E2E
         shell: bash
