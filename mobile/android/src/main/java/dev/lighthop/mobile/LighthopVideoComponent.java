@@ -1,7 +1,6 @@
 package dev.lighthop.mobile;
 
 import android.annotation.SuppressLint;
-import android.graphics.Matrix;
 import android.graphics.RectF;
 import android.graphics.SurfaceTexture;
 import android.view.MotionEvent;
@@ -10,6 +9,7 @@ import android.view.Surface;
 import android.view.TextureView;
 import android.view.View;
 import android.view.ViewConfiguration;
+import android.widget.FrameLayout;
 
 import com.longbridge.nsh.NshComponent;
 import com.longbridge.nsh.NshComponentContext;
@@ -21,11 +21,13 @@ public final class LighthopVideoComponent implements NshComponent, TextureView.S
     private static final int ABSOLUTE = 1, RELATIVE = 2, SCROLL = 3, DOWN = 4, UP = 5, CLICK = 6, TAP = 7;
     private final NshComponentContext context;
     private final long core;
+    private final FrameLayout viewport;
     private final TextureView video;
     private final ScaleGestureDetector pinch;
     private final RectF image = new RectF();
     private final int slop;
     private final Runnable hold = this::startDrag;
+    private volatile int surfaceGeneration;
     private int width, height;
     private float zoom = 1f, panX, panY;
     private float originX, originY, lastX, lastY, scroll;
@@ -35,6 +37,7 @@ public final class LighthopVideoComponent implements NshComponent, TextureView.S
     public LighthopVideoComponent(NshComponentContext context, long coreHandle) {
         this.context = context;
         core = coreHandle;
+        viewport = new FrameLayout(context.getContext());
         video = new TextureView(context.getContext()) {
             @Override protected void onWindowVisibilityChanged(int visibility) {
                 super.onWindowVisibilityChanged(visibility);
@@ -49,7 +52,8 @@ public final class LighthopVideoComponent implements NshComponent, TextureView.S
         video.setOpaque(false);
         video.setSurfaceTextureListener(this);
         video.addOnLayoutChangeListener((view, left, top, right, bottom, l, t, r, b) -> layoutVideo());
-        video.setOnTouchListener((view, event) -> touch(event));
+        viewport.addView(video);
+        viewport.setOnTouchListener((view, event) -> touch(event));
         slop = ViewConfiguration.get(context.getContext()).getScaledTouchSlop();
         pinch = new ScaleGestureDetector(context.getContext(), new ScaleGestureDetector.SimpleOnScaleGestureListener() {
             @Override public boolean onScale(ScaleGestureDetector detector) {
@@ -66,7 +70,7 @@ public final class LighthopVideoComponent implements NshComponent, TextureView.S
         pinch.setQuickScaleEnabled(false);
     }
 
-    @Override public View view() { return video; }
+    @Override public View view() { return viewport; }
 
     @Override public void setProp(String name, Object value) {
         if ("mode".equals(name)) {
@@ -80,14 +84,12 @@ public final class LighthopVideoComponent implements NshComponent, TextureView.S
     }
 
     public void onVideoSize(int w, int h) {
+        int generation = surfaceGeneration;
         video.post(() -> {
-            if (!attached) return;
-            if (w > 0 && h > 0) {
-                width = w;
-                height = h;
-                layoutVideo();
-            }
-            video.setAlpha(w > 0 && h > 0 ? 1f : 0f);
+            if (!attached || generation != surfaceGeneration) return;
+            width = w;
+            height = h;
+            layoutVideo();
             Map<String, Object> event = new HashMap<>();
             event.put("width", w);
             event.put("height", h);
@@ -96,8 +98,12 @@ public final class LighthopVideoComponent implements NshComponent, TextureView.S
     }
 
     private void layoutVideo() {
+        if (!attached) return;
         int w = video.getWidth(), h = video.getHeight();
-        if (width <= 0 || height <= 0 || w <= 0 || h <= 0) return;
+        if (width <= 0 || height <= 0 || w <= 0 || h <= 0) {
+            video.setAlpha(0f);
+            return;
+        }
         float fit = Math.min((float) w / width, (float) h / height) * zoom;
         float dx = Math.max(0f, (width * fit - w) / 2);
         float dy = Math.max(0f, (height * fit - h) / 2);
@@ -105,9 +111,11 @@ public final class LighthopVideoComponent implements NshComponent, TextureView.S
         panY = Math.max(-dy, Math.min(dy, panY));
         image.set(0, 0, width * fit, height * fit);
         image.offset((w - image.width()) / 2 + panX, (h - image.height()) / 2 + panY);
-        Matrix matrix = new Matrix();
-        matrix.setRectToRect(new RectF(0, 0, w, h), image, Matrix.ScaleToFit.FILL);
-        video.setTransform(matrix);
+        video.setScaleX(image.width() / w);
+        video.setScaleY(image.height() / h);
+        video.setTranslationX(panX);
+        video.setTranslationY(panY);
+        video.setAlpha(1f);
     }
 
     private void send(int action, int x, int y) {
@@ -204,6 +212,8 @@ public final class LighthopVideoComponent implements NshComponent, TextureView.S
 
     private void attach(SurfaceTexture texture) {
         if (attached || texture == null || core == 0) return;
+        surfaceGeneration++;
+        video.setAlpha(0f);
         attached = true;
         Surface surface = new Surface(texture);
         try {
