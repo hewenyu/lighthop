@@ -15,7 +15,7 @@
   <img src="docs/images/android-devices.png" width="26%" alt="Android 设备首页，两台 Linux 主机可连接">
 </p>
 
-[Linux 深色界面](docs/images/linux-devices.png) · [Android 横屏操控](docs/images/android-landscape.png)
+[Linux 深色界面](docs/images/linux-devices.png) · [Android 横屏操控](docs/images/android-landscape.png) · [Android 后台恢复验证](mobile/README.md#构建与隔离验证)
 
 ## 产品目标与平台角色
 
