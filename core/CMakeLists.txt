@@ -124,6 +124,15 @@ elseif(NOT ANDROID)
     endif()
 endif()
 
+install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/../LICENSE"
+    DESTINATION . COMPONENT client_notices EXCLUDE_FROM_ALL)
+install(FILES "${libsodium_SOURCE_DIR}/LICENSE"
+    DESTINATION licenses COMPONENT client_notices RENAME libsodium.txt EXCLUDE_FROM_ALL)
+install(FILES "${opus_SOURCE_DIR}/COPYING"
+    DESTINATION licenses COMPONENT client_notices RENAME opus.txt EXCLUDE_FROM_ALL)
+install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/../third_party/nsh/LICENSE-APACHE"
+    DESTINATION licenses COMPONENT client_notices RENAME nsh.txt EXCLUDE_FROM_ALL)
+
 if(NOT IOS AND NOT ANDROID)
 add_executable(lighthop_ipc_daemon src/ipc_daemon.cpp)
 target_link_libraries(lighthop_ipc_daemon PRIVATE lighthop_core Threads::Threads)

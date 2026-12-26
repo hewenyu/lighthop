@@ -15,6 +15,7 @@ fi
 nsh package --target linux app --out "$out"
 mv "$app/Lighthop" "$app/lighthop-ui"
 cmake --install build/core --component desktop --prefix "$app"
+cmake --install build/core --component client_notices --prefix "$app"
 install -m 755 scripts/launch-linux.sh "$app/Lighthop"
 tar -C "$out" -czf "$out/Lighthop.tar.gz" Lighthop
 echo "Run $app/Lighthop"

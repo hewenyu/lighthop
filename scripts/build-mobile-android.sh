@@ -85,6 +85,9 @@ export PATH="${HOME}/.local/bin:${PATH}"
 rm -rf "${ASSETS_DIR:?}/nsh"
 (cd "${ROOT_DIR}/app" && nsh build --release --out "${ASSETS_DIR}/nsh")
 rm -f "${ASSETS_DIR}/nsh/bundle.js" "${ASSETS_DIR}/nsh/bundle.js.map"
+cmake --install "${CMAKE_DIR}" --component client_notices --prefix "${ASSETS_DIR}"
+cp "${NDK_DIR}/NOTICE" "${ASSETS_DIR}/licenses/android-ndk.txt"
+cp "${NDK_DIR}/NOTICE.toolchain" "${ASSETS_DIR}/licenses/android-toolchain.txt"
 
 rm -rf "${CLASSES_DIR:?}"/* "${GEN_DIR:?}"/*
 "${BT_DIR}/aapt2" compile --dir "${ROOT_DIR}/mobile/android/res" -o "${OUT_DIR}/res.zip"

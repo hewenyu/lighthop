@@ -17,6 +17,8 @@ bash scripts/build-mobile-android.sh
 
 Linux 包为 `build/linux/Lighthop.tar.gz`。在与构建机 ABI 兼容的系统解压后运行 `Lighthop/Lighthop`，它会同时启动本地核心和界面。也可在仓库根目录直接运行 `./build/linux/Lighthop/Lighthop`。
 
+可在 Linux 解压目录或 Android APK 的 `assets/` 下查看 `LICENSE` 和 `licenses/` 中的许可声明。
+
 Android 默认构建 ARM64 调试包。用 USB 连接已启用调试的手机，或选择 x86_64 模拟器对应的命令。
 
 ```sh

@@ -292,6 +292,12 @@
       "name": "modernc.org/token",
       "version": "v1.1.0",
       "license": "BSD-3-Clause"
+    },
+    {
+      "ecosystem": "third_party",
+      "name": "nsh",
+      "version": "v0.6.1",
+      "license": "Apache-2.0"
     }
   ]
 }
