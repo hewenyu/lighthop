@@ -9,6 +9,8 @@
 | Go 控制服务端与中继 | Go `1.27.3`（`go.mod` 声明 `go 1.27.0`，全仓支持 `CGO_ENABLED=0` 纯 Go 构建）；PostgreSQL `16`（`initdb`/`pg_ctl` 或设置 `LIGHTHOP_TEST_PG_DSN`，用于运行真实双驱动集成测试） |
 | C++20 客户端核心 | CMake `3.22+`、支持 C11 与 C++20 的 C/C++ 编译器；兼容 Unix Makefiles 与 Windows Visual Studio 多配置生成器，不依赖 `ninja` 或 `pkg-config` |
 | NSH 桌面控制面 | Node.js `22+`（CI 使用 `24` 运行治理脚本）；NSH CLI `v0.6.1` |
+| Linux 桌面 | Bash 5.1+、OpenSSL、X11、XTest、Xfixes、OpenH264、libyuv 开发包与 GTK 4、WebKitGTK 6.0 运行库，见[构建指南](cookbook/linux-android.md) |
+| Android 主控 | JDK 17+、Android SDK 平台 35、Build Tools 35+、NDK r27c、`zip` 和 `unzip` |
 
 NSH 安装命令：
 
@@ -94,10 +96,24 @@ node scripts/verify-desktop-full-e2e.mjs --self-test-canary
 node scripts/verify-desktop-full-e2e.mjs --require-postgres
 ```
 
+## Linux X11 桌面
+
+```sh
+bash scripts/build-linux.sh
+cmake --build build/core --parallel
+ctest --test-dir build/core -C Release --output-on-failure --no-tests=error
+bash scripts/verify-linux-package.sh
+bash scripts/verify-linux-desktop.sh --require-postgres
+```
+
+`build-linux.sh` 打开 `LIGHTHOP_ENABLE_X11` 并构建完整桌面包。两项脚本验证依赖 `xvfb xauth xdotool x11-utils x11-xserver-utils imagemagick`。前者从压缩包启动窗口，检查核心存活与退出清理。后者在两个隔离的 X 服务器上运行全链路测试，分别验证直连、UDP 中继与 WSS 中继的画面和键鼠事件。
+
 ## 移动端主控专用薄宿主
 
 ```sh
+bash scripts/verify-android-network.sh
 bash scripts/build-mobile-android.sh
+ANDROID_ABI=x86_64 bash scripts/build-mobile-android.sh
 bash scripts/build-mobile-ios.sh
 node scripts/verify-mobile-isolation.mjs \
   --self-test build/core/liblighthop_core.a \
