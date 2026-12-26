@@ -593,12 +593,16 @@ async function runDriverSuite(driver, pgBins, daemonPath, serverBin, relayBin) {
       throw new Error(`[${driver}] expected >0 forwarded_business_bytes on UDP Relay`)
     }
 
-    try { serverProc.kill('SIGTERM') } catch { /* ignore */ }
-    await waitForExit(serverProc, 4000)
-    serverProc = null
-    writeServerCfg(randomBytes(32).toString('hex'))
-    serverProc = attachStderrCapture(spawn(serverBin, ['serve', '--config', serverCfgPath], { stdio: ['ignore', 'ignore', 'pipe'] }))
-    await waitForHealth(`http://127.0.0.1:${serverPort}/healthz`, serverProc, 'lighthop-server')
+    const restartServer = async whileOffline => {
+      serverProc.kill('SIGTERM')
+      await waitForExit(serverProc, 4000)
+      serverProc = null
+      if (whileOffline) await whileOffline()
+      writeServerCfg(randomBytes(32).toString('hex'))
+      serverProc = attachStderrCapture(spawn(serverBin, ['serve', '--config', serverCfgPath], { stdio: ['ignore', 'ignore', 'pipe'] }))
+      await waitForHealth(`${serverUrl}/healthz`, serverProc, 'lighthop-server')
+    }
+    await restartServer()
     const canaryPostRotate = 'CANARY_AFTER_SERVER_ROTATE_7712'
     host.events.length = 0
     await ctrl.request('session.send_clipboard', { text: canaryPostRotate })
@@ -633,6 +637,20 @@ async function runDriverSuite(driver, pgBins, daemonPath, serverBin, relayBin) {
       await setSharing(false)
       await ctrl.waitForEvent(e => e.event === 'session.metrics' && !e.active, 5000, 'desktop sharing off')
       checkViewerClosed()
+      await setSharing(true)
+      await restartServer(async () => {
+        await host.request('devices.set_host_enabled', { enabled: false }).catch(error => {
+          if (!error.message.startsWith('RPC -9:')) throw error
+        })
+        if ((await host.request('auth.status')).canHost) throw new Error('Offline host did not revoke local access')
+      })
+      await host.request('devices.list')
+      const devices = await ctrl.request('devices.list')
+      const recovered = devices.devices.find(d => d.id === hostAuth.deviceId)
+      if (!recovered?.online || recovered.canHost !== false) {
+        throw new Error(`[${driver}] host still advertised sharing after access was revoked offline`)
+      }
+      console.log('Linux desktop synchronized the offline sharing change after refresh')
     } else {
       await ctrl.request('session.disconnect')
     }

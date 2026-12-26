@@ -66,6 +66,7 @@ function App() {
   const username = signal("");
   const account = signal<string | null>(null);
   const devices = signal<DeviceEntry[]>([]);
+  const syncError = signal("");
   const connecting = signal("");
   const alert = signal<TofuMismatchEvent | null>(null);
   const metrics = signal(idle);
@@ -107,6 +108,7 @@ function App() {
   function signOut() {
     account.set(null);
     devices.set([]);
+    syncError.set("");
     metrics.set(idle);
     alert.set(null);
     settings.set(false);
@@ -120,9 +122,13 @@ function App() {
     const request = ++latestRefresh;
     try {
       const result = await client.listDevices();
-      if (request === latestRefresh && client === core() && user === account()) devices.set(result.devices);
+      if (request !== latestRefresh || client !== core() || user !== account()) return;
+      devices.set(result.devices);
+      syncError.set("");
     } catch (e) {
-      if (request === latestRefresh && user === account()) notice.set(messageFor(e, "设备列表刷新失败，请重试"));
+      if (request === latestRefresh && client === core() && user === account()) {
+        syncError.set(messageFor(e, "设备列表刷新失败，请重试"));
+      }
     }
   }
 
@@ -316,6 +322,12 @@ function App() {
         sharing.set((await client.setHostEnabled(enable)).enabled);
       } catch (error) {
         sharing.set((await client.authStatus()).canHost);
+        if (account() && error instanceof IpcRpcError && (error.code === -9 || error.code === -18)) {
+          syncError.set(!enable && !sharing()
+            ? "本机已关闭远控。服务恢复后，请刷新设备列表以同步更改。"
+            : "未能同步远控权限，请检查网络后刷新设备列表");
+          return;
+        }
         throw error;
       }
       await refresh();
@@ -384,7 +396,7 @@ function App() {
             <If when={!alert() && !settings() && !inSession()}>
               <Devices username={account() ?? ""} devices={devices()} busy={busy()} metrics={metrics()}
                 sharing={sharing()} toggleHost={canShare() && platform.os === "linux" ? toggleHost : undefined}
-                connecting={connecting()} notice={notice()} refresh={() => run(refresh, "刷新失败")}
+                connecting={connecting()} notice={notice()} syncError={syncError()} refresh={() => run(refresh, "刷新失败")}
                 connect={connect} disconnect={disconnect} openSettings={() => settings.set(true)}
                 profile={cycleProfile} mouse={() => controls({ relativeMouse: !metrics().relativeMouse })}
                 mute={() => controls({ muted: !metrics().muted })} />

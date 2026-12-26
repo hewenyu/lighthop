@@ -16,15 +16,17 @@ function platformLabel(id: string) {
 
 function DeviceRow(props: {
   device: DeviceEntry;
+  stale: boolean;
   busy: boolean;
   connected: boolean;
   connecting: boolean;
   connect: () => void;
 }) {
   const mobile = () => ["android", "ios"].includes(props.device.platform.toLowerCase());
-  const available = () => !props.connected && !props.device.isSelf && props.device.canHost && props.device.online && !props.device.busy;
+  const available = () => !props.stale && !props.connected && !props.device.isSelf && props.device.canHost && props.device.online && !props.device.busy;
   const description = () => {
     if (props.connected) return "已连接";
+    if (props.stale) return "待刷新";
     if (!props.device.online) return "离线";
     if (props.device.busy) return "使用中";
     if (!props.device.canHost) return "仅主控";
@@ -38,7 +40,8 @@ function DeviceRow(props: {
       </View>
       <View class="flex-1 gap-1">
         <Text class="text-base text-foreground font-semibold" style={{ numberOfLines: 1 }}>{props.device.name}</Text>
-        <Status text={platformLabel(props.device.platform) + " · " + description()} live={props.device.online} />
+        <Status text={platformLabel(props.device.platform) + " · " + description()}
+          live={props.connected || (!props.stale && props.device.online)} />
       </View>
       <If when={available()}>
         <Action id={"connect-device-" + props.device.id} label={props.connecting ? "连接中" : "连接"}
@@ -50,6 +53,7 @@ function DeviceRow(props: {
 
 function LocalDevice(props: {
   device: DeviceEntry;
+  stale: boolean;
   enabled: boolean;
   toggle?: () => void;
   disabled: boolean;
@@ -64,8 +68,10 @@ function LocalDevice(props: {
       }} />
       <View class={props.compact ? "px-5 py-3 gap-1" : "px-5 py-5 gap-2"} style={{ width: "75%" }}>
         <View class="flex-row gap-2 items-center">
-          <View class={props.device.online ? "size-2 rounded-full bg-[#58efcb]" : "size-2 rounded-full bg-[#ffc483]"} />
-          <Text class="text-[13px] font-medium text-[#cce1ff]">{"本机 · " + platformLabel(props.device.platform)}</Text>
+          <View class={!props.stale && props.device.online ? "size-2 rounded-full bg-[#58efcb]" : "size-2 rounded-full bg-[#ffc483]"} />
+          <Text class="text-[13px] font-medium text-[#cce1ff]">
+            {"本机 · " + platformLabel(props.device.platform) + (props.stale ? " · 待刷新" : props.device.online ? "" : " · 离线")}
+          </Text>
         </View>
         <Text class="text-[23px] font-bold text-white" style={{ numberOfLines: 1 }}>{props.device.name}</Text>
         <If when={!!props.toggle}>
@@ -127,6 +133,7 @@ export function Devices(props: {
   sharing: boolean;
   toggleHost?: () => void;
   devices: DeviceEntry[];
+  syncError: string;
   metrics: SessionMetricsSnapshot;
   notice: string;
   busy: boolean;
@@ -160,7 +167,7 @@ export function Devices(props: {
       <Scroll class="flex-1" contentClass="grow items-center px-5 pb-8">
         <View class="w-full max-w-[820px] gap-3"
           style={{ paddingTop: short() ? 12 : windowSize().width < 600 ? 20 : 32 }}>
-          <Notice message={props.notice} />
+          <Notice message={props.notice || props.syncError} />
           <If when={props.metrics.active}>
             <View testID="session-hud" class="rounded-2xl bg-[#102c5e] gap-4 p-5">
               <View class="flex-row gap-3 items-center">
@@ -191,14 +198,19 @@ export function Devices(props: {
             </View>
           </If>
           {props.devices.filter((d) => d.isSelf).map((d) => (
-            <LocalDevice device={d} enabled={props.sharing} toggle={props.toggleHost} compact={short()}
+            <LocalDevice device={d} stale={!!props.syncError} enabled={props.sharing} toggle={props.toggleHost} compact={short()}
               disabled={props.busy || (props.metrics.active && !sharing())} />
           ))}
           <View class="flex-row items-center justify-between gap-3" style={{ marginTop: short() ? 0 : 12 }}>
-            <Text class="text-xl text-foreground font-bold">其他设备</Text>
-            <IconButton id="refresh-devices" label="刷新设备" icon="refresh" press={props.refresh} />
+            <Text class="text-xl text-foreground font-bold">{!props.devices.length && props.syncError ? "设备列表" : "其他设备"}</Text>
+            <If when={!props.syncError}>
+              <IconButton id="refresh-devices" label="刷新设备" icon="refresh" press={props.refresh} />
+            </If>
+            <If when={!!props.syncError}>
+              <Action id="refresh-devices" label={props.busy ? "同步中" : "刷新"} icon="refresh" disabled={props.busy} press={props.refresh} />
+            </If>
           </View>
-          <If when={others().length === 0}>
+          <If when={!props.syncError && others().length === 0}>
             <View class="items-center gap-3 rounded-2xl border border-border bg-card py-10 px-6">
               <View class="rounded-full bg-muted size-16 justify-center items-center">
                 <Icon name="link" size={30} />
@@ -210,7 +222,7 @@ export function Devices(props: {
             </View>
           </If>
           {others().map((d) => (
-            <DeviceRow device={d} busy={props.busy || props.metrics.active}
+            <DeviceRow device={d} stale={!!props.syncError} busy={props.busy || props.metrics.active}
               connected={props.metrics.active && props.metrics.peerDeviceId === d.id}
               connecting={props.connecting === d.id} connect={() => props.connect(d)} />
           ))}

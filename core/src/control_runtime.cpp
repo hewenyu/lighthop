@@ -523,7 +523,16 @@ lh_error_t ControlRuntime::set_host_enabled(bool enabled) {
 
 lh_error_t ControlRuntime::refresh_devices_locked(control::ControlClient& client, std::vector<control::DeviceInfo>& devices) {
     const auto rc = client.list_devices(devices);
-    if (rc != LH_OK || client.ws_connected()) return rc;
+    if (rc != LH_OK) return rc;
+    const bool revoke_sharing = !can_host_ && std::any_of(devices.begin(), devices.end(), [this](const auto& device) {
+        return device.id == device_id_ && device.can_host;
+    });
+    if (revoke_sharing) {
+        const auto updated = client.register_device(device_id_, device_name_, platform_name(), false, identity_);
+        if (updated != LH_OK) return updated;
+    } else if (client.ws_connected()) {
+        return LH_OK;
+    }
     const auto connected = client.start_presence_ws(device_id_, identity_);
     if (connected != LH_OK) return connected;
     return client.list_devices(devices);
