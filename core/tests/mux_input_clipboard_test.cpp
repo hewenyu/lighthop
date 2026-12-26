@@ -160,6 +160,23 @@ int main() {
         CHECK(ledger.empty());
 
         CHECK(hold_combo(ledger, sink, 1u) == 0);
+        const auto held = input::encode_input_hold(input::kMouseLeft, {input::kHidLShift, kHidW});
+        CHECK(held == std::vector<std::uint8_t>({1, 0, 0x1A, 0, 0xE1}));
+        const auto key_count = sink.keys.size();
+        const auto button_count = sink.buttons.size();
+        ledger.confirm_held(held, 1200000u);
+        ledger.check_timeout(2000000u, sink);
+        CHECK(ledger.held_key_count() == 2u && ledger.held_mouse_mask() == input::kMouseLeft);
+        CHECK(sink.keys.size() == key_count && sink.buttons.size() == button_count);
+        ledger.confirm_held(input::encode_input_hold(0, {input::kHidLShift, kHidW}), 2100000u);
+        ledger.confirm_held(input::encode_input_hold(input::kMouseLeft, {input::kHidLShift}), 2200000u);
+        ledger.confirm_held({}, 2300000u);
+        ledger.check_timeout(2700000u, sink);
+        CHECK(ledger.empty());
+        ledger.confirm_held(held, 2800000u);
+        CHECK(ledger.empty());
+
+        CHECK(hold_combo(ledger, sink, 1u) == 0);
         const std::uint32_t old_gen = ledger.desktop_generation();
         ledger.on_desktop_switch(sink);
         CHECK(ledger.empty());
@@ -172,6 +189,13 @@ int main() {
         CHECK(ledger.apply_key({input::kHidLShift, true, input::kModLShift, ledger.desktop_generation()}, 2100000u, sink));
         CHECK(ledger.apply_key({kHidW, true, 0u, ledger.desktop_generation()}, 2200000u, sink));
         CHECK(sink.released_key(input::kHidLShift));
+
+        ledger.on_input_reset(sink);
+        sink.keys.clear();
+        CHECK(ledger.apply_key({kHidW, true, input::kModLCtrl, 0}, 2300000u, sink));
+        CHECK(sink.keys.size() == 2u && sink.keys.front().first == input::kHidLCtrl);
+        CHECK(ledger.apply_key({kHidW, false, 0u, 0}, 2400000u, sink));
+        CHECK(ledger.empty() && sink.released_key(input::kHidLCtrl));
     }
 
     // 3. Key/Mouse event wire roundtrip.

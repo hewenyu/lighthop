@@ -4,6 +4,7 @@
 #include "lighthop/stun.hpp"
 #include "lighthop/transport.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -11,6 +12,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -362,6 +364,43 @@ int main() {
     std::vector<control::DeviceInfo> devs;
     CHECK(ctrl_client.list_devices(devs) == LH_OK && devs.size() == 2u);
     CHECK(ctrl_client.start_presence_ws("ctrl-dev", ctrl_id) == LH_OK);
+    CHECK(ctrl_client.list_devices(devs) == LH_OK);
+    CHECK(std::any_of(devs.begin(), devs.end(), [](const auto& d) { return d.id == "ctrl-dev" && d.online; }));
+
+    for (const bool retransmit : {false, true}) {
+        using namespace std::chrono_literals;
+        e2ee::SessionContext ctx{rand_session_id(), ctrl_client.current_user_id(), "ctrl-dev", "host-dev", server_url};
+        e2ee::HostSessionAuthorizer auth;
+        auth.preauthorize(ctx, ctrl_id.pk);
+        transport::TransportConfig cfg{};
+        cfg.role = e2ee::Role::Host;
+        transport::TransportSession host(cfg, std::make_unique<e2ee::E2eeSession>(e2ee::Role::Host, ctx, host_id));
+        CHECK(host.open_udp() == LH_OK);
+        transport::UdpSocket socket;
+        CHECK(socket.bind_any(0) == LH_OK);
+        e2ee::E2eeSession controller(e2ee::Role::Controller, ctx, ctrl_id);
+        std::vector<std::uint8_t> hello, ready;
+        CHECK(controller.create_handshake_msg1(hello) == LH_OK);
+
+        auto result = std::async(std::launch::async, [&] { return host.perform_handshake_host(auth, 900); });
+        if (!retransmit) std::this_thread::sleep_for(600ms);
+        CHECK(socket.send_to("127.0.0.1", host.local_udp_port(), hello) == LH_OK);
+        std::uint8_t reply[2048];
+        std::string ip;
+        std::uint16_t port{};
+        const int n = socket.recv_from(reply, sizeof(reply), ip, port, 2000);
+        CHECK(n > 0 && port == host.local_udp_port());
+        crypto::TofuResult tofu{};
+        CHECK(controller.process_handshake_msg2({reply, static_cast<std::size_t>(n)}, ctrl_ks, tofu, ready) == LH_OK);
+        std::this_thread::sleep_for(600ms);
+        if (retransmit) {
+            CHECK(socket.send_to(ip, port, hello) == LH_OK);
+            CHECK(socket.recv_from(reply, sizeof(reply), ip, port, 2000) == n);
+            std::this_thread::sleep_for(600ms);
+        }
+        CHECK(socket.send_to(ip, port, ready) == LH_OK);
+        CHECK(result.get() == (retransmit ? LH_ERR_TIMEOUT : LH_OK));
+    }
 
     // Case 1: LAN P2P direct succeeds within 200ms -> Relay forwarded_business_bytes strictly 0.
     {

@@ -13,6 +13,11 @@
 #include <string>
 #include <thread>
 
+#ifdef __linux__
+#include <poll.h>
+#include <unistd.h>
+#endif
+
 namespace {
 
 std::atomic<bool> g_signal_stop{false};
@@ -26,6 +31,7 @@ void handle_signal(int) noexcept {
 int main(int argc, char** argv) {
     std::string endpoint_file;
     std::int64_t max_lifetime_ms = 30000;
+    bool until_stdin_closes = false;
 
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--endpoint-file") == 0 && i + 1 < argc) {
@@ -33,8 +39,10 @@ int main(int argc, char** argv) {
         } else if (std::strcmp(argv[i], "--max-lifetime-ms") == 0 && i + 1 < argc) {
             max_lifetime_ms = std::strtoll(argv[++i], nullptr, 10);
             if (max_lifetime_ms <= 0) max_lifetime_ms = 30000;
+        } else if (std::strcmp(argv[i], "--until-stdin-closes") == 0) {
+            until_stdin_closes = true;
         } else {
-            std::fprintf(stderr, "usage: lighthop_ipc_daemon --endpoint-file <path> [--max-lifetime-ms <ms>]\n");
+            std::fprintf(stderr, "usage: lighthop_ipc_daemon --endpoint-file <path> [--max-lifetime-ms <ms> | --until-stdin-closes]\n");
             return 2;
         }
     }
@@ -68,6 +76,18 @@ int main(int argc, char** argv) {
     std::printf("READY %u\n", static_cast<unsigned>(port));
     std::fflush(stdout);
 
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(max_lifetime_ms);
+#ifdef __linux__
+    pollfd input{STDIN_FILENO, POLLIN, 0};
+    while (!g_signal_stop.load(std::memory_order_acquire)
+        && (until_stdin_closes || std::chrono::steady_clock::now() < deadline)) {
+        if (::poll(&input, 1, 50) < 0) break;
+        if (input.revents != 0) {
+            char data[256];
+            if ((input.revents & POLLIN) == 0 || ::read(STDIN_FILENO, data, sizeof(data)) <= 0) break;
+        }
+    }
+#else
     struct WatcherState {
         std::mutex mu;
         std::condition_variable cv;
@@ -84,18 +104,14 @@ int main(int argc, char** argv) {
         watcher_state->cv.notify_all();
     });
 
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(max_lifetime_ms);
     {
         std::unique_lock<std::mutex> lock(watcher_state->mu);
         while (!watcher_state->stdin_closed
             && !g_signal_stop.load(std::memory_order_acquire)
-            && std::chrono::steady_clock::now() < deadline) {
+            && (until_stdin_closes || std::chrono::steady_clock::now() < deadline)) {
             watcher_state->cv.wait_for(lock, std::chrono::milliseconds(50));
         }
     }
-
-    (void)lh_ipc_stop(engine);
-    (void)lh_engine_destroy(engine);
 
     bool should_join = false;
     {
@@ -107,5 +123,8 @@ int main(int argc, char** argv) {
     } else {
         stdin_watcher.detach();
     }
+#endif
+    (void)lh_ipc_stop(engine);
+    (void)lh_engine_destroy(engine);
     return 0;
 }

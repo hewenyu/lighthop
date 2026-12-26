@@ -83,14 +83,14 @@ CGO_ENABLED=0 go build -o build/bin/lighthop-server ./cmd/lighthop-server
 
 健康检查端点 `GET /healthz` 返回 HTTP `200`。
 
-管理命令行严禁通过命令行参数传明文密码；非交互环境需传入 `--password-stdin`：
+管理账号时将用户名放在所有选项之后。非交互环境用 `--password-stdin` 从标准输入读取密码，避免将密码写入命令行参数。
 
 ```sh
-printf '%s\n' "$PASSWORD" | ./build/bin/lighthop-server user create --config /etc/lighthop/server.json --username alice --password-stdin
+printf '%s\n' "$PASSWORD" | ./build/bin/lighthop-server user create --config /etc/lighthop/server.json --password-stdin alice
 ./build/bin/lighthop-server user list --config /etc/lighthop/server.json
-./build/bin/lighthop-server user disable --config /etc/lighthop/server.json --username alice
-./build/bin/lighthop-server user enable --config /etc/lighthop/server.json --username alice
-printf '%s\n' "$NEW_PASSWORD" | ./build/bin/lighthop-server user passwd --config /etc/lighthop/server.json --username alice --password-stdin
+./build/bin/lighthop-server user disable --config /etc/lighthop/server.json alice
+./build/bin/lighthop-server user enable --config /etc/lighthop/server.json alice
+printf '%s\n' "$NEW_PASSWORD" | ./build/bin/lighthop-server user passwd --config /etc/lighthop/server.json --password-stdin alice
 ```
 
 ## 本地即时吊销通道

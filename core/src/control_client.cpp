@@ -3,6 +3,7 @@
 #include "ipc_json.hpp"
 
 #include <chrono>
+#include <future>
 
 namespace lighthop::control {
 
@@ -224,7 +225,7 @@ lh_error_t ControlClient::restore_session() {
     {
         std::lock_guard<std::mutex> lock(mu_);
         const std::string saved_url = extract_string(&(*doc), "server_url");
-        if (!saved_url.empty() && server_url_.empty()) server_url_ = saved_url;
+        if (saved_url.empty() || saved_url != server_url_) return LH_ERR_AUTH_FAILED;
         auth_.user_id = extract_string(&(*doc), "user_id");
         auth_.username = extract_string(&(*doc), "username");
         auth_.refresh_token = extract_string(&(*doc), "refresh_token");
@@ -422,9 +423,16 @@ lh_error_t ControlClient::start_presence_ws(std::string_view device_id, const cr
     crypto::secure_zero(token);
     if (crc != LH_OK) return crc;
 
+    const auto ping = ws_->send_text(R"({"type":"ping"})");
+    if (ping != LH_OK) {
+        ws_->close();
+        return ping;
+    }
+    std::promise<lh_error_t> registered;
+    auto ready = registered.get_future();
     ws_stop_.store(false, std::memory_order_release);
-    ws_connected_.store(true, std::memory_order_release);
-    ws_thread_ = std::thread([this]() {
+    ws_thread_ = std::thread([this, registered = std::move(registered)]() mutable {
+        bool confirmed = false;
         while (!ws_stop_.load(std::memory_order_acquire)) {
             net::WsMessage msg{};
             const lh_error_t rrc = ws_->recv(msg, 100);
@@ -454,6 +462,12 @@ lh_error_t ControlClient::start_presence_ws(std::string_view device_id, const cr
                 handle_revocation(ev.reason.empty() ? "revoked" : ev.reason);
                 break;
             }
+            if (!confirmed && (ev.type == "pong" || ev.type == "presence.update" || ev.type == "signal.connect")) {
+                confirmed = true;
+                ws_connected_.store(true, std::memory_order_release);
+                registered.set_value(LH_OK);
+            }
+            if (ev.type == "pong") continue;
             std::function<void(const SignalEvent&)> cb;
             {
                 std::lock_guard<std::mutex> lock(mu_);
@@ -462,8 +476,12 @@ lh_error_t ControlClient::start_presence_ws(std::string_view device_id, const cr
             if (cb) cb(ev);
         }
         ws_connected_.store(false, std::memory_order_release);
+        if (!confirmed) registered.set_value(LH_ERR_IO);
     });
-    return LH_OK;
+    const auto timeout = std::chrono::milliseconds(tls.timeout_ms > 0 ? tls.timeout_ms : 5000);
+    const auto result = ready.wait_for(timeout) == std::future_status::ready ? ready.get() : LH_ERR_TIMEOUT;
+    if (result != LH_OK) stop_presence_ws();
+    return result;
 }
 
 void ControlClient::stop_presence_ws() {

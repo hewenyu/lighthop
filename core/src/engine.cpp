@@ -55,6 +55,19 @@ private:
     bool acquired_ = false;
 };
 
+template<class Operation>
+lh_error_t use_control_runtime(lh_engine_t* engine, Operation operation) {
+    if (!engine) return LH_ERR_INVALID_ARG;
+    if (is_in_engine_callback(engine)) return LH_ERR_WOULD_DEADLOCK;
+    try {
+        EngineCallGuard guard(engine);
+        if (!guard.acquired()) return LH_ERR_INVALID_STATE;
+        return operation(engine->ensure_control_runtime());
+    } catch (...) {
+        return LH_ERR_INTERNAL;
+    }
+}
+
 struct ScopedEventEpochGuard {
     const std::shared_ptr<SessionControl>& ctrl;
     std::uint64_t epoch;
@@ -361,11 +374,6 @@ lh_error_t lh_engine_destroy(lh_engine_t* engine) {
             return LH_ERR_WOULD_DEADLOCK;
         }
 
-        {
-            std::lock_guard<std::mutex> ctrl_lock(engine->control_mu);
-            engine->control_runtime.reset();
-        }
-
         const auto active_sessions = engine->sessions.snapshot();
         for (const auto& [handle, ctrl] : active_sessions) {
             (void)lighthop::destroy_session_control(engine, handle, ctrl, true);
@@ -378,6 +386,7 @@ lh_error_t lh_engine_destroy(lh_engine_t* engine) {
             });
         }
 
+        engine->control_runtime.reset();
         const auto stragglers = engine->sessions.snapshot();
         for (const auto& [handle, ctrl] : stragglers) {
             (void)lighthop::destroy_session_control(engine, handle, ctrl, true);
@@ -680,6 +689,33 @@ lh_error_t lh_session_destroy(lh_engine_t* engine, lh_handle_t session) {
     } catch (...) {
         return LH_ERR_INTERNAL;
     }
+}
+
+lh_error_t lh_engine_set_video_sink(lh_engine_t* engine, lh_video_sink_fn sink, void* user_data) {
+    return lighthop::use_control_runtime(engine, [=](lighthop::ControlRuntime& runtime) {
+        if (!sink) {
+            runtime.set_video_sink({});
+        } else {
+            runtime.set_video_sink([=](const lighthop::av::VideoFrame& frame, uint32_t width, uint32_t height) {
+                lighthop::ScopedCallbackFrame guard(engine);
+                sink(user_data, frame.bitstream.data(), static_cast<uint32_t>(frame.bitstream.size()),
+                     width, height, frame.pts_us, frame.keyframe ? 1u : 0u);
+            });
+        }
+        return LH_OK;
+    });
+}
+
+lh_error_t lh_engine_send_pointer(lh_engine_t* engine, uint32_t action, int32_t x, int32_t y) {
+    return lighthop::use_control_runtime(engine, [=](lighthop::ControlRuntime& runtime) {
+        return runtime.send_pointer(action, x, y);
+    });
+}
+
+lh_error_t lh_engine_reset_input(lh_engine_t* engine) {
+    return lighthop::use_control_runtime(engine, [](lighthop::ControlRuntime& runtime) {
+        return runtime.reset_input_state();
+    });
 }
 
 lh_error_t lh_ipc_start(lh_engine_t* engine, const char* endpoint_file_utf8, uint16_t* out_port) {

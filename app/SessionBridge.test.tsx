@@ -97,6 +97,22 @@ test("rejects non-127.0.0.1 URLs and invalid tokens without invoking connector",
   expect(connectAttempts).toBe(0);
 });
 
+test("one virtual key tap sends the modifiers and release in a single request", async () => {
+  const transport = new MemoryTransport();
+  const bridge = await SessionBridge.connect(
+    { url: "ws://127.0.0.1:4242/ipc", token: "a".repeat(64) },
+    { connector: async () => transport },
+  );
+  const tap = bridge.tapKey(6, 2);
+  const request = JSON.parse(transport.sent[0]);
+  expect(request.method).toBe("input.key_tap");
+  expect(request.params).toEqual({ hidUsage: 6, modifierMask: 2 });
+  transport.pushServerMessage(JSON.stringify({ v: 1, id: request.id, result: { sent: true } }));
+  expect((await tap).sent).toBe(true);
+  expect(transport.sent.length).toBe(1);
+  await bridge.close();
+});
+
 test("matches out-of-order concurrent RPC responses, maps errors, and dispatches push events", async () => {
   const transport = new MemoryTransport();
   let capturedAuth = "";

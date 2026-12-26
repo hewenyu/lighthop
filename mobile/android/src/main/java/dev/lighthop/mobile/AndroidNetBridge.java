@@ -20,7 +20,11 @@ import java.security.cert.Certificate;
 import java.security.cert.CertificateFactory;
 import java.util.Base64;
 import java.util.Collection;
+import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import javax.net.ssl.HttpsURLConnection;
 import javax.net.ssl.SSLContext;
@@ -45,11 +49,14 @@ public final class AndroidNetBridge {
     private AndroidNetBridge() {}
 
     private static final class WsConn {
+        final long id = NEXT_ID.getAndIncrement();
         final Socket socket;
         final BufferedInputStream in;
         final OutputStream out;
-        final Object writeLock = new Object();
         final Object readLock = new Object();
+        final ThreadPoolExecutor writer = new ThreadPoolExecutor(
+            1, 1, 0L, TimeUnit.MILLISECONDS, new ArrayBlockingQueue<>(64),
+            task -> new Thread(task, "lighthop-ws-writer"));
         volatile boolean open = true;
 
         WsConn(Socket socket, InputStream in, OutputStream out) {
@@ -58,8 +65,33 @@ public final class AndroidNetBridge {
             this.out = out;
         }
 
+        int send(int opcode, byte[] data) {
+            if (!open) return LH_ERR_IO;
+            if (data != null && data.length > MAX_WS_PAYLOAD) return LH_ERR_INVALID_ARG;
+            byte[] payload = data == null ? new byte[0] : data.clone();
+            try {
+                writer.execute(() -> writeFrame(this, opcode, payload));
+                return LH_OK;
+            } catch (RejectedExecutionException fullOrClosed) {
+                return LH_ERR_IO;
+            }
+        }
+
+        void finish() {
+            writer.shutdown();
+            try {
+                writer.awaitTermination(250, TimeUnit.MILLISECONDS);
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+            } finally {
+                close();
+            }
+        }
+
         void close() {
             open = false;
+            WS_CONNS.remove(id, this);
+            writer.shutdownNow();
             try {
                 socket.close();
             } catch (Exception ignored) {
@@ -276,9 +308,8 @@ public final class AndroidNetBridge {
                 return LH_ERR_IO;
             }
             WsConn conn = new WsConn(sock, bis, os);
-            long id = NEXT_ID.getAndIncrement();
-            WS_CONNS.put(id, conn);
-            return id;
+            WS_CONNS.put(conn.id, conn);
+            return conn.id;
         } catch (javax.net.ssl.SSLException e) {
             if (sock != null) try { sock.close(); } catch (Exception ignored) {}
             return LH_ERR_AUTH_FAILED;
@@ -291,9 +322,9 @@ public final class AndroidNetBridge {
         }
     }
 
-    private static int writeFrame(WsConn conn, int opcode, byte[] data) {
-        if (!conn.open) return LH_ERR_IO;
-        int n = data == null ? 0 : data.length;
+    private static void writeFrame(WsConn conn, int opcode, byte[] data) {
+        if (!conn.open) return;
+        int n = data.length;
         byte[] mask = new byte[4];
         RNG.nextBytes(mask);
         ByteArrayOutputStream frame = new ByteArrayOutputStream(14 + n);
@@ -315,22 +346,17 @@ public final class AndroidNetBridge {
         for (int i = 0; i < n; i++) {
             frame.write((data[i] & 0xFF) ^ (mask[i & 3] & 0xFF));
         }
-        synchronized (conn.writeLock) {
-            try {
-                conn.out.write(frame.toByteArray());
-                conn.out.flush();
-                return LH_OK;
-            } catch (Exception e) {
-                conn.close();
-                return LH_ERR_IO;
-            }
+        try {
+            conn.out.write(frame.toByteArray());
+            conn.out.flush();
+        } catch (Exception e) {
+            conn.close();
         }
     }
 
     public static int wsSend(long id, int opcode, byte[] data) {
         WsConn conn = WS_CONNS.get(id);
-        if (conn == null || !conn.open) return LH_ERR_IO;
-        return writeFrame(conn, opcode, data);
+        return conn == null ? LH_ERR_IO : conn.send(opcode, data);
     }
 
     private static void readFully(InputStream in, byte[] dst, int len) throws Exception {
@@ -349,6 +375,7 @@ public final class AndroidNetBridge {
             try {
                 conn.socket.setSoTimeout(timeoutMs > 0 ? timeoutMs : 500);
                 while (conn.open) {
+                    conn.in.mark(MAX_WS_PAYLOAD + 14);
                     int b0 = conn.in.read();
                     if (b0 < 0) {
                         conn.close();
@@ -391,7 +418,10 @@ public final class AndroidNetBridge {
                         }
                     }
                     if (op == 0x9) {
-                        writeFrame(conn, 0xA, payload);
+                        if (conn.send(0xA, payload) != LH_OK) {
+                            conn.close();
+                            return null;
+                        }
                         continue;
                     }
                     if (op == 0xA) continue;
@@ -408,6 +438,12 @@ public final class AndroidNetBridge {
                 }
                 return null;
             } catch (SocketTimeoutException e) {
+                try {
+                    conn.in.reset();
+                } catch (java.io.IOException incomplete) {
+                    conn.close();
+                    return null;
+                }
                 return new byte[0];
             } catch (Exception e) {
                 conn.close();
@@ -418,7 +454,7 @@ public final class AndroidNetBridge {
 
     public static void wsClose(long id) {
         WsConn conn = WS_CONNS.remove(id);
-        if (conn != null) conn.close();
+        if (conn != null) conn.finish();
     }
 
     public static boolean wsIsOpen(long id) {
