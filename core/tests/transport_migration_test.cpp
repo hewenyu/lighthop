@@ -4,6 +4,7 @@
 #include "lighthop/stun.hpp"
 #include "lighthop/transport.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -362,6 +363,8 @@ int main() {
     std::vector<control::DeviceInfo> devs;
     CHECK(ctrl_client.list_devices(devs) == LH_OK && devs.size() == 2u);
     CHECK(ctrl_client.start_presence_ws("ctrl-dev", ctrl_id) == LH_OK);
+    CHECK(ctrl_client.list_devices(devs) == LH_OK);
+    CHECK(std::any_of(devs.begin(), devs.end(), [](const auto& d) { return d.id == "ctrl-dev" && d.online; }));
 
     // Case 1: LAN P2P direct succeeds within 200ms -> Relay forwarded_business_bytes strictly 0.
     {
