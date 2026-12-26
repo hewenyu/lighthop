@@ -99,7 +99,7 @@ export function Settings(props: {
                   <Input testID="device-name" accessibilityLabel="本机名称" value={name()} autoCorrect={false}
                     class="rounded-xl bg-muted text-foreground text-base h-12 px-3"
                     onChange={e => { name.set(e.value); invalid.set(false); }} onSubmit={save} readonly={props.busy} />
-                  <If when={invalid()}><Text class="text-sm text-destructive">请输入设备名称</Text></If>
+                  <If when={invalid()}><Text class="text-sm text-destructive dark:text-[#ffafba]">请输入设备名称</Text></If>
                   <View class="flex-row justify-end gap-2">
                     <Action id="cancel-device-name" label="取消" tone="plain" disabled={props.busy} press={() => editing.set(false)} />
                     <Action id="save-device-name" label="保存" disabled={props.busy} press={save} />

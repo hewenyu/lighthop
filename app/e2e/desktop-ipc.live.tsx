@@ -164,7 +164,7 @@ export function registerDualDaemonE2eTest(cfg: DualDaemonE2eConfig): void {
 
     const hostReg = await host.authRegister("desktop-alice", "StrongPass!123");
     const mobile = await open("../App.tsx", {
-      width: 360, height: 740, network: "live",
+      width: 360, height: 740, network: "live", colorScheme: "light",
       host: { params: { controllerOnly: true, LH_ENDPOINT: cfg.ctrlEndpointRaw } },
     });
     await mobile.waitUntil(() => mobile.value("id:server-address") === cfg.serverUrl);
@@ -206,7 +206,13 @@ export function registerDualDaemonE2eTest(cfg: DualDaemonE2eConfig): void {
     await mobile.clear("id:device-name");
     await mobile.press("id:save-device-name");
     expect((await ctrl.authStatus()).deviceName).toBe("Ctrl");
+    const warning = "text:请输入设备名称";
+    const lightColor = mobile.spanStyle(warning).color;
+    await mobile.setColorScheme("dark");
+    expect(mobile.spanStyle(warning).color).not.toBe(lightColor);
+    expect(mobile.value("id:device-name")).toBe("");
     await mobile.type("id:device-name", "工作室手机");
+    expect(mobile.shows(warning)).toBe(false);
     await mobile.press("id:save-device-name");
     await mobile.waitFor("工作室手机");
     expect(mobile.storage()["lighthop.deviceName"]).toBe("工作室手机");
