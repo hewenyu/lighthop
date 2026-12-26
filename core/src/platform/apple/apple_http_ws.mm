@@ -216,16 +216,19 @@ public:
                                                             encoding:NSUTF8StringEncoding];
             }
             NSURLSessionConfiguration* cfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
-            session_ = [NSURLSession sessionWithConfiguration:cfg delegate:delegate delegateQueue:nil];
-            task_ = [session_ webSocketTaskWithRequest:req];
+            auto conn = std::make_shared<Connection>();
+            conn->session = [NSURLSession sessionWithConfiguration:cfg delegate:delegate delegateQueue:nil];
+            conn->task = [conn->session webSocketTaskWithRequest:req];
+            if (!conn->task) {
+                [conn->session invalidateAndCancel];
+                return LH_ERR_IO;
+            }
             {
                 std::lock_guard<std::mutex> lock(mu_);
-                open_ = true;
-                failed_ = false;
-                while (!inbox_.empty()) inbox_.pop();
+                connection_ = conn;
             }
-            [task_ resume];
-            schedule_recv();
+            [conn->task resume];
+            schedule_recv(conn);
             return LH_OK;
         }
     }
@@ -247,53 +250,72 @@ public:
     }
 
     lh_error_t recv(WsMessage& out, int timeout_ms) override {
-        std::unique_lock<std::mutex> lock(mu_);
+        auto conn = connection();
+        if (!conn) return LH_ERR_IO;
+        std::unique_lock<std::mutex> lock(conn->mu);
         const auto wait = std::chrono::milliseconds(timeout_ms > 0 ? timeout_ms : 100);
-        if (!cv_.wait_for(lock, wait, [this]() { return !inbox_.empty() || !open_ || failed_; })) {
+        if (!conn->cv.wait_for(lock, wait, [&conn]() { return !conn->inbox.empty() || !conn->open; })) {
             return LH_ERR_TIMEOUT;
         }
-        if (!inbox_.empty()) {
-            out = std::move(inbox_.front());
-            inbox_.pop();
+        if (!conn->inbox.empty()) {
+            out = std::move(conn->inbox.front());
+            conn->inbox.pop();
             return LH_OK;
         }
         return LH_ERR_IO;
     }
 
     void close() noexcept override {
-        NSURLSessionWebSocketTask* t = nil;
-        NSURLSession* s = nil;
+        std::shared_ptr<Connection> conn;
         {
             std::lock_guard<std::mutex> lock(mu_);
-            open_ = false;
-            t = task_;
-            s = session_;
-            task_ = nil;
-            session_ = nil;
+            conn = std::move(connection_);
         }
-        cv_.notify_all();
-        if (t != nil) {
-            [t cancelWithCloseCode:NSURLSessionWebSocketCloseCodeNormalClosure reason:nil];
-        }
-        if (s != nil) {
-            [s invalidateAndCancel];
-        }
+        if (!conn) return;
+        conn->mark_closed();
+        [conn->task cancelWithCloseCode:NSURLSessionWebSocketCloseCodeNormalClosure reason:nil];
+        [conn->session invalidateAndCancel];
     }
 
     bool is_open() const noexcept override {
-        std::lock_guard<std::mutex> lock(mu_);
-        return open_ && !failed_;
+        auto conn = connection();
+        return conn && conn->is_open();
     }
 
 private:
-    lh_error_t send_message(NSURLSessionWebSocketMessage* msg) {
-        std::lock_guard<std::mutex> send_lock(send_mu_);
-        NSURLSessionWebSocketTask* t = nil;
-        {
-            std::lock_guard<std::mutex> lock(mu_);
-            if (!open_ || failed_ || task_ == nil) return LH_ERR_IO;
-            t = task_;
+    struct Connection {
+        NSURLSession* session = nil;
+        NSURLSessionWebSocketTask* task = nil;
+        std::mutex send_mu;
+        std::mutex mu;
+        std::condition_variable cv;
+        std::queue<WsMessage> inbox;
+        bool open = true;
+
+        bool is_open() {
+            std::lock_guard<std::mutex> lock(mu);
+            return open;
         }
+
+        void mark_closed() {
+            {
+                std::lock_guard<std::mutex> lock(mu);
+                open = false;
+            }
+            cv.notify_all();
+        }
+    };
+
+    std::shared_ptr<Connection> connection() const noexcept {
+        std::lock_guard<std::mutex> lock(mu_);
+        return connection_;
+    }
+
+    lh_error_t send_message(NSURLSessionWebSocketMessage* msg) {
+        auto conn = connection();
+        if (!conn) return LH_ERR_IO;
+        std::lock_guard<std::mutex> send_lock(conn->send_mu);
+        if (!conn->is_open()) return LH_ERR_IO;
         struct SendState {
             std::mutex mu;
             std::condition_variable cv;
@@ -301,7 +323,7 @@ private:
             lh_error_t rc = LH_OK;
         };
         auto st = std::make_shared<SendState>();
-        [t sendMessage:msg completionHandler:^(NSError* error) {
+        [conn->task sendMessage:msg completionHandler:^(NSError* error) {
             std::lock_guard<std::mutex> lock(st->mu);
             st->rc = (error == nil) ? LH_OK : LH_ERR_IO;
             st->done = true;
@@ -314,21 +336,14 @@ private:
         return st->rc;
     }
 
-    void schedule_recv() {
-        NSURLSessionWebSocketTask* t = nil;
-        {
-            std::lock_guard<std::mutex> lock(mu_);
-            if (!open_ || failed_ || task_ == nil) return;
-            t = task_;
-        }
-        [t receiveMessageWithCompletionHandler:^(NSURLSessionWebSocketMessage* message, NSError* error) {
+    static void schedule_recv(const std::shared_ptr<Connection>& conn) {
+        if (!conn->is_open()) return;
+        std::weak_ptr<Connection> pending = conn;
+        [conn->task receiveMessageWithCompletionHandler:^(NSURLSessionWebSocketMessage* message, NSError* error) {
+            auto current = pending.lock();
+            if (!current) return;
             if (error != nil || message == nil) {
-                {
-                    std::lock_guard<std::mutex> lock(mu_);
-                    failed_ = true;
-                    open_ = false;
-                }
-                cv_.notify_all();
+                current->mark_closed();
                 return;
             }
             WsMessage wm{};
@@ -347,22 +362,17 @@ private:
                 }
             }
             {
-                std::lock_guard<std::mutex> lock(mu_);
-                inbox_.push(std::move(wm));
+                std::lock_guard<std::mutex> lock(current->mu);
+                if (!current->open) return;
+                current->inbox.push(std::move(wm));
             }
-            cv_.notify_all();
-            schedule_recv();
+            current->cv.notify_all();
+            schedule_recv(current);
         }];
     }
 
-    NSURLSession* session_ = nil;
-    NSURLSessionWebSocketTask* task_ = nil;
-    std::mutex send_mu_;
     mutable std::mutex mu_;
-    std::condition_variable cv_;
-    std::queue<WsMessage> inbox_;
-    bool open_ = false;
-    bool failed_ = false;
+    std::shared_ptr<Connection> connection_;
 };
 
 }
