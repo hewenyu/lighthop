@@ -1515,23 +1515,26 @@ struct IpcServer::Impl {
         } else if (method == "input.reset") {
             (void)engine->ensure_control_runtime().reset_input_state();
             reply = make_result_json(id_json, "{\"reset\":true}");
-        } else if (method == "input.key") {
+        } else if (method == "input.key" || method == "input.key_tap") {
+            const bool tap = method == "input.key_tap";
             const auto* hid_v = params ? params->find("hidUsage") : nullptr;
             const auto* pressed_v = params ? params->find("pressed") : nullptr;
             if (!hid_v || !hid_v->is_int() || hid_v->as_int() < 1 || hid_v->as_int() > 65535
-                || !pressed_v || !pressed_v->is_bool()) {
-                reply = make_error_json(id_json, LH_ERR_INVALID_ARG, "hidUsage (1..65535) and pressed required");
+                || (tap ? pressed_v != nullptr : !pressed_v || !pressed_v->is_bool())) {
+                reply = make_error_json(id_json, LH_ERR_INVALID_ARG, "invalid hidUsage or pressed");
             } else {
                 std::uint8_t mod_mask = 0u;
-                if (const auto* m_v = params->find("modifierMask"); m_v && m_v->is_int()) {
-                    if (m_v->as_int() < 0 || m_v->as_int() > 255) {
+                if (const auto* m_v = params->find("modifierMask")) {
+                    if (!m_v->is_int() || m_v->as_int() < 0 || m_v->as_int() > 255) {
                         reply = make_error_json(id_json, LH_ERR_INVALID_ARG, "modifierMask must be 0..255");
                         goto send_reply;
                     }
                     mod_mask = static_cast<std::uint8_t>(m_v->as_int());
                 }
-                const lh_error_t rc = engine->ensure_control_runtime().send_key_event(
-                    static_cast<std::uint16_t>(hid_v->as_int()), pressed_v->as_bool(), mod_mask);
+                const auto hid = static_cast<std::uint16_t>(hid_v->as_int());
+                auto& runtime = engine->ensure_control_runtime();
+                const lh_error_t rc = tap ? runtime.send_key_tap(hid, mod_mask)
+                                          : runtime.send_key_event(hid, pressed_v->as_bool(), mod_mask);
                 if (rc != LH_OK) {
                     reply = make_error_json(id_json, rc, error_message_for_code(rc));
                 } else {

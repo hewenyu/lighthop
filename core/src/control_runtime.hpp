@@ -104,6 +104,7 @@ public:
     lh_error_t start_hosting();
     lh_error_t reset_input_state();
     lh_error_t send_key_event(std::uint16_t hid_usage, bool pressed, std::uint8_t modifier_mask = 0);
+    lh_error_t send_key_tap(std::uint16_t hid_usage, std::uint8_t modifier_mask, bool reset_input = false);
     lh_error_t send_pointer(std::uint32_t action, std::int32_t x, std::int32_t y);
     void set_video_sink(VideoSink::Callback callback);
     lh_error_t send_ctrl_alt_del();
@@ -134,7 +135,8 @@ private:
         std::uint64_t generation,
         std::string session_id,
         std::string profile,
-        bool desktop
+        bool desktop,
+        bool peer_key_tap = false
     );
     void stop_active_session(bool notify_peer, std::string_view expected_id = {});
     void broadcast_event(std::string_view event_name, const std::string& fields_json);
@@ -176,6 +178,7 @@ private:
     mutable std::mutex session_mu_;
     std::atomic<std::uint64_t> session_gen_{0};
     std::shared_ptr<transport::TransportSession> active_transport_;
+    bool peer_key_tap_ = false;
     std::thread pump_thread_;
     SessionMetrics metrics_;
     std::string active_session_id_hex_;

@@ -400,8 +400,7 @@ function App() {
                 onSpecialKey={(_label, key, modifiers) => {
                   const flags = { ctrl: 1, shift: 2, alt: 4, meta: 8 };
                   const mask = modifiers.reduce((m, key) => m | flags[key], 0);
-                  const client = core();
-                  void client?.sendKey(key, true, mask).then(() => client.sendKey(key, false, 0)).catch(() => {});
+                  void core()?.tapKey(key, mask).catch(() => {});
                 }} />
             </If>
           </View>

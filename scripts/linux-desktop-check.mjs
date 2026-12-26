@@ -10,6 +10,20 @@ function command(env, name, args) {
   return result.stdout
 }
 
+async function checkVirtualKeyboard(ctrl, readEvents) {
+  await ctrl.request('input.key_tap', { hidUsage: 6, modifierMask: 2 })
+  await ctrl.request('input.key_tap', { hidUsage: 6 })
+  const expected = ['Press:Shift_L', 'Press:C', 'Release:C', 'Release:Shift_L', 'Press:c', 'Release:c']
+  const keyEvent = /^Key(Press|Release) event,.*\n.*\n.*\(keysym [^,]+, (\w+)\)/gm
+  const deadline = Date.now() + 3000
+  let keys
+  do {
+    await delay(25)
+    keys = Array.from(readEvents().matchAll(keyEvent), ([, action, key]) => action + ':' + key)
+  } while (keys.length < expected.length && Date.now() < deadline)
+  if (keys.join() !== expected.join()) throw new Error('Expected two separate taps Shift+C and c, got ' + keys)
+}
+
 export function startDesktopCheck(hostEnv, children, tempDir) {
   if (!hostEnv.DISPLAY || !hostEnv.XAUTHORITY || !process.env.DISPLAY || hostEnv.DISPLAY === process.env.DISPLAY) {
     throw new Error('Run scripts/verify-linux-desktop.sh with separate virtual displays')
@@ -22,7 +36,7 @@ export function startDesktopCheck(hostEnv, children, tempDir) {
   children.push(events)
   command(hostEnv, 'xdotool', ['search', '--sync', '--name', '^LighthopInputTest$', 'windowfocus'])
   const bitmap = join(tempDir, 'content.xbm')
-  command(hostEnv, 'convert', ['-size', '640x400', '-seed', '101', 'xc:gray', '+noise', 'Random',
+  command(hostEnv, 'convert', ['-limit', 'thread', '1', '-size', '640x400', '-seed', '101', 'xc:gray', '+noise', 'Random',
     '-threshold', '50%', '-fill', 'white', '-draw', 'rectangle 0,0 57,52', '-monochrome', bitmap])
   command(hostEnv, 'xsetroot', ['-fg', '#fff', '-bg', '#21a365', '-bitmap', bitmap])
   return async (ctrl, path) => {
@@ -45,7 +59,9 @@ export function startDesktopCheck(hostEnv, children, tempDir) {
         await delay(100)
         command(process.env, 'xdotool', ['key', 'Escape'])
         await ctrl.waitForEvent(e => e.event === 'session.metrics' && e.active && !e.relativeMouse, 2500, 'Esc to unlock mouse')
-        console.log(`Linux desktop [${path}]: verified H.264 pixels, mouse and keyboard on separate X servers`)
+        log = ''
+        await checkVirtualKeyboard(ctrl, () => log)
+        console.log(`Linux desktop [${path}]: verified H.264 pixels, mouse, keyboard and virtual key taps on separate X servers`)
         return
       }
       await delay(25)

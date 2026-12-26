@@ -28,6 +28,8 @@ X11 被控端采集根窗口并叠加光标，按比例限制在 1600 × 900 以
 
 视频和指针使用端到端加密的内层消息，外层遵循 [Wire v1](../protocol/README.md)。视频请求携带档位和关键帧标志各一字节。视频分片在 `VideoFragmenter` 输出前附加两个大端 16 位宽高值。指针载荷为一个动作字节和两个大端 16 位参数，坐标和按键约定见 [C ABI](include/lighthop_core.h)。主控挂载显示组件时周期请求画面，被控端超过 3 秒未收到请求便停止采集。
 
+被控端在连接应答中声明 `key_tap: true` 时，主控将一次虚拟按键编码为一条 `kInnerKeyTap` 消息，载荷使用按下状态的 `KeyEvent`。被控端在同一次处理中按下按键，再松开按键和修饰键。对端未声明该能力时，主控核心连续发送按下和松开两条 `kInnerKeyEvent`。
+
 ## 内部组件
 
 - `include/lighthop/handle_table.hpp`：线程安全代际句柄表 `HandleTable<T>`；会话槽位存放堆分配 `std::shared_ptr<SessionControl>`，避免扩容悬垂。

@@ -483,6 +483,10 @@ export class SessionBridge {
     });
   }
 
+  tapKey(hidUsage: number, modifierMask = 0): Promise<{ sent: boolean }> {
+    return this.request<{ sent: boolean }>("input.key_tap", { hidUsage, modifierMask });
+  }
+
   sendCtrlAltDel(): Promise<{ sent: boolean }> {
     return this.request<{ sent: boolean }>("input.ctrl_alt_del");
   }

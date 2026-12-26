@@ -29,7 +29,7 @@
 - **外层盲路由线协议（`protocol/`、`internal/wire`）**：固定 32 字节大端 `WireHeaderV1`、1200 字节整帧上限、同端口 STUN 分流及 Go / C++ 共享测试向量（[protocol/README.md](protocol/README.md)）。
 - **C++20 客户端核心（`core/`）**：静态库 `lighthop_core` 与守护进程 `lighthop_ipc_daemon`，覆盖 E2EE 握手/TOFU/重协商、4096-bit 防重放、P2P 打洞与盲中继热迁移、多路复用、反卡键账本、纯文本剪贴板同步、音画同步双档位、Linux、macOS 与 Windows 原生平台适配器与 `LIGHTHOP_CONTROLLER_ONLY` 裁剪（[core/README.md](core/README.md)）。
 - **控制服务端 & 独立中继节点（`cmd/lighthop-server`、`cmd/lighthop-relay`）**：两个双向依赖隔离的 Go 独立入口；`lighthop-server` 提供 SQLite/PostgreSQL 双库持久化、Argon2id 鉴权、设备持钥注册、CAS 在线状态机、信令与无状态签票（[internal/server/README.md](internal/server/README.md)）；`lighthop-relay` 提供公共零放大与私有离线验票双模式盲转发与 WSS 兜底（[internal/relay/README.md](internal/relay/README.md)）。
-- **纯 TSX NSH 控制面与移动端薄宿主（`app/`、`mobile/`）**：基于 [NSH (Native Shell)](https://github.com/longbridge/nsh) 的纯 TSX 界面、桌面 `SessionBridge` / HUD、自适应深浅色界面、移动端触控与虚拟键盘与 iOS/Android 主控专用薄宿主（[app/README.md](app/README.md)、[mobile/README.md](mobile/README.md)），零业务 Rust。
+- **纯 TSX NSH 控制面与移动端薄宿主（`app/`、`mobile/`）**：基于 [NSH (Native Shell)](https://github.com/longbridge/nsh) 的纯 TSX 界面，支持自适应深浅色主题、桌面会话状态、移动端触控和虚拟键盘组合键。iOS 和 Android 使用主控专用薄宿主，零业务 Rust（[app/README.md](app/README.md)、[mobile/README.md](mobile/README.md)）。
 - **工程治理与端到端门禁（`scripts/`）**：文档预算、决策笔记、相对链接、模块隔离/零 Rust/许可证台账门禁，以及桌面 IPC、独立 X11 会话间的画面与输入回归、全链路故障安全 E2E 与移动端符号隔离审计。
 
 ## 开发与部署

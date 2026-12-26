@@ -723,6 +723,7 @@ void ControlRuntime::handle_incoming_offer(const control::SignalEvent& ev) {
     const std::uint16_t primary_port = cands.empty() ? host_t->local_udp_port() : cands.front().port;
     const std::string ans_payload = "{\"udp_ip\":" + ipc_json::escape_string(primary_ip)
         + ",\"udp_port\":" + std::to_string(primary_port)
+        + ",\"key_tap\":true"
         + ",\"candidates\":" + candidates_to_json_array(cands) + "}";
     const std::string accept_msg = "{\"type\":\"signal.accept\",\"session_id\":" + ipc_json::escape_string(ev.session_id)
         + ",\"target_device_id\":" + ipc_json::escape_string(ev.from_device_id)
@@ -744,7 +745,8 @@ bool ControlRuntime::start_session_pump(
     std::uint64_t generation,
     std::string session_id,
     std::string profile,
-    bool desktop
+    bool desktop,
+    bool peer_key_tap
 ) {
     const bool host = role == "host";
     std::thread retired;
@@ -758,6 +760,7 @@ bool ControlRuntime::start_session_pump(
     if (active_transport_ || session_gen_.load() != generation) return false;
     retired = std::move(pump_thread_);
     active_transport_ = session;
+    peer_key_tap_ = peer_key_tap;
     active_session_id_hex_ = session_id;
     metrics_.active = true;
     metrics_.role = std::move(role);
@@ -826,10 +829,13 @@ bool ControlRuntime::start_session_pump(
                     return;
                 }
 #if !defined(LH_CONTROLLER_ONLY) || !LH_CONTROLLER_ONLY
-                if (host && f.inner_type == e2ee::kInnerKeyEvent) {
+                const bool tap = f.inner_type == e2ee::kInnerKeyTap;
+                if (host && (tap || f.inner_type == e2ee::kInnerKeyEvent)) {
                     input::KeyEvent key{};
-                    if (input::decode_key_event(f.payload.data(), f.payload.size(), key)) {
-                        ledger.apply_key(key, timestamp, sink);
+                    if (!input::decode_key_event(f.payload.data(), f.payload.size(), key)) return;
+                    if (tap && !key.pressed) return;
+                    if (ledger.apply_key(key, timestamp, sink) && tap) {
+                        ledger.apply_key({key.hid_usage, false, 0, key.desktop_generation}, timestamp, sink);
                     }
                     return;
                 }
@@ -1119,9 +1125,11 @@ lh_error_t ControlRuntime::connect_device(
         return LH_ERR_HANDSHAKE_FAILED;
     }
 
-    if (!disable_p2p) {
-        const auto ans_doc = ipc_json::parse(ans.payload);
-        if (ans_doc.has_value() && ans_doc->is_object()) {
+    bool peer_key_tap = false;
+    if (const auto ans_doc = ipc_json::parse(ans.payload); ans_doc && ans_doc->is_object()) {
+        const auto* tap = ans_doc->find("key_tap");
+        peer_key_tap = tap && tap->is_bool() && tap->as_bool();
+        if (!disable_p2p) {
             std::string hip;
             std::uint16_t hport = 0;
             if (pick_peer_candidate(*ans_doc, hip, hport)) {
@@ -1159,7 +1167,7 @@ lh_error_t ControlRuntime::connect_device(
         return hrc;
     }
 
-    if (!start_session_pump(ctrl_t, "controller", std::string(target_device_id), generation, sid_hex, prof, desktop)) {
+    if (!start_session_pump(ctrl_t, "controller", std::string(target_device_id), generation, sid_hex, prof, desktop, peer_key_tap)) {
         send_session_bye(*c, sid_hex, target_device_id);
         ctrl_t->close();
         return LH_ERR_INVALID_STATE;
@@ -1302,23 +1310,28 @@ lh_error_t ControlRuntime::send_pointer(std::uint32_t action, std::int32_t x, st
     return session->send_app_data(e2ee::kInnerPointer, body);
 }
 
-lh_error_t ControlRuntime::send_ctrl_alt_del() {
+lh_error_t ControlRuntime::send_key_tap(std::uint16_t hid_usage, std::uint8_t modifier_mask, bool reset_input) {
+    if (hid_usage == 0u) return LH_ERR_INVALID_ARG;
     std::shared_ptr<transport::TransportSession> t;
+    bool peer_key_tap;
     {
         std::lock_guard<std::mutex> lock(session_mu_);
-        t = active_transport_;
+        if (metrics_.role == "controller") t = active_transport_;
+        peer_key_tap = peer_key_tap_;
     }
     if (!t) return LH_ERR_INVALID_STATE;
-    (void)t->send_app_data(e2ee::kInnerInputReset, {});
-    const std::uint8_t mods = static_cast<std::uint8_t>(input::kModLCtrl | input::kModLAlt);
-    const auto down_payload = input::encode_key_event({0x4Cu, true, mods, 1u});
-    lh_error_t rc = t->send_app_data(e2ee::kInnerKeyEvent, down_payload);
-    if (rc == LH_OK) {
-        const auto up_payload = input::encode_key_event({0x4Cu, false, mods, 1u});
-        rc = t->send_app_data(e2ee::kInnerKeyEvent, up_payload);
+    if (reset_input) (void)t->send_app_data(e2ee::kInnerInputReset, {});
+    const auto down = input::encode_key_event({hid_usage, true, modifier_mask, 1u});
+    auto rc = t->send_app_data(peer_key_tap ? e2ee::kInnerKeyTap : e2ee::kInnerKeyEvent, down);
+    if (!peer_key_tap && rc == LH_OK) {
+        rc = t->send_app_data(e2ee::kInnerKeyEvent, input::encode_key_event({hid_usage, false, 0, 1u}));
     }
-    (void)t->send_app_data(e2ee::kInnerInputReset, {});
+    if (reset_input || rc != LH_OK) (void)t->send_app_data(e2ee::kInnerInputReset, {});
     return rc;
+}
+
+lh_error_t ControlRuntime::send_ctrl_alt_del() {
+    return send_key_tap(0x4Cu, input::kModLCtrl | input::kModLAlt, true);
 }
 
 lh_error_t ControlRuntime::disconnect_session() {
