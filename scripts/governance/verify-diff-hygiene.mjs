@@ -18,7 +18,7 @@ import { isAbsolute, join, relative, resolve, sep } from 'node:path'
 
 const VERSION = '1.2.0'
 const DEFAULT_EXCLUDES = ['vendor/**', 'third_party/**', '**/node_modules/**', '**/*.min.*', '**/*.d.ts']
-const SLASH_EXT = /\.(?:[mc]?[jt]sx?|go|rs|java|kt|cc?|cpp|h|hpp|cs|swift)$/iu
+const SLASH_EXT = /\.(?:[mc]?[jt]sx?|go|rs|java|kt|cc?|cpp|h|hpp|mm|cs|swift)$/iu
 const HASH_EXT = /\.(?:py|sh|bash|zsh|rb|ya?ml|toml)$/iu
 const JS_TS_EXT = /\.(?:[mc]?[jt]sx?)$/iu
 const GO_EXT = /\.go$/iu
@@ -32,7 +32,7 @@ const REGEX_PRECEDING_KEYWORDS = new Set([
 const PLACEHOLDER_REASON = /^(?:todo|fixme|tbd|later|hack|temp|fix|wip)\b/iu
 const LINKED_REF = /(?:#\d+\b|[A-Z][A-Z0-9]+-\d+\b|https?:\/\/|\.agents\/notes\/|docs\/postmortem\/)/u
 const OPERATIONAL_WARNING = /\b(?:DO NOT (?:REMOVE|EDIT|MODIFY|TOUCH)|IMPORTANT:|WARNING:|MUST (?:CALL|RUN|STAY)|KEEP IN SYNC)\b/iu
-const COMMENTED_CODE = /^(?:const|let|var|function|return|import|export|if\s*\(|for\s*\(|while\s*\(|def\s+\w+\s*\(|class\s+\w+\s*[:({])\b/u
+const COMMENTED_CODE = /^(?:const\s+\w+\s*=|let\s+\w+\s*=|var\s+\w+\s*=|function\s+\w*\s*\(|return(?:\s*[;({["'`]|\s+[\w.]+\s*[;(])|import\s+(?:[{*"']|\w+\s+from\b|"[^"]+")|export\s+(?:default|const|let|var|function|class|type|interface|\{)|if\s*\(|for\s*\(|while\s*\(|def\s+\w+\s*\(|class\s+\w+\s*[:({])/u
 
 const HELP = `Usage: node verify-diff-hygiene.mjs [--root <dir>] [--exclude <glob>]... [--strict-warnings] [--json]
          (--base <git-ref> | --files <repo-path>... | --snapshot <out-file> | --verify-clean <snapshot-file>)
@@ -321,6 +321,11 @@ function scanSlashFile(text, filePath) {
     }
 
     if (ch === '"' || ch === "'") {
+      if (ch === "'" && /[0-9A-Fa-f_]/u.test(text[i - 1] ?? '') && /[0-9A-Fa-f]/u.test(text[i + 1] ?? '')) {
+        addCodeChar(line, ch)
+        i++
+        continue
+      }
       if (isRust && ch === "'") {
         const after = text.slice(i + 1, i + 32)
         if (/^[A-Za-z_][A-Za-z0-9_]*(?!')/u.test(after) && after[1] !== "'") {
