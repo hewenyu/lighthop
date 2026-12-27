@@ -17,12 +17,13 @@ import (
 )
 
 const (
-	DefaultSendQueueCap   = 128
-	DefaultWriteTimeout   = 5 * time.Second
-	DefaultPingInterval   = 15 * time.Second
-	DefaultPongTimeout    = 45 * time.Second
-	DefaultLastSeenStep   = 30 * time.Second
-	DefaultPendingBusyTTL = 30 * time.Second
+	DefaultSendQueueCap          = 128
+	DefaultWriteTimeout          = 5 * time.Second
+	DefaultPingInterval          = 15 * time.Second
+	DefaultPongTimeout           = 45 * time.Second
+	DefaultLastSeenStep          = 30 * time.Second
+	DefaultPendingBusyTTL        = 30 * time.Second
+	DefaultSessionVerifyInterval = 2 * time.Second
 
 	ErrCodeSelfConnect     = "ERR_SELF_CONNECT"
 	ErrCodeForbidden       = "ERR_FORBIDDEN"
@@ -55,20 +56,22 @@ type SignalMessage struct {
 }
 
 type HubConfig struct {
-	Store          *store.Store
-	Logger         *slog.Logger
-	Clock          func() time.Time
-	WriteTimeout   time.Duration
-	PingInterval   time.Duration
-	PongTimeout    time.Duration
-	LastSeenStep   time.Duration
-	PendingBusyTTL time.Duration
+	Store                 *store.Store
+	Logger                *slog.Logger
+	Clock                 func() time.Time
+	WriteTimeout          time.Duration
+	PingInterval          time.Duration
+	PongTimeout           time.Duration
+	LastSeenStep          time.Duration
+	PendingBusyTTL        time.Duration
+	SessionVerifyInterval time.Duration
 }
 
 type connEntry struct {
 	connID            uint64
 	userID            string
 	familyID          string
+	userAuthVersion   int64
 	deviceID          string
 	canHost           bool
 	identityPubKeyHex string
@@ -82,6 +85,19 @@ type connEntry struct {
 	busyPeerDeviceID string
 	busyUntil        time.Time
 	busyAccepted     bool
+}
+
+type byeNotification struct {
+	peer   *connEntry
+	sessID string
+}
+
+func appendUniqueString(dst []string, seen map[string]struct{}, v string) []string {
+	if _, ok := seen[v]; ok {
+		return dst
+	}
+	seen[v] = struct{}{}
+	return append(dst, v)
 }
 
 func (e *connEntry) enqueue(msg []byte) bool {
@@ -101,21 +117,23 @@ func (e *connEntry) closeConn() {
 }
 
 type Hub struct {
-	store          *store.Store
-	logger         *slog.Logger
-	clock          func() time.Time
-	writeTimeout   time.Duration
-	pingInterval   time.Duration
-	pongTimeout    time.Duration
-	lastSeenStep   time.Duration
-	pendingBusyTTL time.Duration
+	store                 *store.Store
+	logger                *slog.Logger
+	clock                 func() time.Time
+	writeTimeout          time.Duration
+	pingInterval          time.Duration
+	pongTimeout           time.Duration
+	lastSeenStep          time.Duration
+	pendingBusyTTL        time.Duration
+	sessionVerifyInterval time.Duration
 
 	nextConnID atomic.Uint64
+	bgWg       sync.WaitGroup
 
-	mu         sync.RWMutex
-	byDevice   map[string]*connEntry
-	byUser     map[string]map[string]*connEntry
-	closed     bool
+	mu       sync.RWMutex
+	byDevice map[string]*connEntry
+	byUser   map[string]map[string]*connEntry
+	closed   bool
 }
 
 func NewHub(cfg HubConfig) *Hub {
@@ -143,17 +161,22 @@ func NewHub(cfg HubConfig) *Hub {
 	if pendingBusyTTL <= 0 {
 		pendingBusyTTL = DefaultPendingBusyTTL
 	}
+	verifyInterval := cfg.SessionVerifyInterval
+	if verifyInterval <= 0 {
+		verifyInterval = DefaultSessionVerifyInterval
+	}
 	return &Hub{
-		store:          cfg.Store,
-		logger:         cfg.Logger,
-		clock:          clock,
-		writeTimeout:   writeTimeout,
-		pingInterval:   pingInterval,
-		pongTimeout:    pongTimeout,
-		lastSeenStep:   lastSeenStep,
-		pendingBusyTTL: pendingBusyTTL,
-		byDevice:       make(map[string]*connEntry),
-		byUser:         make(map[string]map[string]*connEntry),
+		store:                 cfg.Store,
+		logger:                cfg.Logger,
+		clock:                 clock,
+		writeTimeout:          writeTimeout,
+		pingInterval:          pingInterval,
+		pongTimeout:           pongTimeout,
+		lastSeenStep:          lastSeenStep,
+		pendingBusyTTL:        pendingBusyTTL,
+		sessionVerifyInterval: verifyInterval,
+		byDevice:              make(map[string]*connEntry),
+		byUser:                make(map[string]map[string]*connEntry),
 	}
 }
 
@@ -185,13 +208,14 @@ func (h *Hub) StatusMap(deviceIDs []string) map[string]DeviceStatus {
 	return out
 }
 
-func (h *Hub) Connect(device store.Device, familyID string, conn *ws.Conn) uint64 {
+func (h *Hub) Connect(device store.Device, familyID string, userAuthVersion int64, conn *ws.Conn) uint64 {
 	connID := h.nextConnID.Add(1)
 	now := h.clock()
 	entry := &connEntry{
 		connID:            connID,
 		userID:            device.UserID,
 		familyID:          familyID,
+		userAuthVersion:   userAuthVersion,
 		deviceID:          device.ID,
 		canHost:           device.CanHost,
 		identityPubKeyHex: device.IdentityPubKeyHex,
@@ -204,12 +228,11 @@ func (h *Hub) Connect(device store.Device, familyID string, conn *ws.Conn) uint6
 	var (
 		replaced            *connEntry
 		notifyOnline        []*connEntry
-		replacedByePeers    []struct {
-			peer   *connEntry
-			sessID string
-		}
+		replacedByePeers    []byeNotification
 		replacedClearedHost []string
+		spawnTouch          bool
 	)
+	clearedSeen := make(map[string]struct{})
 
 	h.mu.Lock()
 	if h.closed {
@@ -220,18 +243,18 @@ func (h *Hub) Connect(device store.Device, familyID string, conn *ws.Conn) uint6
 	userSet := h.byUser[device.UserID]
 	if prev := h.byDevice[device.ID]; prev != nil {
 		replaced = prev
+		if prev.busySessionID != "" {
+			replacedClearedHost = appendUniqueString(replacedClearedHost, clearedSeen, device.ID)
+		}
 		if userSet != nil {
 			if prev.busySessionID != "" && prev.busyPeerDeviceID != "" {
 				if peer := userSet[prev.busyPeerDeviceID]; peer != nil && peer != prev {
-					replacedByePeers = append(replacedByePeers, struct {
-						peer   *connEntry
-						sessID string
-					}{peer: peer, sessID: prev.busySessionID})
+					replacedByePeers = append(replacedByePeers, byeNotification{peer: peer, sessID: prev.busySessionID})
 					if peer.busySessionID == prev.busySessionID {
 						peer.busySessionID = ""
 						peer.busyPeerDeviceID = ""
 						peer.busyAccepted = false
-						replacedClearedHost = append(replacedClearedHost, peer.deviceID)
+						replacedClearedHost = appendUniqueString(replacedClearedHost, clearedSeen, peer.deviceID)
 					}
 				}
 			}
@@ -241,11 +264,8 @@ func (h *Hub) Connect(device store.Device, familyID string, conn *ws.Conn) uint6
 					peer.busySessionID = ""
 					peer.busyPeerDeviceID = ""
 					peer.busyAccepted = false
-					replacedByePeers = append(replacedByePeers, struct {
-						peer   *connEntry
-						sessID string
-					}{peer: peer, sessID: sid})
-					replacedClearedHost = append(replacedClearedHost, peer.deviceID)
+					replacedByePeers = append(replacedByePeers, byeNotification{peer: peer, sessID: sid})
+					replacedClearedHost = appendUniqueString(replacedClearedHost, clearedSeen, peer.deviceID)
 				}
 			}
 		}
@@ -260,6 +280,10 @@ func (h *Hub) Connect(device store.Device, familyID string, conn *ws.Conn) uint6
 		for _, peer := range userSet {
 			notifyOnline = append(notifyOnline, peer)
 		}
+	}
+	if h.store != nil {
+		h.bgWg.Add(1)
+		spawnTouch = true
 	}
 	h.mu.Unlock()
 
@@ -280,8 +304,9 @@ func (h *Hub) Connect(device store.Device, familyID string, conn *ws.Conn) uint6
 		h.broadcastPresence(notifyOnline, device.ID, true, false)
 	}
 
-	if h.store != nil {
+	if spawnTouch {
 		go func() {
+			defer h.bgWg.Done()
 			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 			defer cancel()
 			_ = h.store.TouchDeviceLastSeen(ctx, device.ID, now.UnixMilli())
@@ -297,13 +322,14 @@ func (h *Hub) Disconnect(deviceID string, connID uint64) {
 		return
 	}
 	var (
-		removed           *connEntry
-		busyPeer          *connEntry
-		busySessID        string
-		clearedBusyPeerID string
-		userID            string
-		notifyPeers       []*connEntry
+		removed      *connEntry
+		userID       string
+		byePeers     []byeNotification
+		clearedHosts []string
+		notifyPeers  []*connEntry
 	)
+	clearedSeen := make(map[string]struct{})
+	byeSeen := make(map[string]struct{})
 
 	h.mu.Lock()
 	cur := h.byDevice[deviceID]
@@ -320,28 +346,31 @@ func (h *Hub) Disconnect(deviceID string, connID uint64) {
 		}
 		if cur.busySessionID != "" && cur.busyPeerDeviceID != "" {
 			if peer := userSet[cur.busyPeerDeviceID]; peer != nil {
-				busyPeer = peer
-				busySessID = cur.busySessionID
-				if peer.busySessionID == busySessID {
+				key := peer.deviceID + "\x00" + cur.busySessionID
+				if _, ok := byeSeen[key]; !ok {
+					byeSeen[key] = struct{}{}
+					byePeers = append(byePeers, byeNotification{peer: peer, sessID: cur.busySessionID})
+				}
+				if peer.busySessionID == cur.busySessionID {
 					peer.busySessionID = ""
 					peer.busyPeerDeviceID = ""
 					peer.busyAccepted = false
-					clearedBusyPeerID = peer.deviceID
+					clearedHosts = appendUniqueString(clearedHosts, clearedSeen, peer.deviceID)
 				}
 			}
 		}
 		for _, peer := range userSet {
 			if peer.busySessionID != "" && peer.busyPeerDeviceID == deviceID {
-				if busySessID == "" {
-					busySessID = peer.busySessionID
-				}
+				sid := peer.busySessionID
 				peer.busySessionID = ""
 				peer.busyPeerDeviceID = ""
 				peer.busyAccepted = false
-				clearedBusyPeerID = peer.deviceID
-				if busyPeer == nil {
-					busyPeer = peer
+				key := peer.deviceID + "\x00" + sid
+				if _, ok := byeSeen[key]; !ok {
+					byeSeen[key] = struct{}{}
+					byePeers = append(byePeers, byeNotification{peer: peer, sessID: sid})
 				}
+				clearedHosts = appendUniqueString(clearedHosts, clearedSeen, peer.deviceID)
 			}
 			notifyPeers = append(notifyPeers, peer)
 		}
@@ -352,24 +381,24 @@ func (h *Hub) Disconnect(deviceID string, connID uint64) {
 	h.mu.Unlock()
 
 	removed.closeConn()
-	if busyPeer != nil && busySessID != "" {
-		h.sendJSON(busyPeer, SignalMessage{
+	for _, bp := range byePeers {
+		h.sendJSON(bp.peer, SignalMessage{
 			Type:         "signal.bye",
-			SessionID:    busySessID,
+			SessionID:    bp.sessID,
 			FromDeviceID: deviceID,
 			Reason:       "peer_disconnected",
 		})
 	}
-	if clearedBusyPeerID != "" {
-		h.broadcastBusyUpdate(userID, clearedBusyPeerID, false)
+	for _, hostID := range clearedHosts {
+		h.broadcastBusyUpdate(userID, hostID, false)
 	}
 	if len(notifyPeers) > 0 {
 		h.broadcastPresence(notifyPeers, deviceID, false, false)
 	}
 }
 
-func (h *Hub) ServeConn(ctx context.Context, device store.Device, familyID string, conn *ws.Conn) {
-	connID := h.Connect(device, familyID, conn)
+func (h *Hub) ServeConn(ctx context.Context, device store.Device, sess store.AuthSession, conn *ws.Conn) {
+	connID := h.Connect(device, sess.FamilyID, sess.UserAuthVersion, conn)
 	if connID == 0 {
 		return
 	}
@@ -424,19 +453,37 @@ func (h *Hub) writeLoop(entry *connEntry) {
 	ticker := time.NewTicker(h.pingInterval)
 	defer ticker.Stop()
 
+	var verifyCh <-chan time.Time
+	var verifyTicker *time.Ticker
+	if h.store != nil {
+		verifyTicker = time.NewTicker(h.sessionVerifyInterval)
+		defer verifyTicker.Stop()
+		verifyCh = verifyTicker.C
+	}
+
 	for {
 		select {
 		case <-entry.done:
 			return
 		case msg := <-entry.sendCh:
-			_ = entry.conn.SetWriteDeadline(time.Now().Add(h.writeTimeout))
-			if err := entry.conn.WriteMessage(ws.OpcodeText, msg); err != nil {
+			if err := entry.conn.WriteMessageTimeout(ws.OpcodeText, msg, h.writeTimeout); err != nil {
 				entry.closeConn()
 				return
 			}
 		case <-ticker.C:
-			_ = entry.conn.SetWriteDeadline(time.Now().Add(h.writeTimeout))
-			if err := entry.conn.WriteMessage(ws.OpcodePing, nil); err != nil {
+			if err := entry.conn.WriteMessageTimeout(ws.OpcodePing, nil, h.writeTimeout); err != nil {
+				entry.closeConn()
+				return
+			}
+		case <-verifyCh:
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			active, err := h.store.IsPresenceSessionActive(
+				ctx, entry.userID, entry.familyID, entry.deviceID, entry.userAuthVersion, h.clock().UnixMilli(),
+			)
+			cancel()
+			if err == nil && !active {
+				raw, _ := json.Marshal(SignalMessage{Type: "session.terminated", Reason: "revoked"})
+				_ = entry.conn.WriteMessageTimeout(ws.OpcodeText, raw, time.Second)
 				entry.closeConn()
 				return
 			}
@@ -450,14 +497,16 @@ func (h *Hub) maybeTouchLastSeen(entry *connEntry) {
 	}
 	now := h.clock()
 	h.mu.Lock()
-	if now.Sub(entry.lastSeenAt) < h.lastSeenStep {
+	if h.closed || now.Sub(entry.lastSeenAt) < h.lastSeenStep {
 		h.mu.Unlock()
 		return
 	}
 	entry.lastSeenAt = now
+	h.bgWg.Add(1)
 	h.mu.Unlock()
 
 	go func() {
+		defer h.bgWg.Done()
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
 		_ = h.store.TouchDeviceLastSeen(ctx, entry.deviceID, now.UnixMilli())
@@ -545,10 +594,14 @@ func (h *Hub) authorizeAndRouteSignal(sender *connEntry, msg SignalMessage) (*co
 		if !target.canHost {
 			return nil, nil, ErrCodeUnsupportedRole, "target device cannot act as host"
 		}
-		if target.busySessionID != "" && target.busySessionID != msg.SessionID {
-			if target.busyAccepted || now.Before(target.busyUntil) {
+		if target.busySessionID != "" && (target.busyAccepted || now.Before(target.busyUntil)) {
+			if target.busySessionID != msg.SessionID || target.busyPeerDeviceID != sender.deviceID {
 				return nil, nil, ErrCodeHostBusy, "target host is already in a session"
 			}
+		}
+		if target.busySessionID == msg.SessionID && target.busyPeerDeviceID == sender.deviceID && target.busyAccepted {
+			// Keep already-accepted host sessions pinned instead of downgrading to a pending TTL.
+			break
 		}
 		target.busySessionID = msg.SessionID
 		target.busyPeerDeviceID = sender.deviceID
@@ -589,6 +642,9 @@ func (h *Hub) OnRevocation(_ context.Context, event auth.RevocationEvent) {
 	case auth.RevocationTypeUser:
 		userSet := h.byUser[event.UserID]
 		for _, entry := range userSet {
+			if event.AuthVersion > 0 && entry.userAuthVersion >= event.AuthVersion {
+				continue
+			}
 			victims = append(victims, entry)
 		}
 	case auth.RevocationTypeFamily:
@@ -619,8 +675,7 @@ func (h *Hub) terminateEntries(victims []*connEntry, reason string) {
 	}
 	raw, _ := json.Marshal(SignalMessage{Type: "session.terminated", Reason: reason})
 	for _, entry := range victims {
-		_ = entry.conn.SetWriteDeadline(time.Now().Add(time.Second))
-		_ = entry.conn.WriteMessage(ws.OpcodeText, raw)
+		_ = entry.conn.WriteMessageTimeout(ws.OpcodeText, raw, time.Second)
 		entry.closeConn()
 		h.Disconnect(entry.deviceID, entry.connID)
 	}
@@ -640,6 +695,7 @@ func (h *Hub) Close() {
 	for _, entry := range all {
 		entry.closeConn()
 	}
+	h.bgWg.Wait()
 }
 
 func (h *Hub) sendJSON(entry *connEntry, msg SignalMessage) {

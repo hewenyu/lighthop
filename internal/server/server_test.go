@@ -153,24 +153,33 @@ func TestEphemeralListenPortValidatesConsistently(t *testing.T) {
 	}
 }
 
-func TestValidateLoopbackAdminAddr(t *testing.T) {
-	if got, err := validateLoopbackAdminAddr("127.0.0.1:12345"); err != nil || got != "127.0.0.1:12345" {
-		t.Fatalf("validateLoopbackAdminAddr valid = (%q, %v)", got, err)
+func TestPrivateRelayRequiresTicketSigningSeed(t *testing.T) {
+	path := writeConfig(t, `{
+		"listen_addr": "127.0.0.1:0",
+		"relays": [{"id": "r1", "name": "Priv", "mode": "private", "enabled": true}]
+	}`)
+	code, _, stderr := run(t, "--config", path, "--validate-config")
+	if code != 1 || !strings.Contains(stderr, "ticket_signing_seed_hex") {
+		t.Fatalf("expected missing seed rejection, exit=%d stderr=%q", code, stderr)
 	}
-	invalid := []string{
-		"",
-		"127.0.0.1:0",
-		"127.0.0.1:70000",
-		"0.0.0.0:8080",
-		"localhost:8080",
-		"[::1]:8080",
-		"169.254.169.254:80",
-		"evil.example:443",
-		"127.0.0.1:80/extra",
+
+	seed := strings.Repeat("11", 32)
+	okPath := writeConfig(t, `{
+		"listen_addr": "127.0.0.1:0",
+		"ticket_signing_seed_hex": "`+seed+`",
+		"relays": [{"id": "r1", "name": "Priv", "mode": "private", "enabled": true}]
+	}`)
+	code, pubOut, stderr := run(t, "ticket-pubkey", "--config", okPath)
+	if code != 0 {
+		t.Fatalf("ticket-pubkey exit=%d stderr=%q", code, stderr)
 	}
-	for _, addr := range invalid {
-		if _, err := validateLoopbackAdminAddr(addr); err == nil {
-			t.Fatalf("expected %q to be rejected", addr)
-		}
+	pub := strings.TrimSpace(pubOut)
+	if len(pub) != 64 {
+		t.Fatalf("ticket-pubkey output len=%d, got %q", len(pub), pub)
+	}
+
+	code, _, stderr = run(t, "ticket-pubkey", "--config", path)
+	if code != 1 || !strings.Contains(stderr, "ticket_signing_seed_hex") {
+		t.Fatalf("ticket-pubkey without seed exit=%d stderr=%q", code, stderr)
 	}
 }

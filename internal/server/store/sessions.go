@@ -354,3 +354,55 @@ func (s *Store) RotateRefreshToken(
 		AuthVersion: user.AuthVersion,
 	}, nil
 }
+
+func (s *Store) PruneExpiredSessions(ctx context.Context, cutoffMs int64) (int64, error) {
+	res, err := s.db.ExecContext(ctx,
+		`DELETE FROM auth_sessions
+		WHERE refresh_expires_at_ms <= $1
+		   OR (revoked_at_ms IS NOT NULL AND revoked_at_ms <= $1)`,
+		cutoffMs,
+	)
+	if err != nil {
+		return 0, MapError(err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return 0, MapError(err)
+	}
+	return n, nil
+}
+
+func (s *Store) IsPresenceSessionActive(
+	ctx context.Context,
+	userID string,
+	familyID string,
+	deviceID string,
+	expectedAuthVersion int64,
+	nowMs int64,
+) (bool, error) {
+	const q = `SELECT 1
+		FROM auth_sessions s
+		JOIN users u ON u.id = s.user_id
+		JOIN devices d ON d.user_id = u.id
+		WHERE s.user_id = $1
+		  AND s.family_id = $2
+		  AND s.rotated_at_ms IS NULL
+		  AND s.revoked_at_ms IS NULL
+		  AND s.refresh_expires_at_ms > $3
+		  AND u.disabled_at_ms IS NULL
+		  AND u.auth_version = $4
+		  AND s.user_auth_version = u.auth_version
+		  AND d.id = $5
+		  AND d.revoked_at_ms IS NULL
+		LIMIT 1`
+	var one int
+	err := s.db.QueryRowContext(ctx, q, userID, familyID, nowMs, expectedAuthVersion, deviceID).Scan(&one)
+	if err != nil {
+		mapped := MapError(err)
+		if errors.Is(mapped, ErrNotFound) {
+			return false, nil
+		}
+		return false, mapped
+	}
+	return true, nil
+}

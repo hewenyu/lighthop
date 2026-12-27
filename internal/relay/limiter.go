@@ -59,7 +59,18 @@ func (tb *TokenBucket) AllowN(now time.Time, n int) bool {
 	return true
 }
 
-const ipLimiterShards = 16
+const (
+	ipLimiterShards           = 16
+	ipLimiterActiveEvictGuard = 10 * time.Second
+)
+
+func normalizeAddrKey(addr netip.Addr) netip.Addr {
+	addr = addr.Unmap()
+	if addr.Is6() {
+		return netip.PrefixFrom(addr, 64).Masked().Addr()
+	}
+	return addr
+}
 
 type ipBucketEntry struct {
 	tokens     float64
@@ -67,8 +78,10 @@ type ipBucketEntry struct {
 }
 
 type ipLimiterShard struct {
-	mu      sync.Mutex
-	entries map[netip.Addr]*ipBucketEntry
+	mu             sync.Mutex
+	entries        map[netip.Addr]*ipBucketEntry
+	overflow       ipBucketEntry
+	overflowActive bool
 }
 
 type IPLimiter struct {
@@ -93,8 +106,24 @@ func NewIPLimiter(ratePerSec float64, burst float64, maxTotal int) *IPLimiter {
 	return l
 }
 
+func (l *IPLimiter) consumeEntry(e *ipBucketEntry, now time.Time) bool {
+	if now.After(e.lastRefill) {
+		elapsed := now.Sub(e.lastRefill).Seconds()
+		e.tokens += elapsed * l.rate
+		if e.tokens > l.burst {
+			e.tokens = l.burst
+		}
+		e.lastRefill = now
+	}
+	if e.tokens < 1 {
+		return false
+	}
+	e.tokens -= 1
+	return true
+}
+
 func (l *IPLimiter) Allow(addr netip.Addr, now time.Time) bool {
-	addr = addr.Unmap()
+	addr = normalizeAddrKey(addr)
 	h := fnv.New32a()
 	b := addr.As16()
 	_, _ = h.Write(b[:])
@@ -116,6 +145,17 @@ func (l *IPLimiter) Allow(addr netip.Addr, now time.Time) bool {
 					first = false
 				}
 			}
+			// Guard against eviction-reset attacks: if all entries are still active, spill into a shared shard bucket.
+			if !first && now.Sub(oldestTime) < ipLimiterActiveEvictGuard {
+				if !sh.overflowActive {
+					sh.overflow = ipBucketEntry{
+						tokens:     l.burst,
+						lastRefill: now,
+					}
+					sh.overflowActive = true
+				}
+				return l.consumeEntry(&sh.overflow, now)
+			}
 			if !first {
 				delete(sh.entries, oldestKey)
 			}
@@ -127,17 +167,5 @@ func (l *IPLimiter) Allow(addr netip.Addr, now time.Time) bool {
 		return true
 	}
 
-	if now.After(e.lastRefill) {
-		elapsed := now.Sub(e.lastRefill).Seconds()
-		e.tokens += elapsed * l.rate
-		if e.tokens > l.burst {
-			e.tokens = l.burst
-		}
-		e.lastRefill = now
-	}
-	if e.tokens < 1 {
-		return false
-	}
-	e.tokens -= 1
-	return true
+	return l.consumeEntry(e, now)
 }

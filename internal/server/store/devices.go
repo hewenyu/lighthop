@@ -129,7 +129,7 @@ func (s *Store) RegisterDevice(ctx context.Context, reg DeviceRegistration) (Dev
 		return created, true, nil
 	}
 
-	if existing.UserID != reg.UserID || existing.Revoked() || existing.Platform != reg.Platform {
+	if existing.UserID != reg.UserID || existing.Platform != reg.Platform {
 		return Device{}, false, ErrDeviceKeyConflict
 	}
 	if subtle.ConstantTimeCompare([]byte(existing.IdentityPubKeyHex), []byte(pubHex)) != 1 {
@@ -137,7 +137,7 @@ func (s *Store) RegisterDevice(ctx context.Context, reg DeviceRegistration) (Dev
 	}
 
 	const updateSQL = `UPDATE devices
-		SET name = $1, can_host = $2, last_seen_at_ms = $3
+		SET name = $1, can_host = $2, last_seen_at_ms = $3, revoked_at_ms = NULL
 		WHERE id = $4
 		RETURNING id, user_id, name, platform, can_host, identity_pubkey_hex, created_at_ms, last_seen_at_ms, revoked_at_ms`
 	updated, err := scanDevice(tx.QueryRowContext(ctx, updateSQL,
@@ -149,7 +149,7 @@ func (s *Store) RegisterDevice(ctx context.Context, reg DeviceRegistration) (Dev
 	if err := tx.Commit(); err != nil {
 		return Device{}, false, MapError(err)
 	}
-	return updated, false, nil
+	return updated, existing.Revoked(), nil
 }
 
 func (s *Store) GetDevice(ctx context.Context, deviceID string) (Device, error) {

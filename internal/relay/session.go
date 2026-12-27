@@ -54,14 +54,16 @@ func (u *udpEndpoint) sameAs(other relayEndpoint) bool {
 }
 
 type relaySlot struct {
-	bound    bool
-	secret   [16]byte
-	endpoint relayEndpoint
-	ownerKey string
+	bound        bool
+	secret       [16]byte
+	endpoint     relayEndpoint
+	ownerKey     string
+	ownerCharged bool
 }
 
 type sessionState struct {
 	tag          [16]byte
+	mode         byte
 	controller   relaySlot
 	host         relaySlot
 	createdAt    time.Time
@@ -123,8 +125,39 @@ func (st *sessionTable) count() int {
 	return len(st.sessions)
 }
 
+func (st *sessionTable) decOwnerCountLocked(key string) {
+	if key == "" {
+		return
+	}
+	if st.ownerCounts[key] <= 1 {
+		delete(st.ownerCounts, key)
+	} else {
+		st.ownerCounts[key]--
+	}
+}
+
+func (st *sessionTable) matchesBoundSlot(tag [16]byte, mode, role byte, secret [16]byte) (string, int64, bool) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	s := st.sessions[tag]
+	if s == nil || s.mode != mode {
+		return "", 0, false
+	}
+	var slot *relaySlot
+	if role == RoleController {
+		slot = &s.controller
+	} else {
+		slot = &s.host
+	}
+	if !slot.bound || subtle.ConstantTimeCompare(slot.secret[:], secret[:]) != 1 {
+		return "", 0, false
+	}
+	return slot.ownerKey, s.maxBps, true
+}
+
 func (st *sessionTable) bind(
 	tag [16]byte,
+	mode byte,
 	role byte,
 	secret [16]byte,
 	ep relayEndpoint,
@@ -149,6 +182,7 @@ func (st *sessionTable) bind(
 		}
 		s = &sessionState{
 			tag:          tag,
+			mode:         mode,
 			createdAt:    now,
 			lastActiveAt: now,
 			ownerKey:     ownerKey,
@@ -157,6 +191,12 @@ func (st *sessionTable) bind(
 		}
 		st.sessions[tag] = s
 		st.ownerCounts[ownerKey]++
+	} else if s.mode != mode {
+		return AckModeDisabled
+	}
+
+	if mode == BindModePrivate && subtle.ConstantTimeCompare([]byte(s.ownerKey), []byte(ownerKey)) != 1 {
+		return AckRoleTaken
 	}
 
 	var slot *relaySlot
@@ -170,10 +210,20 @@ func (st *sessionTable) bind(
 		return AckRoleTaken
 	}
 
+	if !slot.bound {
+		if mode == BindModePublic && ownerKey != s.ownerKey {
+			if st.maxSessionsPerOwner > 0 && st.ownerCounts[ownerKey] >= st.maxSessionsPerOwner {
+				return AckQuotaExceeded
+			}
+			st.ownerCounts[ownerKey]++
+			slot.ownerCharged = true
+		}
+		slot.ownerKey = ownerKey
+	}
+
 	slot.bound = true
 	slot.secret = secret
 	slot.endpoint = ep
-	slot.ownerKey = ownerKey
 	s.lastActiveAt = now
 	if s.controller.bound && s.host.bound {
 		s.established = true
@@ -228,10 +278,12 @@ func (st *sessionTable) reap(now time.Time) int {
 		}
 		if expired {
 			delete(st.sessions, tag)
-			if st.ownerCounts[s.ownerKey] <= 1 {
-				delete(st.ownerCounts, s.ownerKey)
-			} else {
-				st.ownerCounts[s.ownerKey]--
+			st.decOwnerCountLocked(s.ownerKey)
+			if s.controller.ownerCharged {
+				st.decOwnerCountLocked(s.controller.ownerKey)
+			}
+			if s.host.ownerCharged {
+				st.decOwnerCountLocked(s.host.ownerKey)
 			}
 			removed++
 		}

@@ -105,7 +105,6 @@ func (e *wssEndpoint) sendFrame(raw []byte) bool {
 
 	select {
 	case e.queue <- cp:
-		e.drops.Store(0)
 		return true
 	default:
 		// Drop oldest queued frame to bound memory and keep latency flat on slow readers.
@@ -119,9 +118,8 @@ func (e *wssEndpoint) sendFrame(raw []byte) bool {
 		}
 		if e.drops.Add(1) >= wssMaxConsecutiveDrops {
 			e.close()
-			return false
 		}
-		return true
+		return false
 	}
 }
 
@@ -146,11 +144,12 @@ func (e *wssEndpoint) writeLoop() {
 		case <-e.done:
 			return
 		case msg := <-e.queue:
-			_ = e.conn.SetWriteDeadline(time.Now().Add(wssWriteTimeout))
-			if err := e.conn.WriteMessage(ws.OpcodeBinary, msg); err != nil {
+			if err := e.conn.WriteMessageTimeout(ws.OpcodeBinary, msg, wssWriteTimeout); err != nil {
 				return
 			}
-			_ = e.conn.SetWriteDeadline(time.Time{})
+			if len(e.queue) == 0 {
+				e.drops.Store(0)
+			}
 		}
 	}
 }
@@ -268,7 +267,7 @@ func NewRelayServer(cfg Config, opts ...ServerOption) (*RelayServer, error) {
 		ticketPub:     ticketPub,
 		sessions:      newSessionTable(maxSess, maxPerOwner, halfOpen, idle, cfg.SessionMaxBps),
 		globalLimiter: NewTokenBucket(cfg.GlobalMaxBps/8, 0, clock()),
-		stunLimiter:   NewIPLimiter(20, 40, 4096),
+		stunLimiter:   NewIPLimiter(20, 40, 32768),
 		udpConn:       uc,
 		httpLn:        httpLn,
 		wssConns:      make(map[*wssEndpoint]struct{}),
@@ -281,6 +280,7 @@ func NewRelayServer(cfg Config, opts ...ServerOption) (*RelayServer, error) {
 	s.httpServer = &http.Server{
 		Handler:           mux,
 		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       60 * time.Second,
 	}
 
 	s.wg.Add(2)
@@ -435,6 +435,9 @@ func (s *RelayServer) handleHealthz(w http.ResponseWriter, _ *http.Request) {
 func (s *RelayServer) handleWSS(w http.ResponseWriter, r *http.Request) {
 	conn, err := ws.Upgrade(w, r, ws.UpgradeOptions{
 		MaxMessageBytes: wire.MaxFrameBytes,
+		CheckOrigin: func(req *http.Request) bool {
+			return req.Header.Get("Origin") == ""
+		},
 	})
 	if err != nil {
 		return
@@ -588,48 +591,54 @@ func (s *RelayServer) handleBindProof(ep relayEndpoint, hdr wire.Header, payload
 		}
 	}
 
-	ownerKey := "ip:" + ep.udpAddr().Addr().Unmap().String()
+	ownerKey := "ip:" + normalizeAddrKey(ep.udpAddr().Addr()).String()
 	var ticketMaxBps int64
 
 	if mode == BindModePrivate {
-		if len(payload) < BindProofPrivateMin {
-			s.droppedBadTicket.Add(1)
-			s.sendBindAck(ep, hdr.SessionTag, AckBadTicket, role)
-			return
+		// Permit NAT port/WSS rebind on an already-bound slot using its 128-bit slot_secret even after the initial ticket expires.
+		if existingOwner, existingBps, ok := s.sessions.matchesBoundSlot(hdr.SessionTag, mode, role, secret); ok {
+			ownerKey = existingOwner
+			ticketMaxBps = existingBps
+		} else {
+			if len(payload) < BindProofPrivateMin {
+				s.droppedBadTicket.Add(1)
+				s.sendBindAck(ep, hdr.SessionTag, AckBadTicket, role)
+				return
+			}
+			tLen := int(binary.BigEndian.Uint16(payload[70:72]))
+			if tLen == 0 || 72+tLen != len(payload) {
+				s.droppedBadTicket.Add(1)
+				s.sendBindAck(ep, hdr.SessionTag, AckBadTicket, role)
+				return
+			}
+			tok := string(payload[72:])
+			claims, err := ticket.Verify(s.ticketPub, tok, s.cfg.RelayID, now)
+			if err != nil {
+				s.droppedBadTicket.Add(1)
+				s.sendBindAck(ep, hdr.SessionTag, AckBadTicket, role)
+				return
+			}
+			sessID, err := ticket.ParseSessionIDHex(claims.SessionIDHex)
+			if err != nil || sessID != hdr.SessionTag {
+				s.droppedBadTicket.Add(1)
+				s.sendBindAck(ep, hdr.SessionTag, AckBadTicket, role)
+				return
+			}
+			wantRole := ticket.RoleController
+			if role == RoleHost {
+				wantRole = ticket.RoleHost
+			}
+			if claims.Role != wantRole {
+				s.droppedBadTicket.Add(1)
+				s.sendBindAck(ep, hdr.SessionTag, AckBadTicket, role)
+				return
+			}
+			ownerKey = "user:" + claims.UserHash
+			ticketMaxBps = claims.MaxBps
 		}
-		tLen := int(binary.BigEndian.Uint16(payload[70:72]))
-		if tLen == 0 || 72+tLen != len(payload) {
-			s.droppedBadTicket.Add(1)
-			s.sendBindAck(ep, hdr.SessionTag, AckBadTicket, role)
-			return
-		}
-		tok := string(payload[72:])
-		claims, err := ticket.Verify(s.ticketPub, tok, s.cfg.RelayID, now)
-		if err != nil {
-			s.droppedBadTicket.Add(1)
-			s.sendBindAck(ep, hdr.SessionTag, AckBadTicket, role)
-			return
-		}
-		sessID, err := ticket.ParseSessionIDHex(claims.SessionIDHex)
-		if err != nil || sessID != hdr.SessionTag {
-			s.droppedBadTicket.Add(1)
-			s.sendBindAck(ep, hdr.SessionTag, AckBadTicket, role)
-			return
-		}
-		wantRole := ticket.RoleController
-		if role == RoleHost {
-			wantRole = ticket.RoleHost
-		}
-		if claims.Role != wantRole {
-			s.droppedBadTicket.Add(1)
-			s.sendBindAck(ep, hdr.SessionTag, AckBadTicket, role)
-			return
-		}
-		ownerKey = "user:" + claims.UserHash
-		ticketMaxBps = claims.MaxBps
 	}
 
-	status := s.sessions.bind(hdr.SessionTag, role, secret, ep, ownerKey, ticketMaxBps, now)
+	status := s.sessions.bind(hdr.SessionTag, mode, role, secret, ep, ownerKey, ticketMaxBps, now)
 	s.sendBindAck(ep, hdr.SessionTag, status, role)
 }
 
@@ -647,8 +656,13 @@ func (s *RelayServer) handleForward(ep relayEndpoint, hdr wire.Header, raw []byt
 		s.droppedRateLimit.Add(1)
 		return
 	}
-	if dst != nil && dst.sendFrame(raw) {
+	if dst == nil {
+		return
+	}
+	if dst.sendFrame(raw) {
 		s.forwardedFrames.Add(1)
 		s.forwardedBusinessBytes.Add(uint64(len(raw)))
+	} else {
+		s.droppedRateLimit.Add(1)
 	}
 }

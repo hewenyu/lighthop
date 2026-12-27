@@ -141,13 +141,29 @@ func loadConfig(path string) (Config, error) {
 	if len(trimmed) == 0 || trimmed[0] != '{' {
 		return Config{}, fmt.Errorf("parse config %s: top-level JSON value must be an object", path)
 	}
+	type rawConfig struct {
+		Config
+		PublicMode  *bool `json:"public_mode"`
+		PrivateMode *bool `json:"private_mode"`
+	}
+	raw := rawConfig{Config: config}
 	decoder := json.NewDecoder(bytes.NewReader(trimmed))
 	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&config); err != nil {
+	if err := decoder.Decode(&raw); err != nil {
 		return Config{}, fmt.Errorf("parse config %s: %w", path, err)
 	}
 	if err := decoder.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
 		return Config{}, fmt.Errorf("parse config %s: trailing data after JSON object", path)
+	}
+	config = raw.Config
+	if raw.PrivateMode != nil {
+		config.PrivateMode = *raw.PrivateMode
+	}
+	if raw.PublicMode != nil {
+		config.PublicMode = *raw.PublicMode
+	} else if config.PrivateMode {
+		// Fail closed when operators enable private_mode without explicitly opting into public_mode.
+		config.PublicMode = false
 	}
 	return config, nil
 }
@@ -181,7 +197,8 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 		fmt.Fprintf(stderr, "lighthop-relay: %v\n", err)
 		return 1
 	}
-	fmt.Fprintf(stdout, "relay listening udp=%s wss=%s\n", srv.UDPAddr(), srv.WSSAddr())
+	fmt.Fprintf(stdout, "relay listening udp=%s wss=%s public_mode=%t private_mode=%t\n",
+		srv.UDPAddr(), srv.WSSAddr(), cfg.PublicMode, cfg.PrivateMode)
 	if err := srv.Serve(ctx); err != nil {
 		fmt.Fprintf(stderr, "lighthop-relay: %v\n", err)
 		return 1
