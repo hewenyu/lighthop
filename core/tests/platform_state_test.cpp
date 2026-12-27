@@ -68,21 +68,7 @@ int main() {
         CHECK(!platform::is_concealed_clipboard_type("public.utf8-plain-text"));
     }
 
-    // 4. Unattended token-authenticated framing.
-    {
-        std::array<std::uint8_t, 32> token{};
-        token.fill(0x42u);
-        std::vector<std::uint8_t> frame;
-        CHECK(platform::build_unattended_auth_frame(token, "PING", frame));
-        std::string cmd;
-        CHECK(platform::verify_unattended_auth_frame(frame, token, cmd) && cmd == "PING");
-
-        std::array<std::uint8_t, 32> wrong = token;
-        wrong[0] ^= 0x01u;
-        CHECK(!platform::verify_unattended_auth_frame(frame, wrong, cmd));
-    }
-
-    // 5. Role support check.
+    // 4. Role support check.
     {
         CHECK(platform::check_role_supported(LH_ROLE_CONTROLLER) == LH_OK);
         CHECK(platform::check_role_supported(99u) == LH_ERR_INVALID_ARG);

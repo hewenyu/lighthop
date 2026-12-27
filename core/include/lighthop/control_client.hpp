@@ -110,6 +110,7 @@ public:
 
     void set_on_signal(std::function<void(const SignalEvent&)> cb);
     void set_on_revoked(std::function<void(const std::string& reason)> cb);
+    void set_on_reconnected(std::function<void()> cb);
 
     std::string server_url() const;
     std::string current_user_id() const;
@@ -118,6 +119,7 @@ public:
     bool ws_connected() const noexcept { return ws_connected_.load(std::memory_order_acquire); }
 
 private:
+    lh_error_t refresh_tokens_dedup(std::string_view failed_access_token);
     lh_error_t auth_json_request(
         std::string_view method,
         std::string_view path,
@@ -134,11 +136,13 @@ private:
     std::unique_ptr<net::IWsClient> ws_;
 
     mutable std::mutex mu_;
+    std::mutex refresh_mu_;
     std::string server_url_;
     net::TlsOptions tls_;
     AuthState auth_;
     std::function<void(const SignalEvent&)> on_signal_;
     std::function<void(const std::string&)> on_revoked_;
+    std::function<void()> on_reconnected_;
 
     std::mutex ws_send_mu_;
     std::atomic<bool> ws_stop_{false};

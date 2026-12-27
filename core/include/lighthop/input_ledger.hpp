@@ -74,7 +74,7 @@ public:
     bool apply_key(const KeyEvent& ev, std::uint64_t now_us, IInputSink& sink);
     bool apply_mouse_button(const MouseButtonEvent& ev, std::uint64_t now_us, IInputSink& sink);
     void heartbeat(std::uint64_t now_us) noexcept;
-    void confirm_held(const std::vector<std::uint8_t>& state, std::uint64_t now_us);
+    void confirm_held(const std::vector<std::uint8_t>& state, std::uint64_t now_us, IInputSink& sink);
     void check_timeout(std::uint64_t now_us, IInputSink& sink);
     void on_input_reset(IInputSink& sink);
     void on_disconnect(IInputSink& sink);

@@ -2,6 +2,7 @@
 #include "lighthop/crypto.hpp"
 #include "ipc_json.hpp"
 
+#include <array>
 #include <chrono>
 #include <future>
 
@@ -110,6 +111,11 @@ void ControlClient::set_on_revoked(std::function<void(const std::string&)> cb) {
     on_revoked_ = std::move(cb);
 }
 
+void ControlClient::set_on_reconnected(std::function<void()> cb) {
+    std::lock_guard<std::mutex> lock(mu_);
+    on_reconnected_ = std::move(cb);
+}
+
 void ControlClient::persist_auth_locked() {
     std::string json = "{\"server_url\":" + ipc_json::escape_string(server_url_)
         + ",\"user_id\":" + ipc_json::escape_string(auth_.user_id)
@@ -176,11 +182,19 @@ lh_error_t ControlClient::login(std::string_view username, std::string_view pass
 }
 
 lh_error_t ControlClient::refresh_tokens() {
+    return refresh_tokens_dedup({});
+}
+
+lh_error_t ControlClient::refresh_tokens_dedup(std::string_view failed_access_token) {
+    std::lock_guard<std::mutex> rlock(refresh_mu_);
     std::string url;
     std::string refresh_tok;
     net::TlsOptions tls;
     {
         std::lock_guard<std::mutex> lock(mu_);
+        if (!failed_access_token.empty() && !auth_.access_token.empty() && auth_.access_token != failed_access_token) {
+            return LH_OK;
+        }
         if (server_url_.empty() || auth_.refresh_token.empty()) return LH_ERR_AUTH_FAILED;
         url = server_url_ + "/api/v1/auth/refresh";
         refresh_tok = auth_.refresh_token;
@@ -265,12 +279,17 @@ lh_error_t ControlClient::auth_json_request(
     };
     if (!body.empty()) headers["Content-Type"] = "application/json";
     const lh_error_t rc = http_->request(method, url, headers, body, tls, out);
-    crypto::secure_zero(token);
-    if (rc != LH_OK) return rc;
+    if (rc != LH_OK) {
+        crypto::secure_zero(token);
+        return rc;
+    }
     if (out.status == 401 && allow_refresh) {
-        if (refresh_tokens() != LH_OK) return LH_ERR_AUTH_FAILED;
+        const lh_error_t ref_rc = refresh_tokens_dedup(token);
+        crypto::secure_zero(token);
+        if (ref_rc != LH_OK) return LH_ERR_AUTH_FAILED;
         return auth_json_request(method, path, body, out, false);
     }
+    crypto::secure_zero(token);
     if (out.status == 401) {
         handle_revocation("unauthorized");
         return LH_ERR_AUTH_FAILED;
@@ -431,49 +450,147 @@ lh_error_t ControlClient::start_presence_ws(std::string_view device_id, const cr
     std::promise<lh_error_t> registered;
     auto ready = registered.get_future();
     ws_stop_.store(false, std::memory_order_release);
-    ws_thread_ = std::thread([this, registered = std::move(registered)]() mutable {
+    ws_thread_ = std::thread([this, dev_id = std::string(device_id), identity, registered = std::move(registered)]() mutable {
+        constexpr auto kPingInterval = std::chrono::seconds(15);
+        constexpr auto kLivenessTimeout = std::chrono::seconds(45);
+        constexpr std::array<int, 4> kBackoffSec{1, 2, 5, 15};
+
         bool confirmed = false;
-        while (!ws_stop_.load(std::memory_order_acquire)) {
-            net::WsMessage msg{};
-            const lh_error_t rrc = ws_->recv(msg, 100);
-            if (rrc == LH_ERR_TIMEOUT) continue;
-            if (rrc != LH_OK) break;
-            if (msg.opcode != net::WsOpcode::Text) continue;
-            const std::string text(msg.data.begin(), msg.data.end());
-            const auto doc = ipc_json::parse(text);
-            if (!doc.has_value() || !doc->is_object()) continue;
+        bool revoked = false;
+        std::size_t backoff_idx = 0;
 
-            SignalEvent ev{};
-            ev.type = extract_string(&(*doc), "type");
-            ev.session_id = extract_string(&(*doc), "session_id");
-            ev.from_device_id = extract_string(&(*doc), "from_device_id");
-            ev.from_pubkey_hex = extract_string(&(*doc), "from_pubkey_hex");
-            ev.target_device_id = extract_string(&(*doc), "target_device_id");
-            ev.payload = extract_string(&(*doc), "payload");
-            ev.code = extract_string(&(*doc), "code");
-            ev.message = extract_string(&(*doc), "message");
-            ev.reason = extract_string(&(*doc), "reason");
-            ev.device_id = extract_string(&(*doc), "device_id");
-            ev.online = extract_bool(&(*doc), "online");
-            ev.busy = extract_bool(&(*doc), "busy");
-
-            if (ev.type == "session.terminated") {
-                ws_connected_.store(false, std::memory_order_release);
-                handle_revocation(ev.reason.empty() ? "revoked" : ev.reason);
-                break;
-            }
-            if (!confirmed && (ev.type == "pong" || ev.type == "presence.update" || ev.type == "signal.connect")) {
-                confirmed = true;
-                ws_connected_.store(true, std::memory_order_release);
-                registered.set_value(LH_OK);
-            }
-            if (ev.type == "pong") continue;
-            std::function<void(const SignalEvent&)> cb;
+        auto connect_ws = [&]() -> lh_error_t {
+            std::string url, tok, uid_cur;
+            net::TlsOptions tls_cur;
             {
                 std::lock_guard<std::mutex> lock(mu_);
-                cb = on_signal_;
+                if (server_url_.empty() || auth_.access_token.empty()) return LH_ERR_AUTH_FAILED;
+                url = http_to_ws_url(server_url_) + "/api/v1/ws?device_id=" + dev_id;
+                tok = auth_.access_token;
+                uid_cur = auth_.user_id;
+                tls_cur = tls_;
             }
-            if (cb) cb(ev);
+            const std::int64_t ts_cur = now_ms();
+            const std::string pop_cur = "lighthop-ws-pop-v1\n" + uid_cur + "\n" + dev_id + "\n" + std::to_string(ts_cur);
+            std::array<std::uint8_t, crypto::kEd25519SignatureBytes> sig_cur{};
+            if (identity.sign(std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(pop_cur.data()), pop_cur.size()), sig_cur) != LH_OK) {
+                crypto::secure_zero(tok);
+                return LH_ERR_CRYPTO;
+            }
+            std::map<std::string, std::string> hdrs{
+                {"Authorization", "Bearer " + tok},
+                {"X-Lighthop-Timestamp", std::to_string(ts_cur)},
+                {"X-Lighthop-Signature", crypto::bytes_to_hex(sig_cur)},
+            };
+            std::lock_guard<std::mutex> slock(ws_send_mu_);
+            const lh_error_t rc = ws_->connect(url, hdrs, tls_cur);
+            crypto::secure_zero(tok);
+            if (rc != LH_OK) return rc;
+            const lh_error_t prc = ws_->send_text(R"({"type":"ping"})");
+            if (prc != LH_OK) {
+                ws_->close();
+                return prc;
+            }
+            return LH_OK;
+        };
+
+        auto sleep_interruptible = [&](std::chrono::milliseconds dur) {
+            const auto end = std::chrono::steady_clock::now() + dur;
+            while (!ws_stop_.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < end) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            }
+        };
+
+        while (!ws_stop_.load(std::memory_order_acquire) && !revoked) {
+            if (confirmed) {
+                ws_connected_.store(false, std::memory_order_release);
+                {
+                    std::lock_guard<std::mutex> slock(ws_send_mu_);
+                    if (ws_) ws_->close();
+                }
+                const int wait_s = kBackoffSec[std::min(backoff_idx, kBackoffSec.size() - 1u)];
+                if (backoff_idx + 1u < kBackoffSec.size()) ++backoff_idx;
+                sleep_interruptible(std::chrono::seconds(wait_s));
+                if (ws_stop_.load(std::memory_order_acquire)) break;
+                lh_error_t crc = connect_ws();
+                if (crc == LH_ERR_AUTH_FAILED) {
+                    if (refresh_tokens() == LH_OK) {
+                        crc = connect_ws();
+                    } else {
+                        break;
+                    }
+                }
+                if (crc != LH_OK) continue;
+                ws_connected_.store(true, std::memory_order_release);
+            }
+
+            auto last_rx = std::chrono::steady_clock::now();
+            auto last_ping = last_rx;
+            bool reconnected_notified = false;
+
+            while (!ws_stop_.load(std::memory_order_acquire)) {
+                const auto now = std::chrono::steady_clock::now();
+                if (now - last_rx >= kLivenessTimeout) break;
+                if (now - last_ping >= kPingInterval) {
+                    last_ping = now;
+                    std::lock_guard<std::mutex> slock(ws_send_mu_);
+                    if (!ws_ || ws_->send_text(R"({"type":"ping"})") != LH_OK) break;
+                }
+                net::WsMessage msg{};
+                const lh_error_t rrc = ws_->recv(msg, 100);
+                if (rrc == LH_ERR_TIMEOUT) continue;
+                if (rrc != LH_OK) break;
+                last_rx = std::chrono::steady_clock::now();
+                if (msg.opcode != net::WsOpcode::Text) continue;
+                const std::string text(msg.data.begin(), msg.data.end());
+                const auto doc = ipc_json::parse(text);
+                if (!doc.has_value() || !doc->is_object()) continue;
+
+                SignalEvent ev{};
+                ev.type = extract_string(&(*doc), "type");
+                ev.session_id = extract_string(&(*doc), "session_id");
+                ev.from_device_id = extract_string(&(*doc), "from_device_id");
+                ev.from_pubkey_hex = extract_string(&(*doc), "from_pubkey_hex");
+                ev.target_device_id = extract_string(&(*doc), "target_device_id");
+                ev.payload = extract_string(&(*doc), "payload");
+                ev.code = extract_string(&(*doc), "code");
+                ev.message = extract_string(&(*doc), "message");
+                ev.reason = extract_string(&(*doc), "reason");
+                ev.device_id = extract_string(&(*doc), "device_id");
+                ev.online = extract_bool(&(*doc), "online");
+                ev.busy = extract_bool(&(*doc), "busy");
+
+                if (ev.type == "session.terminated") {
+                    ws_connected_.store(false, std::memory_order_release);
+                    revoked = true;
+                    handle_revocation(ev.reason.empty() ? "revoked" : ev.reason);
+                    break;
+                }
+                if (ev.type == "pong" || ev.type == "presence.update" || ev.type == "signal.connect") {
+                    backoff_idx = 0;
+                    if (!confirmed) {
+                        confirmed = true;
+                        ws_connected_.store(true, std::memory_order_release);
+                        registered.set_value(LH_OK);
+                    } else if (!reconnected_notified) {
+                        reconnected_notified = true;
+                        std::function<void()> rec_cb;
+                        {
+                            std::lock_guard<std::mutex> lock(mu_);
+                            rec_cb = on_reconnected_;
+                        }
+                        if (rec_cb) rec_cb();
+                    }
+                }
+                if (ev.type == "pong") continue;
+                std::function<void(const SignalEvent&)> cb;
+                {
+                    std::lock_guard<std::mutex> lock(mu_);
+                    cb = on_signal_;
+                }
+                if (cb) cb(ev);
+            }
+            if (!confirmed) break;
         }
         ws_connected_.store(false, std::memory_order_release);
         if (!confirmed) registered.set_value(LH_ERR_IO);

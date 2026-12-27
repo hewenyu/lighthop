@@ -165,39 +165,6 @@ bool is_concealed_clipboard_type(std::string_view uti_or_format) noexcept {
         || lower == "clipboard viewer ignore";
 }
 
-bool build_unattended_auth_frame(
-    std::span<const std::uint8_t, 32> token,
-    std::string_view command,
-    std::vector<std::uint8_t>& out_frame
-) {
-    out_frame.clear();
-    if (command.size() > 65535u) return false;
-    out_frame.reserve(34u + command.size());
-    out_frame.insert(out_frame.end(), token.begin(), token.end());
-    out_frame.push_back(static_cast<std::uint8_t>((command.size() >> 8) & 0xFFu));
-    out_frame.push_back(static_cast<std::uint8_t>(command.size() & 0xFFu));
-    out_frame.insert(out_frame.end(), command.begin(), command.end());
-    return true;
-}
-
-bool verify_unattended_auth_frame(
-    std::span<const std::uint8_t> frame,
-    std::span<const std::uint8_t, 32> expected_token,
-    std::string& out_command
-) noexcept {
-    out_command.clear();
-    if (frame.size() < 34u) return false;
-    std::uint8_t diff = 0;
-    for (std::size_t i = 0; i < 32u; ++i) {
-        diff |= static_cast<std::uint8_t>(frame[i] ^ expected_token[i]);
-    }
-    if (diff != 0u) return false;
-    const std::size_t len = (static_cast<std::size_t>(frame[32]) << 8) | frame[33];
-    if (34u + len != frame.size()) return false;
-    out_command.assign(reinterpret_cast<const char*>(frame.data() + 34u), len);
-    return true;
-}
-
 lh_error_t check_role_supported(std::uint32_t role) noexcept {
     if constexpr (kControllerOnlyBuild) {
         if (role == LH_ROLE_HOST) {
@@ -286,14 +253,6 @@ public:
     void stop() noexcept override {}
 };
 
-#endif
-class SyntheticAudioCapturer final : public IAudioCapturer {
-public:
-    lh_error_t start(std::function<void(const AudioChunkPcm&)>) override { return LH_OK; }
-    void stop() noexcept override {}
-};
-
-#ifndef LH_X11
 class NullInputInjector final : public IInputInjector {
 public:
     PermissionDiagnostic check_permissions() const override { return {true, true, false, "synthetic"}; }
@@ -302,15 +261,7 @@ public:
     lh_error_t inject_mouse_motion(std::int32_t, std::int32_t, bool, std::uint16_t, std::uint16_t) override { return LH_OK; }
     lh_error_t inject_scroll(std::int32_t, std::int32_t) override { return LH_OK; }
 };
-
 #endif
-class NullUnattendedCoordinator final : public IUnattendedCoordinator {
-public:
-    bool is_secure_desktop() const noexcept override { return false; }
-    std::uint32_t desktop_generation() const noexcept override { return 1u; }
-    PermissionDiagnostic diagnostics() const override { return {true, true, false, "synthetic"}; }
-    lh_error_t prevent_idle_sleep(bool) override { return LH_OK; }
-};
 #endif
 
 }
@@ -320,8 +271,6 @@ public:
 std::unique_ptr<IScreenCapturer> create_platform_screen_capturer() { return std::make_unique<SyntheticScreenCapturer>(); }
 std::unique_ptr<IInputInjector> create_platform_input_injector() { return std::make_unique<NullInputInjector>(); }
 #endif
-std::unique_ptr<IAudioCapturer> create_platform_audio_capturer() { return std::make_unique<SyntheticAudioCapturer>(); }
-std::unique_ptr<IUnattendedCoordinator> create_platform_unattended_coordinator() { return std::make_unique<NullUnattendedCoordinator>(); }
 #endif
 
 #ifndef LH_X11

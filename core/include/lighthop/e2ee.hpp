@@ -41,6 +41,8 @@ inline constexpr std::uint8_t kInnerVideoRequest = 0x15;
 inline constexpr std::uint8_t kInnerKeyTap = 0x16;
 inline constexpr std::uint8_t kInnerSessionEnd = 0x17;
 inline constexpr std::uint8_t kInnerInputHold = 0x18;
+inline constexpr std::uint8_t kInnerMuxFrame = 0x19;
+inline constexpr std::uint8_t kInnerVideoNack = 0x1A;
 
 enum class Role : std::uint8_t {
     Controller = 1,
@@ -68,6 +70,12 @@ public:
         std::span<const std::uint8_t, crypto::kEd25519PublicKeyBytes> expected_controller_pk,
         std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now(),
         std::chrono::seconds ttl = kDefaultPreauthTTL
+    );
+
+    bool peek(
+        const std::array<std::uint8_t, 16>& session_id,
+        PreAuthEntry& out,
+        std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now()
     );
 
     bool consume(

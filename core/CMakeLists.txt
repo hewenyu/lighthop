@@ -41,9 +41,9 @@ add_library(lighthop_core STATIC
     src/input_ledger.cpp
     src/ipc_server.cpp
     src/keystore.cpp
-    src/mobile_touch.cpp
     src/mux.cpp
     src/platform/platform_common.cpp
+    src/rpc_dispatcher.cpp
     src/stun.cpp
     src/transport.cpp
     src/wire.cpp
@@ -73,9 +73,7 @@ if(WIN32)
     if(NOT LIGHTHOP_CONTROLLER_ONLY)
         target_sources(lighthop_core PRIVATE
             src/platform/windows/win_capture.cpp
-            src/platform/windows/win_unattended_pipe.cpp
         )
-        target_link_libraries(lighthop_core PRIVATE mmdevapi wtsapi32)
     endif()
 elseif(APPLE)
     target_sources(lighthop_core PRIVATE src/platform/apple/apple_http_ws.mm)
@@ -90,7 +88,6 @@ elseif(APPLE)
         if(NOT LIGHTHOP_CONTROLLER_ONLY)
             list(APPEND _lh_macos_sources
                 src/platform/macos/macos_capture.mm
-                src/platform/macos/macos_unattended.mm
             )
             target_link_libraries(lighthop_core PRIVATE "-weak_framework ScreenCaptureKit" "-framework IOKit")
         endif()
@@ -179,10 +176,6 @@ add_executable(engine_abi_test tests/engine_abi_test.cpp)
 target_link_libraries(engine_abi_test PRIVATE lighthop_core)
 add_test(NAME engine_abi_test COMMAND engine_abi_test)
 
-add_executable(handle_table_test tests/handle_table_test.cpp)
-target_link_libraries(handle_table_test PRIVATE lighthop_core Threads::Threads)
-add_test(NAME handle_table_test COMMAND handle_table_test)
-
 add_executable(wire_test tests/wire_test.cpp)
 target_link_libraries(wire_test PRIVATE lighthop_core)
 add_test(NAME wire_test COMMAND wire_test "${CMAKE_CURRENT_SOURCE_DIR}/../protocol/wire-v1-vectors.json")
@@ -191,11 +184,8 @@ add_executable(crypto_audio_test tests/crypto_audio_test.cpp)
 target_link_libraries(crypto_audio_test PRIVATE lighthop_core)
 add_test(NAME crypto_audio_test COMMAND crypto_audio_test)
 
-add_executable(session_lifecycle_test tests/session_lifecycle_test.cpp)
-target_link_libraries(session_lifecycle_test PRIVATE lighthop_core Threads::Threads)
-add_test(NAME session_lifecycle_test COMMAND session_lifecycle_test)
-
 add_executable(ipc_server_test tests/ipc_server_test.cpp)
+target_include_directories(ipc_server_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(ipc_server_test PRIVATE lighthop_core Threads::Threads)
 if(WIN32)
     target_link_libraries(ipc_server_test PRIVATE ws2_32)
@@ -232,10 +222,6 @@ if(LIGHTHOP_ENABLE_X11 AND NOT LIGHTHOP_CONTROLLER_ONLY AND CMAKE_SYSTEM_NAME ST
     add_test(NAME linux_desktop_test COMMAND xvfb-run -a -s "-screen 0 640x400x24 -nolisten tcp" $<TARGET_FILE:linux_desktop_test>)
 endif()
 
-add_executable(mobile_touch_test tests/mobile_touch_test.cpp)
-target_link_libraries(mobile_touch_test PRIVATE lighthop_core)
-add_test(NAME mobile_touch_test COMMAND mobile_touch_test)
-
 add_executable(controller_only_role_test tests/controller_only_role_test.cpp)
 target_link_libraries(controller_only_role_test PRIVATE lighthop_core Threads::Threads)
 if(WIN32)
@@ -246,17 +232,14 @@ add_test(NAME controller_only_role_test COMMAND controller_only_role_test)
 set(_lighthop_test_targets
     c_abi_smoke_test
     engine_abi_test
-    handle_table_test
     wire_test
     crypto_audio_test
-    session_lifecycle_test
     ipc_server_test
     e2ee_test
     transport_migration_test
     mux_input_clipboard_test
     av_pipeline_test
     platform_state_test
-    mobile_touch_test
     controller_only_role_test
 )
 

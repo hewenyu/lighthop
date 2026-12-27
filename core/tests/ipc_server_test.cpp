@@ -1,3 +1,4 @@
+#include "ipc_json.hpp"
 #include "json_lite.hpp"
 #include "lighthop/crypto.hpp"
 #include "lighthop_core.h"
@@ -345,66 +346,16 @@ void test_ipc_positive_and_security_matrix() {
         CHECK(open_err_json.find("error") != nullptr);
 
         CHECK(send_all(ws, make_client_ws_frame(0x1u, R"({"v":1,"id":2,"method":"session.create"})")));
-        const auto create_frame = read_server_ws_frame(ws, carry);
-        CHECK(create_frame.ok);
-        const auto create_json = json_lite::parse(create_frame.payload);
-        const std::string handle_str = create_json.at("result").at("handle").as_string();
-        CHECK(!handle_str.empty());
+        const auto legacy_frame = read_server_ws_frame(ws, carry);
+        CHECK(legacy_frame.ok && legacy_frame.opcode == 0x1u);
+        const auto legacy_json = json_lite::parse(legacy_frame.payload);
+        CHECK(static_cast<int>(legacy_json.at("error").at("code").as_number()) == LH_ERR_INVALID_ARG);
 
-        const std::string start_req = R"({"v":1,"id":3,"method":"session.start","params":{"handle":")" + handle_str + R"("}})";
-        CHECK(send_all(ws, make_client_ws_frame(0x1u, start_req)));
-
-        bool saw_start_rpc = false;
-        bool saw_running_event = false;
-        for (int i = 0; i < 2; ++i) {
-            const auto f = read_server_ws_frame(ws, carry);
-            CHECK(f.ok && f.opcode == 0x1u);
-            const auto j = json_lite::parse(f.payload);
-            if (j.find("id") != nullptr) {
-                CHECK(j.at("result").at("state").as_string() == "running");
-                saw_start_rpc = true;
-            } else if (j.find("event") != nullptr) {
-                CHECK(j.at("event").as_string() == "session.state");
-                CHECK(j.at("handle").as_string() == handle_str);
-                CHECK(j.at("state").as_string() == "running");
-                saw_running_event = true;
-            }
-        }
-        CHECK(saw_start_rpc && saw_running_event);
-
-        const lh_handle_t numeric_handle = std::stoull(handle_str);
-        CHECK(lh_session_emit_event(engine, numeric_handle, 1001u, 424242u) == LH_OK);
-        const auto custom_frame = read_server_ws_frame(ws, carry);
-        CHECK(custom_frame.ok && custom_frame.opcode == 0x1u);
-        const auto custom_json = json_lite::parse(custom_frame.payload);
-        CHECK(custom_json.at("event").as_string() == "session.custom");
-        CHECK(static_cast<int>(custom_json.at("eventType").as_number()) == 1001);
-        CHECK(custom_json.at("eventValue").as_string() == "424242");
-
-        const std::string stop_req = R"({"v":1,"id":4,"method":"session.stop","params":{"handle":")" + handle_str + R"("}})";
-        CHECK(send_all(ws, make_client_ws_frame(0x1u, stop_req)));
-        bool saw_stop_rpc = false;
-        bool saw_stopped_event = false;
-        for (int i = 0; i < 2; ++i) {
-            const auto f = read_server_ws_frame(ws, carry);
-            CHECK(f.ok && f.opcode == 0x1u);
-            const auto j = json_lite::parse(f.payload);
-            if (j.find("id") != nullptr) {
-                CHECK(j.at("result").at("state").as_string() == "stopped");
-                saw_stop_rpc = true;
-            } else if (j.find("event") != nullptr) {
-                CHECK(j.at("event").as_string() == "session.state");
-                CHECK(j.at("state").as_string() == "stopped");
-                saw_stopped_event = true;
-            }
-        }
-        CHECK(saw_stop_rpc && saw_stopped_event);
-
-        const std::string destroy_req = R"({"v":1,"id":5,"method":"session.destroy","params":{"handle":")" + handle_str + R"("}})";
-        CHECK(send_all(ws, make_client_ws_frame(0x1u, destroy_req)));
-        const auto destroy_frame = read_server_ws_frame(ws, carry);
-        CHECK(destroy_frame.ok);
-        CHECK(json_lite::parse(destroy_frame.payload).find("result") != nullptr);
+        CHECK(send_all(ws, make_client_ws_frame(0x1u, R"({"v":1,"id":3,"method":"session.request_keyframe"})")));
+        const auto kf_frame = read_server_ws_frame(ws, carry);
+        CHECK(kf_frame.ok && kf_frame.opcode == 0x1u);
+        const auto kf_json = json_lite::parse(kf_frame.payload);
+        CHECK(kf_json.find("error") != nullptr);
 
         close_sock(ws);
     }
@@ -492,7 +443,7 @@ void test_ipc_positive_and_security_matrix() {
         TestSocket ws = kInvalidSock;
         std::string carry;
         CHECK(open_authenticated_ws(port, token, ws, carry));
-        const std::string pad(50000u, 'p');
+        const std::string pad(200000u, 'p');
         std::string burst;
         for (int id = 101; id <= 103; ++id) {
             const std::string rpc = R"({"v":1,"id":)" + std::to_string(id)
@@ -577,7 +528,7 @@ void test_ipc_positive_and_security_matrix() {
         TestSocket ws = kInvalidSock;
         std::string carry;
         CHECK(open_authenticated_ws(port, token, ws, carry));
-        std::string huge(70000u, 'a');
+        std::string huge(512u * 1024u + 64u, 'a');
         (void)send_all(ws, make_client_ws_frame(0x1u, huge, true));
         const auto close_frame = read_server_ws_frame(ws, carry);
         CHECK(extract_close_code(close_frame) == 1009u);
@@ -607,6 +558,14 @@ void test_ipc_positive_and_security_matrix() {
 #endif
         CHECK(slow_n == 0);
         close_sock(slow);
+    }
+
+    {
+        const std::string bad = std::string("ok") + "\xC3" + "\x80" + "\xED\xA0\x80" + "\xFF" + "!";
+        const std::string esc = lighthop::ipc_json::escape_string(bad);
+        CHECK(esc == "\"ok\xC3\x80\xEF\xBF\xBD\xEF\xBF\xBD\xEF\xBF\xBD\xEF\xBF\xBD!\"");
+        CHECK(lighthop::ipc_json::parse("1e9999") == std::nullopt);
+        CHECK(lighthop::ipc_json::parse("1.5").has_value());
     }
 
     CHECK(lh_ipc_stop(engine) == LH_OK);

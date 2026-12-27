@@ -135,37 +135,38 @@ test("matches out-of-order concurrent RPC responses, maps errors, and dispatches
   });
 
   const p1 = bridge.engineStatus();
-  const p2 = bridge.createSession();
-  const p3 = bridge.startSession("999999999999999999");
+  const p2 = bridge.requestKeyframe();
+  const p3 = bridge.connectDevice("missing-dev");
 
   expect(transport.sent.length).toBe(3);
-  const req1 = JSON.parse(transport.sent[0]) as { id: number };
-  const req2 = JSON.parse(transport.sent[1]) as { id: number };
-  const req3 = JSON.parse(transport.sent[2]) as { id: number };
+  const req1 = JSON.parse(transport.sent[0]) as { id: number; method: string };
+  const req2 = JSON.parse(transport.sent[1]) as { id: number; method: string };
+  const req3 = JSON.parse(transport.sent[2]) as { id: number; method: string };
+  expect(req2.method).toBe("session.request_keyframe");
 
   // Deliver responses out of order and interleave push events.
   transport.pushServerMessage(
     JSON.stringify({
       v: 1,
-      event: "session.state",
+      event: "presence.updated",
       seq: "1",
-      handle: "4294967297",
-      state: "running",
-      windowOpen: true,
+      deviceId: "dev-h1",
+      online: true,
+      busy: false,
     }),
   );
   transport.pushServerMessage(
     JSON.stringify({
       v: 1,
       id: req2.id,
-      result: { handle: "4294967297", state: "stopped" },
+      result: { requested: true },
     }),
   );
   transport.pushServerMessage(
     JSON.stringify({
       v: 1,
       id: req3.id,
-      error: { code: -5, message: "invalid handle" },
+      error: { code: -15, message: "host busy" },
     }),
   );
   transport.pushServerMessage(
@@ -176,10 +177,10 @@ test("matches out-of-order concurrent RPC responses, maps errors, and dispatches
     }),
   );
 
-  const [status, created] = await Promise.all([p1, p2]);
+  const [status, keyframe] = await Promise.all([p1, p2]);
   expect(status.abiVersion).toBe(1);
   expect(status.activeSessions).toBe(1);
-  expect(created.handle).toBe("4294967297");
+  expect(keyframe.requested).toBe(true);
 
   let caughtError: unknown = null;
   try {
@@ -188,20 +189,18 @@ test("matches out-of-order concurrent RPC responses, maps errors, and dispatches
     caughtError = err;
   }
   expect(caughtError instanceof IpcRpcError).toBe(true);
-  expect((caughtError as IpcRpcError).code).toBe(-5);
+  expect((caughtError as IpcRpcError).code).toBe(-15);
 
   expect(receivedEvents.length).toBe(1);
-  expect(receivedEvents[0].event).toBe("session.state");
+  expect(receivedEvents[0].event).toBe("presence.updated");
 
   unsubscribe();
   transport.pushServerMessage(
     JSON.stringify({
       v: 1,
-      event: "session.custom",
+      event: "session.input_reset",
       seq: "2",
-      handle: "4294967297",
-      eventType: 1001,
-      eventValue: "9001",
+      reason: "disconnect",
     }),
   );
   await Promise.resolve();
@@ -218,7 +217,7 @@ test("rejects all pending requests immediately when disconnected", async () => {
   );
 
   const pendingA = bridge.engineStatus();
-  const pendingB = bridge.createSession();
+  const pendingB = bridge.requestKeyframe();
 
   transport.disconnect();
 
@@ -237,118 +236,6 @@ test("rejects all pending requests immediately when disconnected", async () => {
   expect(rejectedA).toBe(true);
   expect(rejectedB).toBe(true);
   expect(bridge.isClosed).toBe(true);
-});
-
-test("isolates broadcast events across two concurrent session handles", async () => {
-  const transportA = new MemoryTransport();
-  const transportB = new MemoryTransport();
-  const token = "1234567890abcdef".repeat(4);
-
-  const bridgeA = await SessionBridge.connect(
-    { url: "ws://127.0.0.1:4244/ipc", token },
-    { connector: async () => transportA },
-  );
-  const bridgeB = await SessionBridge.connect(
-    { url: "ws://127.0.0.1:4244/ipc", token },
-    { connector: async () => transportB },
-  );
-
-  let activeHandleA: string | null = null;
-  let activeHandleB: string | null = "8589934594";
-  const eventsA: SessionEvent[] = [];
-  const eventsB: SessionEvent[] = [];
-
-  bridgeA.onSessionEvent(
-    () => activeHandleA,
-    (event) => eventsA.push(event),
-  );
-  bridgeB.onSessionEvent(
-    () => activeHandleB,
-    (event) => eventsB.push(event),
-  );
-
-  const broadcastBoth = (payload: SessionEvent) => {
-    const raw = JSON.stringify(payload);
-    transportA.pushServerMessage(raw);
-    transportB.pushServerMessage(raw);
-  };
-
-  const flush = () => new Promise<void>((resolve) => {
-    setTimeout(resolve, 0);
-  });
-
-  broadcastBoth({
-    v: 1,
-    event: "session.state",
-    seq: "1",
-    handle: "4294967297",
-    state: "running",
-    windowOpen: true,
-  });
-  await flush();
-  expect(eventsA.length).toBe(0);
-  expect(eventsB.length).toBe(0);
-
-  activeHandleA = "4294967297";
-  broadcastBoth({
-    v: 1,
-    event: "session.state",
-    seq: "2",
-    handle: "4294967297",
-    state: "running",
-    windowOpen: true,
-  });
-  broadcastBoth({
-    v: 1,
-    event: "session.custom",
-    seq: "3",
-    handle: "8589934594",
-    eventType: 1001,
-    eventValue: "7777",
-  });
-  broadcastBoth({
-    v: 1,
-    event: "session.state",
-    seq: "4",
-    handle: "8589934594",
-    state: "stopped",
-    windowOpen: false,
-  });
-  broadcastBoth({
-    v: 1,
-    event: "session.custom",
-    seq: "5",
-    handle: "4294967297",
-    eventType: 1001,
-    eventValue: "9001",
-  });
-  await flush();
-
-  expect(eventsA.length).toBe(2);
-  expect(eventsA.every((e) => e.handle === "4294967297")).toBe(true);
-  expect(eventsA[0].event).toBe("session.state");
-  expect(eventsA[1].event).toBe("session.custom");
-
-  expect(eventsB.length).toBe(2);
-  expect(eventsB.every((e) => e.handle === "8589934594")).toBe(true);
-  expect(eventsB[0].event).toBe("session.custom");
-  expect(eventsB[1].event).toBe("session.state");
-
-  activeHandleA = null;
-  broadcastBoth({
-    v: 1,
-    event: "session.state",
-    seq: "6",
-    handle: "4294967297",
-    state: "stopped",
-    windowOpen: false,
-  });
-  await flush();
-  expect(eventsA.length).toBe(2);
-  expect(eventsB.length).toBe(2);
-
-  await bridgeA.close();
-  await bridgeB.close();
 });
 
 test("forwards control-plane, TOFU, metrics, and clipboard events", async () => {

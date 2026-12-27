@@ -1,4 +1,4 @@
-import { Scroll, signal, Text, View, type JSX } from "nsh";
+import { Scroll, signal, Text, View } from "nsh";
 import { Input } from "nsh/base";
 import { Action, Icon, IconButton, Notice, Panel, Status, type SymbolName } from "./Design";
 import type { QualityProfile, RelayPolicy } from "./SessionBridge";
@@ -47,7 +47,6 @@ export function Settings(props: {
   cycleProfile: () => void;
   cyclePolicy: () => void;
   notice: string;
-  diagnostics?: JSX.Element;
 }) {
   const editing = signal(false);
   const name = signal("");
@@ -123,7 +122,6 @@ export function Settings(props: {
               <Action id="connect-core" label="重试" tone="plain" press={() => props.retry?.()} disabled={props.busy} />
             </If>
           </View>
-          {props.diagnostics}
         </Panel>
         <If when={!!props.username}>
           <Action id="auth-logout" label="退出登录" tone="plain" disabled={props.busy} press={props.logout} />

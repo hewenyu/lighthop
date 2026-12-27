@@ -46,104 +46,35 @@ test("SessionBridge completes live authenticated session lifecycle and receives 
   expect(perms.accessibilityOk).toBe(status.accessibilityOk);
   expect(perms.screenCaptureRestartRequired).toBe(status.screenCaptureRestartRequired);
 
-  const created = await bridge.createSession();
-  expect(/^[1-9][0-9]*$/.test(created.handle)).toBe(true);
-  expect(created.state).toBe("stopped");
-
-  const started = await bridge.startSession(created.handle);
-  expect(started.state).toBe("running");
-  expect(started.windowOpen).toBe(true);
-
-  await waitForCondition(() =>
-    events.some(
-      (e) =>
-        e.event === "session.state" &&
-        e.handle === created.handle &&
-        e.state === "running" &&
-        e.windowOpen,
-    ),
-  );
-
-  const emitted = await bridge.emitSessionEvent(created.handle, 1001, "9001");
-  expect(emitted.emitted).toBe(true);
-
-  await waitForCondition(() =>
-    events.some(
-      (e) =>
-        e.event === "session.custom" &&
-        e.handle === created.handle &&
-        e.eventType === 1001 &&
-        e.eventValue === "9001",
-    ),
-  );
-
-  const stopped = await bridge.stopSession(created.handle);
-  expect(stopped.state).toBe("stopped");
-  expect(stopped.windowOpen).toBe(false);
-
-  await waitForCondition(() =>
-    events.some(
-      (e) =>
-        e.event === "session.state" &&
-        e.handle === created.handle &&
-        e.state === "stopped" &&
-        !e.windowOpen,
-    ),
-  );
-
-  const destroyed = await bridge.destroySession(created.handle);
-  expect(destroyed.destroyed).toBe(true);
-
-  let staleError: unknown = null;
+  let legacyError: unknown = null;
   try {
-    await bridge.getSessionState(created.handle);
+    await bridge.request("session.create");
   } catch (err) {
-    staleError = err;
+    legacyError = err;
   }
-  expect(staleError instanceof IpcRpcError).toBe(true);
-  expect((staleError as IpcRpcError).code).toBe(-5);
+  expect(legacyError instanceof IpcRpcError).toBe(true);
+  expect((legacyError as IpcRpcError).code).toBe(-1);
+
+  let keyframeError: unknown = null;
+  try {
+    await bridge.requestKeyframe();
+  } catch (err) {
+    keyframeError = err;
+  }
+  expect(keyframeError instanceof IpcRpcError).toBe(true);
 
   await bridge.close();
 });
 
-test("App TSX UI drives live C++ Core session controls over authenticated IPC", async () => {
+test("App TSX UI connects to live C++ Core and opens Settings over authenticated IPC", async () => {
   const endpoint = readEndpointFromEnv();
   expect(endpoint).not.toBeNull();
 
   const app = await open("../App.tsx", { network: "live", platform: "linux", width: 1000, height: 730 });
   await app.waitFor("核心已连接");
-  expect(app.shows("id:start-session")).toBe(false);
   await app.press("id:open-settings");
   await app.waitFor("核心已连接 v0.1.0");
-  await app.press("id:show-diagnostics");
-
-  await app.press("id:start-session");
-  await app.waitFor("会话运行中");
-  await app.waitFor("窗口已打开");
-
-  await app.press("id:emit-frame-ack");
-  await app.waitFor("帧回执 9001");
-
-  const peerBridge = await SessionBridge.connect(endpoint!);
-  const peerSession = await peerBridge.createSession();
-  await peerBridge.startSession(peerSession.handle);
-  await peerBridge.emitSessionEvent(peerSession.handle, 1001, "7777");
-  await peerBridge.stopSession(peerSession.handle);
-  await peerBridge.destroySession(peerSession.handle);
-  await peerBridge.close();
-
-  await app.wait(100);
-  expect(app.texts()).toContain("会话运行中");
-  expect(app.texts()).toContain("窗口已打开");
-  expect(app.texts()).toContain("帧回执 9001");
-  expect(app.texts()).not.toContain("帧回执 7777");
-
-  await app.press("id:stop-session");
-  await app.waitFor("会话已停止");
-  await app.waitFor("窗口已关闭");
-
-  await app.press("id:destroy-session");
-  await app.waitFor("会话已销毁");
+  expect(app.shows("id:show-diagnostics")).toBe(false);
   await app.press("id:close-settings");
   expect(app.texts()).toContain("核心已连接");
 });
@@ -257,10 +188,10 @@ export function registerDualDaemonE2eTest(cfg: DualDaemonE2eConfig): void {
     );
     expect(ctrlEvents.some((e) => e.event === "session.metrics" && !e.active)).toBe(false);
 
-    const updated = await ctrl.setSessionControls({ profile: "gaming", relativeMouse: true, muted: true });
+    const updated = await ctrl.setSessionControls({ profile: "gaming", relativeMouse: true });
     expect(updated.profile).toBe("gaming");
     expect(updated.relativeMouse).toBe(true);
-    expect(updated.muted).toBe(true);
+    expect((await ctrl.requestKeyframe()).requested).toBe(true);
 
     await ctrl.sendClipboard("CLIPBOARD_E2E_OK");
     await waitForCondition(() =>

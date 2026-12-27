@@ -40,13 +40,6 @@ struct VideoFrameRaw {
     std::vector<std::uint8_t> bgra;
 };
 
-struct AudioChunkPcm {
-    int sample_rate = 48000;
-    int channels = 2;
-    std::uint64_t pts_us = 0;
-    std::vector<std::int16_t> samples;
-};
-
 struct ViewportRect {
     double x = 0.0;
     double y = 0.0;
@@ -84,30 +77,12 @@ std::optional<std::uint16_t> hid_to_win_scancode(std::uint16_t hid_usage, bool& 
 std::optional<std::uint16_t> win_scancode_to_hid(std::uint16_t scancode, bool extended) noexcept;
 bool is_concealed_clipboard_type(std::string_view uti_or_format) noexcept;
 
-bool build_unattended_auth_frame(
-    std::span<const std::uint8_t, 32> token,
-    std::string_view command,
-    std::vector<std::uint8_t>& out_frame
-);
-bool verify_unattended_auth_frame(
-    std::span<const std::uint8_t> frame,
-    std::span<const std::uint8_t, 32> expected_token,
-    std::string& out_command
-) noexcept;
-
 class IScreenCapturer {
 public:
     virtual ~IScreenCapturer() = default;
     virtual PermissionDiagnostic check_permissions() const = 0;
     virtual std::vector<DisplayInfo> list_displays() const = 0;
     virtual lh_error_t start(const std::string& display_id, std::uint32_t fps, std::function<void(const VideoFrameRaw&)> on_frame) = 0;
-    virtual void stop() noexcept = 0;
-};
-
-class IAudioCapturer {
-public:
-    virtual ~IAudioCapturer() = default;
-    virtual lh_error_t start(std::function<void(const AudioChunkPcm&)> on_audio) = 0;
     virtual void stop() noexcept = 0;
 };
 
@@ -167,15 +142,6 @@ public:
     virtual lh_error_t write_text(std::string_view utf8, std::uint64_t& out_seq) = 0;
 };
 
-class IUnattendedCoordinator {
-public:
-    virtual ~IUnattendedCoordinator() = default;
-    virtual bool is_secure_desktop() const noexcept = 0;
-    virtual std::uint32_t desktop_generation() const noexcept = 0;
-    virtual PermissionDiagnostic diagnostics() const = 0;
-    virtual lh_error_t prevent_idle_sleep(bool enable) = 0;
-};
-
 #if defined(LH_CONTROLLER_ONLY) && LH_CONTROLLER_ONLY
 inline constexpr bool kControllerOnlyBuild = true;
 #else
@@ -207,9 +173,7 @@ lh_error_t check_role_supported(std::uint32_t role) noexcept;
 
 #if !defined(LH_CONTROLLER_ONLY) || !LH_CONTROLLER_ONLY
 std::unique_ptr<IScreenCapturer> create_platform_screen_capturer();
-std::unique_ptr<IAudioCapturer> create_platform_audio_capturer();
 std::unique_ptr<IInputInjector> create_platform_input_injector();
-std::unique_ptr<IUnattendedCoordinator> create_platform_unattended_coordinator();
 #endif
 
 std::unique_ptr<IVideoEncoder> create_platform_video_encoder();

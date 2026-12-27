@@ -1,7 +1,6 @@
 import { cleanup, effect, host, lifecycle, mount, platform, signal, Storage, View } from "nsh";
 import { BackHandler } from "nsh/mobile";
 import { Devices, TrustPrompt } from "./Devices";
-import { Diagnostics } from "./Diagnostics";
 import { missingPermissionsSummary } from "./HostPermissionGuide";
 import { Login } from "./Login";
 import { MobileSessionView } from "./MobileSessionView";
@@ -33,7 +32,7 @@ function readEffectiveEndpoint() {
 
 const idle: SessionMetricsSnapshot = {
   active: false, role: "", peerDeviceId: "", path: "", rttMs: 0,
-  fps: 0, bitrateKbps: 0, profile: "office", relativeMouse: false, muted: false,
+  fps: 0, bitrateKbps: 0, profile: "office", relativeMouse: false,
 };
 
 const serverAddress = /^https?:\/\/[^\s/?#@]+\/?$/;
@@ -379,7 +378,7 @@ function App() {
     }, "中继策略更新失败");
   }
 
-  function controls(change: { profile?: QualityProfile; relativeMouse?: boolean; muted?: boolean }) {
+  function controls(change: { profile?: QualityProfile; relativeMouse?: boolean }) {
     void run(async (client) => {
       const updated = await client.setSessionControls(change);
       metrics.set(updated);
@@ -525,8 +524,7 @@ function App() {
                   await client.authLogout();
                   signOut();
                 }, "退出登录失败")}
-                profile={profile()} policy={relay()} cycleProfile={cycleProfile} cyclePolicy={cyclePolicy}
-                diagnostics={!mobile && core() ? <Diagnostics bridge={core()!} /> : undefined} />
+                profile={profile()} policy={relay()} cycleProfile={cycleProfile} cyclePolicy={cyclePolicy} />
             </If>
             <If when={alert()}>
               <TrustPrompt alert={alert()!} disabled={busy()} notice={notice()}
@@ -546,8 +544,7 @@ function App() {
                 recheckPermissions={() => { void refreshPermissions(false); }}
                 connecting={connecting()} notice={notice()} syncError={syncError()} refresh={() => run(refresh, "刷新失败")}
                 connect={connect} disconnect={disconnect} openSettings={() => settings.set(true)}
-                profile={cycleProfile} mouse={() => controls({ relativeMouse: !metrics().relativeMouse })}
-                mute={() => controls({ muted: !metrics().muted })} />
+                profile={cycleProfile} mouse={() => controls({ relativeMouse: !metrics().relativeMouse })} />
             </If>
             <If when={inSession()}>
               <MobileSessionView sessionId={metrics().peerDeviceId} profile={metrics().profile}
