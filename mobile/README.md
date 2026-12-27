@@ -36,4 +36,4 @@ node scripts/verify-mobile-isolation.mjs \
   --lib build/mobile-android/cmake-arm64-v8a/liblighthop_jni.so
 ```
 
-构建脚本下载并校验官方 NSH `v0.6.1` 嵌入归档 SHA-256 到已忽略的 `build/cache/`，仓库不提交二进制 SDK。架构取舍见[移动端主控专用薄宿主决策笔记](../.agents/notes/implemented/architecture/2026-12-25-mobile-controller-only-embed-hosts.md)。
+构建脚本下载并校验官方 NSH `v0.6.1` 嵌入归档 SHA-256 到已忽略的 `build/cache/`，仓库不提交二进制 SDK。`scripts/build-mobile-android.sh` 默认以 `ANDROID_SIGN_MODE=debug` 输出调试包 `lighthop-mobile-debug.apk`；`v*` tag 发布由 `.kiln/workflows/release.yml` 的独立 `android-apk` 任务（`cache: false`、仓库级 `android-release` 环境）先以 `ANDROID_SIGN_MODE=unsigned` 结合 Git tag 推导 `versionName` 与单调确定性 `versionCode`（`MAJOR*10000000 + MINOR*100000 + PATCH*100 + STAGE`，同版本重编一致），再在仅注入签名凭据 `env:` 的步骤中通过 `ANDROID_SIGN_MODE=sign-only` 解码临时 PKCS12 密钥库、启用 APK Signature Scheme v2/v3 签名、立即清理临时密钥，并以 `apksigner verify --verbose --print-certs` 强制核对证书 SHA-256 与 `ANDROID_CERT_SHA256`、包名 `dev.lighthop.mobile` 及版本字段一致（失败立即阻断发布，禁止回退 Debug 签名）。架构取舍见[移动端主控专用薄宿主决策笔记](../.agents/notes/implemented/architecture/2026-12-25-mobile-controller-only-embed-hosts.md)。

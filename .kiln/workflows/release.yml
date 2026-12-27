@@ -97,7 +97,6 @@ jobs:
             --lib build/mobile-android/cmake-arm64-v8a/liblighthop_jni.so
     outputs:
       linux_pkg: build/linux/Lighthop.tar.gz
-      android_apk: build/mobile-android/lighthop-mobile-debug.apk
 
   package-windows:
     runs-on: windows/amd64
@@ -196,16 +195,76 @@ jobs:
     outputs:
       dmg: build/macos/Lighthop.dmg
 
+  android-apk:
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: linux/amd64
+    container: docker.io/library/ubuntu@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09
+    runtimes: [node, cmake, ninja, sccache]
+    environment: android-release
+    inputs: ["**"]
+    network: true
+    cache: false
+    resources: { cpu: 3, memory: 5Gi }
+    timeout-minutes: 45
+    toolcache:
+      - { name: sccache, env: SCCACHE_DIR }
+      - { name: nsh-linux, env: NSH_CACHE_DIR }
+      - { name: android-sdk, env: ANDROID_HOME }
+    env:
+      DEBIAN_FRONTEND: noninteractive
+      CMAKE_BUILD_PARALLEL_LEVEL: "3"
+      RELEASE_TAG: ${{ github.ref_name }}
+    steps:
+      - name: Build unsigned aligned Android APK and audit symbol isolation
+        run: |
+          apt-get update -qq
+          apt-get install -y -qq --no-install-recommends \
+            build-essential ca-certificates curl git pkg-config \
+            openjdk-17-jdk-headless zip unzip
+          if [ ! -x "$NSH_CACHE_DIR/nsh/bin/nsh" ]; then
+            NSH_INSTALL_DIR="$NSH_CACHE_DIR/nsh" NSH_VERSION=v0.6.1 sh -c 'curl -fsSL https://nsh.dev/install.sh | sh'
+          fi
+          export PATH="$NSH_CACHE_DIR/nsh/bin:$PATH"
+          if [ ! -d "$ANDROID_HOME/ndk/27.2.12479018" ] || [ ! -d "$ANDROID_HOME/platforms/android-35" ] || [ ! -d "$ANDROID_HOME/build-tools/35.0.0" ]; then
+            mkdir -p "$ANDROID_HOME/cmdline-tools"
+            if [ ! -x "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" ]; then
+              curl -fsSL -o /tmp/cmdline-tools.zip https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip
+              rm -rf /tmp/cmdline-tools-extract "$ANDROID_HOME/cmdline-tools/latest"
+              unzip -q /tmp/cmdline-tools.zip -d /tmp/cmdline-tools-extract
+              mv /tmp/cmdline-tools-extract/cmdline-tools "$ANDROID_HOME/cmdline-tools/latest"
+              rm -rf /tmp/cmdline-tools.zip /tmp/cmdline-tools-extract
+            fi
+            yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$ANDROID_HOME" --licenses >/dev/null 2>&1 || true
+            "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$ANDROID_HOME" \
+              "ndk;27.2.12479018" "platforms;android-35" "build-tools;35.0.0"
+          fi
+          ANDROID_SIGN_MODE=unsigned bash scripts/build-mobile-android.sh
+          node scripts/verify-mobile-isolation.mjs \
+            --lib build/mobile-android/cmake-arm64-v8a/core/liblighthop_core.a \
+            --lib build/mobile-android/cmake-arm64-v8a/liblighthop_jni.so
+      - name: Sign and verify release Android APK
+        env:
+          ANDROID_SIGN_MODE: sign-only
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ vars.ANDROID_KEY_ALIAS }}
+          ANDROID_CERT_SHA256: ${{ vars.ANDROID_CERT_SHA256 }}
+        run: |
+          bash scripts/build-mobile-android.sh
+    outputs:
+      apk: build/mobile-android/lighthop-mobile-release.apk
+
   publish:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [server-relay, package-linux, package-windows, macos-dmg]
+    needs: [server-relay, package-linux, package-windows, macos-dmg, android-apk]
     environment: release
     release:
       assets:
         - { from: server-relay.server, archive: none, name: "lighthop-server-${{ matrix.goos }}-${{ matrix.goarch }}" }
         - { from: server-relay.relay, archive: none, name: "lighthop-relay-${{ matrix.goos }}-${{ matrix.goarch }}" }
         - { from: package-linux.linux_pkg, archive: none, name: Lighthop-linux-amd64.tar.gz }
-        - { from: package-linux.android_apk, archive: none, name: lighthop-android-arm64.apk }
+        - { from: android-apk.apk, archive: none, name: lighthop-android-arm64.apk }
         - { from: package-windows.windows_pkg, archive: none, name: Lighthop-windows-amd64.zip }
         - { from: macos-dmg.dmg, archive: none, name: Lighthop-macos-arm64 }
       github: {}
