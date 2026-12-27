@@ -79,7 +79,7 @@ jobs:
           PG_BIN="$(ls -d /usr/lib/postgresql/*/bin | sort -V | tail -n 1)"
           d="$PWD"; while [ "$d" != "/" ]; do chmod a+rx "$d"; d="$(dirname "$d")"; done
           chmod -R a+rX scripts protocol app build
-          su -s /bin/bash postgres -c "export PATH='$PG_BIN:$PATH'; cd '$PWD'; bash scripts/verify-linux-desktop.sh --require-postgres"
+          su -s /bin/bash postgres -c "export TMPDIR=/tmp PATH='$PG_BIN:$PATH'; cd '$PWD'; bash scripts/verify-linux-desktop.sh --require-postgres"
           bash scripts/build-linux.sh
           bash scripts/verify-linux-package.sh
           bash scripts/verify-android-network.sh

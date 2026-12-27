@@ -499,74 +499,109 @@ lh_error_t SealedFileKeyStore::ensure_master_key_locked(std::array<std::uint8_t,
 
 #if defined(__APPLE__)
     if (use_os_keychain_) {
-        const std::string account = "lighthop.master." + blake2b_256_hex(std::span<const std::uint8_t>(
-            reinterpret_cast<const std::uint8_t*>(dir_.data()), dir_.size())).substr(0, 16);
-        CFStringRef svc = CFStringCreateWithCString(nullptr, "io.github.hewenyu.lighthop.keystore", kCFStringEncodingUTF8);
-        CFStringRef acct = CFStringCreateWithCString(nullptr, account.c_str(), kCFStringEncodingUTF8);
-        const void* qkeys[] = {kSecClass, kSecAttrService, kSecAttrAccount, kSecReturnData, kSecMatchLimit};
-        const void* qvals[] = {kSecClassGenericPassword, svc, acct, kCFBooleanTrue, kSecMatchLimitOne};
-        CFDictionaryRef query = CFDictionaryCreate(nullptr, qkeys, qvals, 5, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
-        CFTypeRef result = nullptr;
-        const OSStatus st = SecItemCopyMatching(query, &result);
-        CFRelease(query);
-        if (st == errSecSuccess && result != nullptr) {
-            CFDataRef data = static_cast<CFDataRef>(result);
-            if (CFDataGetLength(data) == 32) {
-                const auto* ptr = CFDataGetBytePtr(data);
-                std::copy(ptr, ptr + 32, master_key_.begin());
-                key_loaded_ = true;
-                key_out = master_key_;
+        bool keychain_ready = true;
+#if !defined(TARGET_OS_IPHONE) || !TARGET_OS_IPHONE
+        struct ScopedNoKeychainInteraction {
+            Boolean prev = true;
+            ScopedNoKeychainInteraction() noexcept {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+                (void)SecKeychainGetUserInteractionAllowed(&prev);
+                (void)SecKeychainSetUserInteractionAllowed(false);
+#pragma clang diagnostic pop
+            }
+            ~ScopedNoKeychainInteraction() noexcept {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+                (void)SecKeychainSetUserInteractionAllowed(prev);
+#pragma clang diagnostic pop
+            }
+        } no_ui_guard;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        SecKeychainRef default_kc = nullptr;
+        SecKeychainStatus kc_status = 0;
+        if (SecKeychainCopyDefault(&default_kc) != errSecSuccess || default_kc == nullptr) {
+            keychain_ready = false;
+        } else {
+            const OSStatus st_rc = SecKeychainGetStatus(default_kc, &kc_status);
+            CFRelease(default_kc);
+            if (st_rc != errSecSuccess || (kc_status & kSecUnlockStateStatus) == 0u) {
+                keychain_ready = false;
+            }
+        }
+#pragma clang diagnostic pop
+#endif
+        if (keychain_ready) {
+            const std::string account = "lighthop.master." + blake2b_256_hex(std::span<const std::uint8_t>(
+                reinterpret_cast<const std::uint8_t*>(dir_.data()), dir_.size())).substr(0, 16);
+            CFStringRef svc = CFStringCreateWithCString(nullptr, "io.github.hewenyu.lighthop.keystore", kCFStringEncodingUTF8);
+            CFStringRef acct = CFStringCreateWithCString(nullptr, account.c_str(), kCFStringEncodingUTF8);
+            const void* qkeys[] = {kSecClass, kSecAttrService, kSecAttrAccount, kSecReturnData, kSecMatchLimit};
+            const void* qvals[] = {kSecClassGenericPassword, svc, acct, kCFBooleanTrue, kSecMatchLimitOne};
+            CFDictionaryRef query = CFDictionaryCreate(nullptr, qkeys, qvals, 5, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+            CFTypeRef result = nullptr;
+            const OSStatus st = SecItemCopyMatching(query, &result);
+            CFRelease(query);
+            if (st == errSecSuccess && result != nullptr) {
+                CFDataRef data = static_cast<CFDataRef>(result);
+                if (CFDataGetLength(data) == 32) {
+                    const auto* ptr = CFDataGetBytePtr(data);
+                    std::copy(ptr, ptr + 32, master_key_.begin());
+                    key_loaded_ = true;
+                    key_out = master_key_;
+                    CFRelease(result);
+                    CFRelease(svc);
+                    CFRelease(acct);
+                    return LH_OK;
+                }
                 CFRelease(result);
+            }
+            bool have_key = false;
+            std::vector<std::uint8_t> existing_file;
+            if (read_file_bytes(key_file, existing_file, found) && found && existing_file.size() == 32u) {
+                std::copy(existing_file.begin(), existing_file.end(), master_key_.begin());
+                secure_zero(existing_file.data(), existing_file.size());
+                have_key = true;
+            }
+            if (!have_key && !random_bytes(master_key_.data(), master_key_.size())) {
                 CFRelease(svc);
                 CFRelease(acct);
-                return LH_OK;
+                return LH_ERR_CRYPTO;
             }
-            CFRelease(result);
-        }
-        bool have_key = false;
-        std::vector<std::uint8_t> existing_file;
-        if (read_file_bytes(key_file, existing_file, found) && found && existing_file.size() == 32u) {
-            std::copy(existing_file.begin(), existing_file.end(), master_key_.begin());
-            secure_zero(existing_file.data(), existing_file.size());
-            have_key = true;
-        }
-        if (!have_key && !random_bytes(master_key_.data(), master_key_.size())) {
+            CFDataRef secret_data = CFDataCreate(nullptr, master_key_.data(), 32);
+#if defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE
+            const void* akeys[] = {kSecClass, kSecAttrService, kSecAttrAccount, kSecValueData, kSecAttrAccessible};
+            const void* avals[] = {kSecClassGenericPassword, svc, acct, secret_data, kSecAttrAccessibleWhenUnlockedThisDeviceOnly};
+            CFDictionaryRef attrs = CFDictionaryCreate(nullptr, akeys, avals, 5, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+#else
+            const void* akeys[] = {kSecClass, kSecAttrService, kSecAttrAccount, kSecValueData};
+            const void* avals[] = {kSecClassGenericPassword, svc, acct, secret_data};
+            CFDictionaryRef attrs = CFDictionaryCreate(nullptr, akeys, avals, 4, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+#endif
+            const OSStatus add_st = SecItemAdd(attrs, nullptr);
+            CFRelease(attrs);
+            CFRelease(secret_data);
             CFRelease(svc);
             CFRelease(acct);
-            return LH_ERR_CRYPTO;
-        }
-        CFDataRef secret_data = CFDataCreate(nullptr, master_key_.data(), 32);
-#if defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE
-        const void* akeys[] = {kSecClass, kSecAttrService, kSecAttrAccount, kSecValueData, kSecAttrAccessible};
-        const void* avals[] = {kSecClassGenericPassword, svc, acct, secret_data, kSecAttrAccessibleWhenUnlockedThisDeviceOnly};
-        CFDictionaryRef attrs = CFDictionaryCreate(nullptr, akeys, avals, 5, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
-#else
-        const void* akeys[] = {kSecClass, kSecAttrService, kSecAttrAccount, kSecValueData};
-        const void* avals[] = {kSecClassGenericPassword, svc, acct, secret_data};
-        CFDictionaryRef attrs = CFDictionaryCreate(nullptr, akeys, avals, 4, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
-#endif
-        const OSStatus add_st = SecItemAdd(attrs, nullptr);
-        CFRelease(attrs);
-        CFRelease(secret_data);
-        CFRelease(svc);
-        CFRelease(acct);
-        if (add_st == errSecSuccess) {
+            if (add_st == errSecSuccess) {
+                key_loaded_ = true;
+                key_out = master_key_;
+                return LH_OK;
+            }
+            if (have_key) {
+                key_loaded_ = true;
+                key_out = master_key_;
+                return LH_OK;
+            }
+            if (!write_file_owner_only(key_file, master_key_)) {
+                secure_zero(master_key_.data(), master_key_.size());
+                return LH_ERR_IO;
+            }
             key_loaded_ = true;
             key_out = master_key_;
             return LH_OK;
         }
-        if (have_key) {
-            key_loaded_ = true;
-            key_out = master_key_;
-            return LH_OK;
-        }
-        if (!write_file_owner_only(key_file, master_key_)) {
-            secure_zero(master_key_.data(), master_key_.size());
-            return LH_ERR_IO;
-        }
-        key_loaded_ = true;
-        key_out = master_key_;
-        return LH_OK;
     }
 #else
     (void)use_os_keychain_;

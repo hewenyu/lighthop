@@ -15,6 +15,9 @@
 #include <string>
 #include <thread>
 #include <vector>
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#endif
 
 #define CHECK(cond)                                                               \
     do {                                                                          \
@@ -335,6 +338,53 @@ int test_concurrent_encrypt_rekey_unique_nonces() {
     return 0;
 }
 
+#if defined(__APPLE__) && (!defined(TARGET_OS_IPHONE) || !TARGET_OS_IPHONE)
+int test_macos_keychain_isolated_home_fallback() {
+    const auto base = std::filesystem::temp_directory_path() / ("lighthop-kc-iso-" + crypto::random_hex(6));
+    const auto fake_home = base / "home";
+    const auto state_dir = base / "state";
+    std::error_code ec;
+    std::filesystem::remove_all(base, ec);
+    std::filesystem::create_directories(fake_home, ec);
+    CHECK(!ec);
+
+    const char* prev_home = std::getenv("HOME");
+    const std::string saved_home = prev_home != nullptr ? std::string(prev_home) : std::string{};
+    const bool had_home = prev_home != nullptr;
+    struct HomeGuard {
+        bool had;
+        std::string saved;
+        std::filesystem::path dir;
+        ~HomeGuard() {
+            if (had) ::setenv("HOME", saved.c_str(), 1);
+            else ::unsetenv("HOME");
+            std::error_code rm_ec;
+            std::filesystem::remove_all(dir, rm_ec);
+        }
+    } guard{had_home, saved_home, base};
+
+    CHECK(::setenv("HOME", fake_home.c_str(), 1) == 0);
+    crypto::Ed25519KeyPair id1, id2;
+    {
+        crypto::SealedFileKeyStore ks(state_dir.string(), true);
+        CHECK(ks.load_or_create_device_identity("device", id1) == LH_OK);
+        const auto payload = to_bytes("ISOLATED_HOME_FALLBACK_TOKEN");
+        CHECK(ks.save_secret_blob("token", payload) == LH_OK);
+    }
+    {
+        crypto::SealedFileKeyStore ks(state_dir.string(), true);
+        CHECK(ks.load_or_create_device_identity("device", id2) == LH_OK);
+        CHECK(id1.pk == id2.pk);
+        std::vector<std::uint8_t> loaded;
+        bool found = false;
+        CHECK(ks.load_secret_blob("token", loaded, found) == LH_OK);
+        CHECK(found);
+        CHECK(std::string(loaded.begin(), loaded.end()) == "ISOLATED_HOME_FALLBACK_TOKEN");
+    }
+    return 0;
+}
+#endif
+
 }
 
 int main() {
@@ -342,6 +392,9 @@ int main() {
     if (test_negative_tamper_poison_replay_and_tofu() != 0) return 1;
     if (test_sealed_file_keystore_no_plaintext_seed() != 0) return 1;
     if (test_concurrent_encrypt_rekey_unique_nonces() != 0) return 1;
+#if defined(__APPLE__) && (!defined(TARGET_OS_IPHONE) || !TARGET_OS_IPHONE)
+    if (test_macos_keychain_isolated_home_fallback() != 0) return 1;
+#endif
     std::puts("e2ee_test: ok");
     return 0;
 }

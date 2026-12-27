@@ -29,6 +29,7 @@ jobs:
             "+refs/heads/${{ github.base_ref }}:refs/remotes/origin/${{ github.base_ref }}"
           git update-ref refs/heads/kiln-head refs/kiln/head
           git symbolic-ref HEAD refs/heads/kiln-head
+          git read-tree HEAD
       - name: Download Go module metadata for boundary gate
         run: go mod download
       - name: Run governance gates (push)

@@ -203,7 +203,7 @@ async function main() {
   const spawnDaemon = (name, endpointFile, stateDir) => {
     const child = spawn(daemonPath, ['--endpoint-file', endpointFile, '--max-lifetime-ms', '90000'], {
       stdio: ['pipe', 'pipe', 'pipe'],
-      env: { ...process.env, LIGHTHOP_STATE_DIR: stateDir },
+      env: { ...process.env, LIGHTHOP_STATE_DIR: stateDir, LIGHTHOP_DISABLE_OS_KEYCHAIN: '1' },
     })
     let buf = ''
     child.stdout.on('data', (c) => { buf += c.toString('utf8') })

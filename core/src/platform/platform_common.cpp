@@ -191,8 +191,10 @@ bool verify_unattended_auth_frame(
 }
 
 lh_error_t check_role_supported(std::uint32_t role) noexcept {
-    if (kControllerOnlyBuild && role == LH_ROLE_HOST) {
-        return LH_ERR_UNSUPPORTED_ROLE;
+    if constexpr (kControllerOnlyBuild) {
+        if (role == LH_ROLE_HOST) {
+            return LH_ERR_UNSUPPORTED_ROLE;
+        }
     }
     if (role != LH_ROLE_CONTROLLER && role != LH_ROLE_HOST) {
         return LH_ERR_INVALID_ARG;
