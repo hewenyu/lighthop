@@ -218,3 +218,5 @@ jobs:
             --self-test build/core/liblighthop_core.a \
             --lib build/mobile-ios/core/liblighthop_core.a \
             --lib build/mobile-ios/LighthopMobile.app/LighthopMobile
+          bash scripts/build-macos.sh
+          bash scripts/verify-macos-package.sh

@@ -127,6 +127,14 @@ std::optional<std::uint16_t> hid_to_macos_keycode(std::uint16_t hid_usage) noexc
     return std::nullopt;
 }
 
+std::uint16_t macos_keycode_to_hid(std::uint16_t mac_keycode) noexcept {
+    if (mac_keycode == 0x36u) return 0xE7u;
+    for (const auto& p : kMacKeyMap) {
+        if (p.keycode == mac_keycode) return p.hid;
+    }
+    return 0u;
+}
+
 std::optional<std::uint16_t> hid_to_win_scancode(std::uint16_t hid_usage, bool& out_extended) noexcept {
     for (const auto& p : kWinKeyMap) {
         if (p.hid == hid_usage) {

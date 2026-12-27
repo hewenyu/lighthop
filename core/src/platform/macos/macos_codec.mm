@@ -291,35 +291,43 @@ public:
         }
 
         if (!sps.empty() && !pps.empty()) {
-            CMVideoFormatDescriptionRef new_fmt = NULL;
-            OSStatus fs = noErr;
-            if (codec_ == av::VideoCodec::H264_420) {
-                const uint8_t* ptrs[2] = {sps.data(), pps.data()};
-                const size_t szs[2] = {sps.size(), pps.size()};
-                fs = CMVideoFormatDescriptionCreateFromH264ParameterSets(
-                    kCFAllocatorDefault, 2, ptrs, szs, 4, &new_fmt);
-            } else if (!vps.empty()) {
-                const uint8_t* ptrs[3] = {vps.data(), sps.data(), pps.data()};
-                const size_t szs[3] = {vps.size(), sps.size(), pps.size()};
-                fs = CMVideoFormatDescriptionCreateFromHEVCParameterSets(
-                    kCFAllocatorDefault, 3, ptrs, szs, 4, nullptr, &new_fmt);
-            } else {
-                return LH_ERR_INVALID_ARG;
-            }
-            if (fs != noErr || new_fmt == NULL) return LH_ERR_INVALID_ARG;
-            destroy();
-            fmt_ = new_fmt;
-            NSDictionary* attrs = @{
-                (__bridge NSString*)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_32BGRA)
-            };
-            VTDecompressionOutputCallbackRecord rec{};
-            rec.decompressionOutputCallback = &MacVideoDecoder::output_cb;
-            rec.decompressionOutputRefCon = this;
-            const OSStatus ds = VTDecompressionSessionCreate(
-                kCFAllocatorDefault, fmt_, NULL, (__bridge CFDictionaryRef)attrs, &rec, &session_);
-            if (ds != noErr || session_ == NULL) {
+            const bool need_recreate = (session_ == NULL || fmt_ == NULL || active_codec_ != codec_ ||
+                                        sps != last_sps_ || pps != last_pps_ || vps != last_vps_);
+            if (need_recreate) {
+                CMVideoFormatDescriptionRef new_fmt = NULL;
+                OSStatus fs = noErr;
+                if (codec_ == av::VideoCodec::H264_420) {
+                    const uint8_t* ptrs[2] = {sps.data(), pps.data()};
+                    const size_t szs[2] = {sps.size(), pps.size()};
+                    fs = CMVideoFormatDescriptionCreateFromH264ParameterSets(
+                        kCFAllocatorDefault, 2, ptrs, szs, 4, &new_fmt);
+                } else if (!vps.empty()) {
+                    const uint8_t* ptrs[3] = {vps.data(), sps.data(), pps.data()};
+                    const size_t szs[3] = {vps.size(), sps.size(), pps.size()};
+                    fs = CMVideoFormatDescriptionCreateFromHEVCParameterSets(
+                        kCFAllocatorDefault, 3, ptrs, szs, 4, nullptr, &new_fmt);
+                } else {
+                    return LH_ERR_INVALID_ARG;
+                }
+                if (fs != noErr || new_fmt == NULL) return LH_ERR_INVALID_ARG;
                 destroy();
-                return LH_ERR_IO;
+                fmt_ = new_fmt;
+                NSDictionary* attrs = @{
+                    (__bridge NSString*)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_32BGRA)
+                };
+                VTDecompressionOutputCallbackRecord rec{};
+                rec.decompressionOutputCallback = &MacVideoDecoder::output_cb;
+                rec.decompressionOutputRefCon = this;
+                const OSStatus ds = VTDecompressionSessionCreate(
+                    kCFAllocatorDefault, fmt_, NULL, (__bridge CFDictionaryRef)attrs, &rec, &session_);
+                if (ds != noErr || session_ == NULL) {
+                    destroy();
+                    return LH_ERR_IO;
+                }
+                active_codec_ = codec_;
+                last_sps_ = sps;
+                last_pps_ = pps;
+                last_vps_ = vps;
             }
         }
 
@@ -399,9 +407,16 @@ private:
             CFRelease(fmt_);
             fmt_ = NULL;
         }
+        last_sps_.clear();
+        last_pps_.clear();
+        last_vps_.clear();
     }
 
     av::VideoCodec codec_ = av::VideoCodec::H264_420;
+    av::VideoCodec active_codec_ = av::VideoCodec::H264_420;
+    std::vector<std::uint8_t> last_sps_;
+    std::vector<std::uint8_t> last_pps_;
+    std::vector<std::uint8_t> last_vps_;
     CMVideoFormatDescriptionRef fmt_ = NULL;
     VTDecompressionSessionRef session_ = NULL;
     std::mutex mu_;

@@ -18,7 +18,7 @@
 
 ## 桌面会话
 
-完整桌面包在 Linux 使用 `LIGHTHOP_ENABLE_X11=ON`，在 Windows 默认启用 MediaFoundation H.264 编解码、DXGI/GDI 采集与原生 Win32 `ViewerWindow`。可选的 Linux X11 适配器动态链接系统 Xlib、XTest、Xfixes、OpenH264 和 libyuv。无头 Linux 构建默认关闭 `LIGHTHOP_ENABLE_X11`，`LIGHTHOP_CONTROLLER_ONLY=ON` 始终裁剪被控端。启动器通过 `--until-stdin-closes` 将核心生命周期绑定到自身，并将独立的回环 IPC 端点交给界面。
+完整桌面包在 Linux 使用 `LIGHTHOP_ENABLE_X11=ON`，在 Windows 默认启用 MediaFoundation H.264 编解码、DXGI/GDI 采集与原生 Win32 `ViewerWindow`，在 macOS 默认启用 ScreenCaptureKit 采集、VideoToolbox H.264 编解码与 Metal `ViewerWindow`（守护进程主线程泵送 AppKit/RunLoop）。可选的 Linux X11 适配器动态链接系统 Xlib、XTest、Xfixes、OpenH264 和 libyuv。无头 Linux 构建默认关闭 `LIGHTHOP_ENABLE_X11`，`LIGHTHOP_CONTROLLER_ONLY=ON` 始终裁剪被控端。启动器通过 `--until-stdin-closes` 将核心生命周期绑定到自身，并将独立的回环 IPC 端点交给界面。
 
 `server.configure` 的 `desktop: true` 启用桌面会话，须显式提供 `canHost: true` 才允许共享。`devices.set_host_enabled` 更新当前设备的注册信息，关闭时先拒绝新连接并断开当前会话。`devices.rename` 更新显示名称，保持设备 ID 和密钥不变。
 
@@ -45,7 +45,7 @@ X11 远控窗口按住键鼠或 Android 长按拖动时，主控周期发送 `kI
 - `include/lighthop/transport.hpp`、`src/transport.cpp`、`include/lighthop/stun.hpp`、`src/stun.cpp`：P2P UDP 打洞与盲中继（UDP/WSS）无缝热迁移。
 - `include/lighthop/mux.hpp`、`src/mux.cpp`、`include/lighthop/input_ledger.hpp`、`src/input_ledger.cpp`、`include/lighthop/clipboard_sync.hpp`、`src/clipboard_sync.cpp`、`include/lighthop/mobile_touch.hpp`、`src/mobile_touch.cpp`：优先级多路复用、反卡键账本、纯文本剪贴板同步与移动端触控状态机。
 - `include/lighthop/audio_codec.hpp`、`src/audio_codec.cpp`、`include/lighthop/av_pipeline.hpp`、`src/av_pipeline.cpp`：`libopus` 48kHz 编解码与音画同步双档位（`LH_PROFILE_OFFICE` / `LH_PROFILE_GAMING`）。
-- `include/lighthop/platform.hpp`、`src/platform/`：macOS（ScreenCaptureKit / VideoToolbox / Metal / CGEvent / Launchd）与 Windows（DXGI 抓屏与 GDI 回退、MediaFoundation H.264 编解码、WASAPI 回环、GDI `StretchDIBits` `ViewerWindow`、Session 0 Named Pipe 与原生 `Lighthop.exe` 启动器）适配器；`LIGHTHOP_CONTROLLER_ONLY=ON` 时裁剪全部被控端实现。
+- `include/lighthop/platform.hpp`、`src/platform/`：macOS（ScreenCaptureKit / VideoToolbox / Metal `ViewerWindow` / CGEvent / Launchd / Mach-O 启动器）与 Windows（DXGI 抓屏与 GDI 回退、MediaFoundation H.264 编解码、WASAPI 回环、GDI `StretchDIBits` `ViewerWindow`、Session 0 Named Pipe 与原生 `Lighthop.exe` 启动器）适配器；`LIGHTHOP_CONTROLLER_ONLY=ON` 时裁剪全部被控端实现。
 - `src/ipc_server.cpp`、`src/ipc_daemon.cpp`：跨平台非阻塞 `poll`/`WSAPoll` RFC 6455 WebSocket 鉴权 IPC 服务与独立守护进程。
 - `include/lighthop/wire.hpp`、`src/wire.cpp`：Wire v1 头部编解码、整帧校验与同端口 STUN 分流。
 

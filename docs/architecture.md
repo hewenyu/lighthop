@@ -43,7 +43,7 @@ flowchart LR
 
 - **端到端加密边界**：会话密钥仅在主控端与被控端协商与持有；无论接入公共还是私有 `Relay`，中继节点只能看到并转发加密密文，无法解密画面、音频、输入事件或剪贴板内容。
 - **控制与中继独立部署**：`Server` 不承载媒体数据面流量，可独立扩缩容与自托管；`Relay` 可独立增删并支持公共与私有节点共存。
-- **媒体与输入**：NSH 负责会话控制与状态展示。Linux 与 Android 的 H.264 画面在原生组件与核心之间传递，指针和键盘事件沿加密会话返回被控端。平台能力见 [core/README.md](../core/README.md) 和 [mobile/README.md](../mobile/README.md)。
+- **媒体与输入**：NSH 负责会话控制与状态展示。Linux、Windows、macOS 与 Android 的 H.264 画面在原生组件与核心之间传递，指针和键盘事件沿加密会话返回被控端。平台能力见 [core/README.md](../core/README.md) 和 [mobile/README.md](../mobile/README.md)。
 - **免设备码直连**：主控端通过自托管 `Server` 获取个人名下在线设备列表后直接发起连接，不依赖临时设备码配对。
 
 ## 工程模块与协议边界
@@ -70,3 +70,4 @@ flowchart LR
 - [优先级多路复用、音画同步与反卡键输入账本](../.agents/notes/implemented/architecture/2026-12-25-priority-mux-av-sync-and-anti-stuck-input.md)
 - [桌面原生宿主适配器与无人值守权限拆分](../.agents/notes/implemented/architecture/2026-12-25-desktop-native-host-and-unattended-privilege-split.md)
 - [移动端主控专用薄宿主与二进制隔离门禁](../.agents/notes/implemented/architecture/2026-12-25-mobile-controller-only-embed-hosts.md)
+- [Windows 与 macOS 原生桌面串流及 Kiln 全平台打包流水线](../.agents/notes/implemented/architecture/2026-12-27-windows-and-macos-native-desktop-streaming-and-kiln-packaging.md)
