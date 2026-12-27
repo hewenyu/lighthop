@@ -18,6 +18,8 @@
 
 ## 桌面会话
 
+登录、设备查询与连接等控制请求在有界队列中串行执行。IPC 收发线程可同时响应 `engine.status` 和输入请求。回复按连接和请求 ID 配对，可能与请求顺序不同。连接关闭时清除该连接的排队请求，丢弃迟到回复。
+
 完整桌面包在 Linux 使用 `LIGHTHOP_ENABLE_X11=ON`，在 Windows 默认启用 MediaFoundation H.264 编解码、DXGI/GDI 采集与原生 Win32 `ViewerWindow`，在 macOS 默认启用 ScreenCaptureKit 采集、VideoToolbox H.264 编解码与 Metal `ViewerWindow`（守护进程主线程泵送 AppKit/RunLoop）。可选的 Linux X11 适配器动态链接系统 Xlib、XTest、Xfixes、OpenH264 和 libyuv。无头 Linux 构建默认关闭 `LIGHTHOP_ENABLE_X11`，`LIGHTHOP_CONTROLLER_ONLY=ON` 始终裁剪被控端。启动器通过 `--until-stdin-closes` 将核心生命周期绑定到自身，并将独立的回环 IPC 端点交给界面。
 
 `server.configure` 的 `desktop: true` 启用桌面会话，须显式提供 `canHost: true` 才允许共享。`devices.set_host_enabled` 更新当前设备的注册信息，关闭时先拒绝新连接并断开当前会话。`devices.rename` 更新显示名称，保持设备 ID 和密钥不变。
@@ -25,6 +27,10 @@
 信令应答后，被控端分别等待握手首包和 `kInnerSessionReady`，每段最多等待 3.5 秒。首包通过验证后进入第二段，重复首包不会延长等待时间。主控端等待信令应答超时，或任一端在应答后建立会话失败时，仍在线的一端通过 `signal.bye` 通知服务端释放对应会话的主机占用。
 
 正常断开时，核心通过加密数据通道发送无载荷的 `kInnerSessionEnd`，并在信令连接可用时发送 `signal.bye`。接收端结束对应会话并释放输入。连续约 30 秒未收到对端的有效数据包（包括心跳）时也会结束会话。
+
+直连超时后，已预绑定 UDP 中继的客户端用原会话和角色重新绑定。中继绑定和加密路径探测共用会话接收循环。只有在原路径仍然超时，且收到对端匹配的 `PATH_RESPONSE` 时，核心才切换到优先级较低的中继路径。私有中继重新绑定需要有效票据。
+
+`session.send_clipboard` 的去重记录和未完成分块只属于当前远控会话。`sent: true` 表示所有分块均已交给本机传输层，对端完成重组后发出 `clipboard.received`。同一会话内跳过重复文本时返回 `sent: false`，本机发送失败后可重试相同文本。
 
 `devices.list` 和 `devices.connect` 先用当前登录会话请求设备列表。如果本机已关闭远控、服务端仍标记为可被控，核心先同步关闭状态。同步此变更、信令 WebSocket 已断开或服务端未将本机列为在线时，核心用原设备身份重建连接。新连接发送 `ping`，收到服务端的 `pong`、在线状态或连接请求后才确认上线，再读取最新列表。刷新不会开启远控。
 
