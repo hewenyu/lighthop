@@ -1,0 +1,51 @@
+name: docker
+on:
+  push:
+    tags: ["v*"]
+  pull_request: {}
+jobs:
+  image:
+    runs-on: linux/${{ matrix.arch }}
+    container: docker.io/library/golang@sha256:2920bb124f1a2e12a1d39f0cab756ae0068441ee1da7655dec7f5e374944095b
+    buildkit: true
+    network: true
+    resources: { cpu: 1, memory: 1Gi }
+    timeout-minutes: 30
+    strategy:
+      max-parallel: 1
+      matrix:
+        arch: [arm64, amd64]
+    toolcache:
+      - { name: gomod, env: GOMODCACHE }
+      - { name: gocache, env: GOCACHE }
+    env:
+      GOTOOLCHAIN: local
+      TARGETPLATFORM: linux/${{ matrix.arch }}
+      VERSION: ${{ github.ref_name }}
+      SOURCE_DATE_EPOCH: ${{ kiln.commit_time }}
+    steps:
+      - name: Build and verify Lighthop OCI image (linux/${{ matrix.arch }})
+        run: |
+          buildctl build --progress plain \
+            --frontend dockerfile.v0 --local context=. --local dockerfile=deploy \
+            --opt platform="$TARGETPLATFORM" \
+            --opt build-arg:VERSION="$VERSION" \
+            --opt build-arg:SOURCE_DATE_EPOCH="$SOURCE_DATE_EPOCH" \
+            --output type=oci,dest=out/image,tar=false,rewrite-timestamp=true
+          go run ./deploy/verify-oci out/image "${{ matrix.arch }}"
+    outputs:
+      image: out/image/
+
+  publish:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [image]
+    environment: docker-release
+    release:
+      images:
+        - from: image.image
+          name: docker.io/${{ vars.DOCKERHUB_NAMESPACE }}/lighthop
+          tags: ["${{ github.ref_name }}"]
+          floating-tags: [latest]
+          username: ${{ vars.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+          sign: none

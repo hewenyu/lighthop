@@ -38,7 +38,29 @@ Android 在直连、UDP 中继和 WebSocket 中继下都可以用触控板移动
 
 ## 开发与部署
 
-环境依赖、构建与测试命令见 [docs/development.md](docs/development.md)；组件边界见 [docs/architecture.md](docs/architecture.md)；部署与无人值守配置见 [deploy-server.md](docs/cookbook/deploy-server.md)、[deploy-relay.md](docs/cookbook/deploy-relay.md) 与 [desktop-unattended.md](docs/cookbook/desktop-unattended.md)。
+官方多架构容器镜像（`linux/amd64`、`linux/arm64`）发布于 Docker Hub [`hewenyulucky/lighthop`](https://hub.docker.com/r/hewenyulucky/lighthop)，同一镜像按启动角色分别运行独立的控制服务端或盲转发中继，与 GitHub Release 多平台二进制保持相同版本号：
+
+```sh
+# 使用 Docker Compose（支持单部署 Server、单部署 Relay、同机或跨机部署）
+cd deploy
+cp server.json.example server.json
+cp relay.json.example relay.json
+docker compose up -d
+
+# 或直接通过 docker run 启动指定角色
+docker run -d --name lighthop-server --restart unless-stopped \
+  -p 8443:8443/tcp \
+  -v "$PWD/server.json:/etc/lighthop/server.json:ro" \
+  -v lighthop-server-data:/var/lib/lighthop \
+  hewenyulucky/lighthop:latest server serve --config /etc/lighthop/server.json
+
+docker run -d --name lighthop-relay --restart unless-stopped \
+  -p 9443:9443/tcp -p 9444:9444/udp \
+  -v "$PWD/relay.json:/etc/lighthop/relay.json:ro" \
+  hewenyulucky/lighthop:latest relay serve --config /etc/lighthop/relay.json
+```
+
+环境依赖、构建与测试命令见 [docs/development.md](docs/development.md)；组件边界见 [docs/architecture.md](docs/architecture.md)；完整 Docker / 二进制部署、升级、备份与回滚指南见 [deploy-server.md](docs/cookbook/deploy-server.md)、[deploy-relay.md](docs/cookbook/deploy-relay.md) 与 [desktop-unattended.md](docs/cookbook/desktop-unattended.md)。
 
 ## 许可证 (License)
 

@@ -1,0 +1,26 @@
+{
+  "listen_addr": "0.0.0.0:8443",
+  "public_url": "https://control.example.com:8443",
+  "database": {
+    "driver": "sqlite",
+    "path": "/var/lib/lighthop/server.db"
+  },
+  "auth": {
+    "allow_registration": false,
+    "trusted_proxies": ["127.0.0.1/32", "::1/128"]
+  },
+  "admin": {
+    "runtime_dir": "/run/lighthop"
+  },
+  "relays": [
+    {
+      "id": "relay-1",
+      "name": "Primary Relay",
+      "udp_addr": "relay.example.com:9444",
+      "wss_url": "wss://relay.example.com:9443/relay/v1/ws",
+      "mode": "public",
+      "enabled": true,
+      "max_bps": 20000000
+    }
+  ]
+}
