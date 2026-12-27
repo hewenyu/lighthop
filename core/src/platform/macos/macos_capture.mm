@@ -1,6 +1,7 @@
 #include "lighthop/platform.hpp"
 
 #import <AppKit/AppKit.h>
+#import <ApplicationServices/ApplicationServices.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <CoreMedia/CoreMedia.h>
 #import <CoreVideo/CoreVideo.h>
@@ -293,6 +294,39 @@ std::unique_ptr<IScreenCapturer> create_platform_screen_capturer() {
 
 std::unique_ptr<IAudioCapturer> create_platform_audio_capturer() {
     return std::make_unique<MacAudioCapturer>();
+}
+
+lh_error_t open_host_permission_settings(std::string_view target) {
+    if (target == "screen_capture") {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            @autoreleasepool {
+                if (!CGPreflightScreenCaptureAccess()) {
+                    (void)CGRequestScreenCaptureAccess();
+                }
+                NSURL* url = [NSURL URLWithString:@"x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"];
+                if (url != nil) {
+                    [[NSWorkspace sharedWorkspace] openURL:url];
+                }
+            }
+        });
+        return LH_OK;
+    }
+    if (target == "accessibility") {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            @autoreleasepool {
+                if (!AXIsProcessTrusted()) {
+                    NSDictionary* opts = @{(__bridge NSString*)kAXTrustedCheckOptionPrompt: @YES};
+                    (void)AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef)opts);
+                }
+                NSURL* url = [NSURL URLWithString:@"x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"];
+                if (url != nil) {
+                    [[NSWorkspace sharedWorkspace] openURL:url];
+                }
+            }
+        });
+        return LH_OK;
+    }
+    return LH_ERR_INVALID_ARG;
 }
 
 }

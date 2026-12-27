@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <span>
 #include <string>
@@ -27,5 +28,6 @@ bool parse_binding_response(
 );
 
 std::vector<Endpoint> enumerate_local_candidates(std::uint16_t local_port);
+std::size_t prioritize_local_candidates(std::vector<Endpoint>& peers);
 
 }

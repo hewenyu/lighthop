@@ -20,15 +20,17 @@
 
 登录、设备查询与连接等控制请求在有界队列中串行执行。IPC 收发线程可同时响应 `engine.status` 和输入请求。回复按连接和请求 ID 配对，可能与请求顺序不同。连接关闭时清除该连接的排队请求，丢弃迟到回复。
 
-完整桌面包在 Linux 使用 `LIGHTHOP_ENABLE_X11=ON`，在 Windows 默认启用 MediaFoundation H.264 编解码、DXGI/GDI 采集与原生 Win32 `ViewerWindow`，在 macOS 默认启用 ScreenCaptureKit 采集、VideoToolbox H.264 编解码与 Metal `ViewerWindow`（守护进程主线程泵送 AppKit/RunLoop）。可选的 Linux X11 适配器动态链接系统 Xlib、XTest、Xfixes、OpenH264 和 libyuv。无头 Linux 构建默认关闭 `LIGHTHOP_ENABLE_X11`，`LIGHTHOP_CONTROLLER_ONLY=ON` 始终裁剪被控端。启动器通过 `--until-stdin-closes` 将核心生命周期绑定到自身，并将独立的回环 IPC 端点交给界面。
+完整桌面包在 Linux 使用 `LIGHTHOP_ENABLE_X11=ON`，在 Windows 默认启用 MediaFoundation H.264 编解码、DXGI/GDI 采集与原生 Win32 `ViewerWindow`（压缩包顶层仅暴露 `Lighthop.exe`，界面与核心守护进程置于 `runtime/`），在 macOS 默认启用 ScreenCaptureKit 采集、VideoToolbox H.264 编解码与 Metal `ViewerWindow`（守护进程主线程泵送 AppKit/RunLoop）。可选的 Linux X11 适配器动态链接系统 Xlib、XTest、Xfixes、OpenH264 和 libyuv。无头 Linux 构建默认关闭 `LIGHTHOP_ENABLE_X11`，`LIGHTHOP_CONTROLLER_ONLY=ON` 始终裁剪被控端。启动器通过 `--until-stdin-closes` 将核心生命周期绑定到自身，并将独立的回环 IPC 端点交给界面。
 
-`server.configure` 的 `desktop: true` 启用桌面会话，须显式提供 `canHost: true` 才允许共享。`devices.set_host_enabled` 更新当前设备的注册信息，关闭时先拒绝新连接并断开当前会话。`devices.rename` 更新显示名称，保持设备 ID 和密钥不变。
+`server.configure` 的 `desktop: true` 启用桌面会话，须显式提供 `canHost: true` 才允许共享。`engine.status` 与 `permissions.status` 返回结构化被控能力与权限字段（`hostSupported`、`canShareDesktop`、`screenCaptureOk`、`accessibilityOk`、`screenCaptureRestartRequired`），`permissions.open_settings` 在 macOS 打开对应隐私设置面板。`devices.set_host_enabled` 更新当前设备的注册信息，关闭时先拒绝新连接并断开当前会话。`devices.rename` 更新显示名称，保持设备 ID 和密钥不变。
+
+建立会话时，核心将直连候选按「同网段物理/隧道网卡 → 其余私网/CGNAT → 公网 STUN → 链路本地/回环」四级排序，并由被控端同步发送 RFC 5389 STUN 探针打通系统状态防火墙；主控端依次尝试局域网直连、公网 P2P、UDP 中继与按需绑定的 WSS 中继，选择「仅 P2P 直连」时跳过中继。
 
 信令应答后，被控端分别等待握手首包和 `kInnerSessionReady`，每段最多等待 3.5 秒。首包通过验证后进入第二段，重复首包不会延长等待时间。主控端等待信令应答超时，或任一端在应答后建立会话失败时，仍在线的一端通过 `signal.bye` 通知服务端释放对应会话的主机占用。
 
 正常断开时，核心通过加密数据通道发送无载荷的 `kInnerSessionEnd`，并在信令连接可用时发送 `signal.bye`。接收端结束对应会话并释放输入。连续约 30 秒未收到对端的有效数据包（包括心跳）时也会结束会话。
 
-直连超时后，核心会重新绑定预热过的 UDP 中继，或重连预热后因空闲而关闭的私有 WebSocket 中继。只有在原路径仍然超时，且收到对端匹配的 `PATH_RESPONSE` 时，核心才切换到优先级较低的中继路径。
+直连超时后，核心按需重建 UDP 中继或异步拉起/重连 WSS 中继，只有在原路径仍然超时且收到对端匹配的 `PATH_RESPONSE` 时才切换至低优先级路径；使用中继期间持续多候选并行探测直连并在双向加密验证通过后于原会话内热切回 `P2P`。
 
 重新绑定私有中继时，两端检查各自票据的 `exp_ms`。票据已过期、剩余有效期不足两秒或被中继拒绝时，客户端用原会话、设备对、中继和角色向控制服务端异步申请新票据。每端同时只发起一次申请，失败后按两秒的重新绑定间隔重试，直连恢复或会话结束后停止重试。正常直连和已在转发的中继无需定时续签。
 

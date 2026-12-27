@@ -277,7 +277,7 @@ req.on("upgrade", (_res, sock) => {
     if (len === 126) { if (rx.length < 4) return; len = rx.readUInt16BE(2); off = 4; }
     if (rx.length < off + len) return;
     const msg = JSON.parse(rx.subarray(off, off + len).toString("utf8"));
-    if (!msg.result || msg.result.abiVersion !== 1 || msg.result.coreVersion !== "0.1.0") {
+    if (!msg.result || msg.result.abiVersion !== 1 || msg.result.coreVersion !== "0.1.0" || msg.result.hostSupported !== true) {
       console.error("Unexpected engine.status:", msg);
       process.exit(1);
     }

@@ -534,4 +534,9 @@ std::unique_ptr<IAudioCapturer> create_platform_audio_capturer() {
     return std::make_unique<WinAudioCapturer>();
 }
 
+lh_error_t open_host_permission_settings(std::string_view target) {
+    if (target != "screen_capture" && target != "accessibility") return LH_ERR_INVALID_ARG;
+    return LH_ERR_UNSUPPORTED_ROLE;
+}
+
 }

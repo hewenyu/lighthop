@@ -34,6 +34,17 @@ test("SessionBridge completes live authenticated session lifecycle and receives 
   const status = await bridge.engineStatus();
   expect(status.abiVersion).toBe(1);
   expect(status.coreVersion).toBe("0.1.0");
+  expect(typeof status.hostSupported).toBe("boolean");
+  expect(typeof status.screenCaptureOk).toBe("boolean");
+  expect(typeof status.accessibilityOk).toBe("boolean");
+  expect(typeof status.screenCaptureRestartRequired).toBe("boolean");
+
+  const perms = await bridge.permissionsStatus();
+  expect(perms.hostSupported).toBe(status.hostSupported);
+  expect(perms.canShareDesktop).toBe(status.canShareDesktop);
+  expect(perms.screenCaptureOk).toBe(status.screenCaptureOk);
+  expect(perms.accessibilityOk).toBe(status.accessibilityOk);
+  expect(perms.screenCaptureRestartRequired).toBe(status.screenCaptureRestartRequired);
 
   const created = await bridge.createSession();
   expect(/^[1-9][0-9]*$/.test(created.handle)).toBe(true);
@@ -142,6 +153,7 @@ export interface DualDaemonE2eConfig {
   ctrlEndpointRaw: string;
   hostEndpointRaw: string;
   busyEndpointRaw: string;
+  permStubEndpointRaw?: string;
   ctrlStateDir: string;
   hostStateDir: string;
   busyStateDir: string;
@@ -349,4 +361,65 @@ export function registerDualDaemonE2eTest(cfg: DualDaemonE2eConfig): void {
     await host.close();
     await busyCtrl.close();
   });
+
+  if (cfg.permStubEndpointRaw) {
+    const stubEpRaw = cfg.permStubEndpointRaw;
+    test("Live App.tsx over loopback IPC refreshes macOS permissions on foreground, enforces manual opt-in, and retries after core disconnect", async () => {
+      const admin = await SessionBridge.connect(parseEndpointConfig(stubEpRaw));
+      const setStub = (patch: Record<string, unknown>) =>
+        admin.request<{ ok: boolean; openedTargets: string[]; setHostCalls: boolean[]; canHost: boolean }>("test.set_state", patch);
+
+      await setStub({
+        hostSupported: true,
+        screenCaptureOk: true,
+        accessibilityOk: false,
+        screenCaptureRestartRequired: false,
+        loggedIn: true,
+        canHost: false,
+        resetLogs: true,
+      });
+
+      const app = await open("../App.tsx", {
+        network: "live",
+        platform: "macos",
+        width: 1000,
+        height: 760,
+        host: { params: { LH_ENDPOINT: stubEpRaw } },
+      });
+      await app.waitFor("id:toggle-host");
+      expect(app.texts()).toContain("未开启远控 · 缺少系统权限");
+      expect(app.texts()).not.toContain("仅作为主控端");
+      expect(app.shows("id:open-accessibility-settings")).toBe(true);
+      expect(app.shows("id:open-screen-capture-settings")).toBe(false);
+
+      await app.press("id:open-accessibility-settings");
+      const afterOpen = await setStub({});
+      expect(afterOpen.openedTargets).toEqual(["accessibility"]);
+
+      await app.setLifecycle("inactive");
+      await setStub({ accessibilityOk: true });
+      await app.setLifecycle("active");
+      await app.waitFor("已关闭远控");
+      expect(app.shows("id:host-permission-guide")).toBe(false);
+      const afterGrant = await setStub({});
+      expect(afterGrant.setHostCalls).toEqual([]);
+      expect(afterGrant.canHost).toBe(false);
+
+      await app.press("id:toggle-host");
+      await app.waitFor("已开启远控");
+      expect((await setStub({})).setHostCalls).toEqual([true]);
+
+      await app.press("id:toggle-host");
+      await app.waitFor("已关闭远控");
+      expect((await setStub({})).setHostCalls).toEqual([true, false]);
+
+      await setStub({ loggedIn: false, dropAppConnections: true });
+      await app.waitFor("核心离线");
+      expect(app.texts()).toContain("重试");
+      await app.press("id:connect-core");
+      await app.waitFor("核心已连接");
+
+      await admin.close();
+    });
+  }
 }

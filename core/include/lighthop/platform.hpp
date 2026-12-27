@@ -199,6 +199,10 @@ void macos_init_daemon_app_loop() noexcept;
 void macos_pump_daemon_app_loop(int timeout_ms) noexcept;
 #endif
 
+#if LH_HAS_DESKTOP_HOST
+lh_error_t open_host_permission_settings(std::string_view target);
+#endif
+
 lh_error_t check_role_supported(std::uint32_t role) noexcept;
 
 #if !defined(LH_CONTROLLER_ONLY) || !LH_CONTROLLER_ONLY

@@ -1200,18 +1200,54 @@ struct IpcServer::Impl {
         const auto* params = doc.find("params");
         const auto id_json = serialize_id(doc.find("id"));
         std::string reply;
+        auto host_permission_fields_json = []() -> std::string {
+            bool host_supported = false;
+            bool screen_capture_ok = false;
+            bool accessibility_ok = false;
+            bool can_share_desktop = false;
+            bool screen_capture_restart_required = false;
+#if LH_HAS_DESKTOP_HOST
+            screen_capture_ok = platform::create_platform_screen_capturer()->check_permissions().screen_capture_ok;
+            accessibility_ok = platform::create_platform_input_injector()->check_permissions().accessibility_ok;
+            can_share_desktop = screen_capture_ok && accessibility_ok;
+#if defined(__APPLE__) && (!defined(TARGET_OS_IPHONE) || !TARGET_OS_IPHONE)
+            host_supported = true;
+            screen_capture_restart_required = !screen_capture_ok;
+#else
+            host_supported = can_share_desktop;
+#endif
+#endif
+            return "\"hostSupported\":" + std::string(host_supported ? "true" : "false")
+                + ",\"canShareDesktop\":" + std::string(can_share_desktop ? "true" : "false")
+                + ",\"screenCaptureOk\":" + std::string(screen_capture_ok ? "true" : "false")
+                + ",\"accessibilityOk\":" + std::string(accessibility_ok ? "true" : "false")
+                + ",\"screenCaptureRestartRequired\":" + std::string(screen_capture_restart_required ? "true" : "false");
+        };
         if (method == "engine.status") {
             const std::size_t active = engine->active_session_count();
-            bool can_share_desktop = false;
-#if LH_HAS_DESKTOP_HOST
-            can_share_desktop = platform::create_platform_screen_capturer()->check_permissions().screen_capture_ok
-                && platform::create_platform_input_injector()->check_permissions().accessibility_ok;
-#endif
             std::string result = "{\"abiVersion\":" + std::to_string(lh_abi_version())
                 + ",\"coreVersion\":" + ipc_json::escape_string(lh_core_version())
-                + ",\"canShareDesktop\":" + (can_share_desktop ? "true" : "false")
+                + "," + host_permission_fields_json()
                 + ",\"activeSessions\":" + std::to_string(active) + "}";
             reply = make_result_json(id_json, result);
+        } else if (method == "permissions.status") {
+            reply = make_result_json(id_json, "{" + host_permission_fields_json() + "}");
+        } else if (method == "permissions.open_settings") {
+            const auto* target = params ? params->find("target") : nullptr;
+            if (!target || !target->is_string()) {
+                reply = make_error_json(id_json, LH_ERR_INVALID_ARG, "target is required");
+            } else {
+#if LH_HAS_DESKTOP_HOST
+                const lh_error_t rc = platform::open_host_permission_settings(target->as_string());
+                if (rc != LH_OK) {
+                    reply = make_error_json(id_json, rc, error_message_for_code(rc));
+                } else {
+                    reply = make_result_json(id_json, "{\"opened\":true}");
+                }
+#else
+                reply = make_error_json(id_json, LH_ERR_UNSUPPORTED_ROLE, error_message_for_code(LH_ERR_UNSUPPORTED_ROLE));
+#endif
+            }
         } else if (method == "session.create") {
             lh_handle_t handle = LH_INVALID_HANDLE;
             const lh_error_t rc = lh_session_create(engine, &handle);

@@ -39,7 +39,7 @@ export function Settings(props: {
   rename: (name: string) => Promise<boolean>;
   status: string;
   online: boolean;
-  retry: () => void;
+  retry?: () => void;
   busy: boolean;
   logout: () => void;
   profile: QualityProfile;
@@ -119,8 +119,8 @@ export function Settings(props: {
         <Panel>
           <View class="flex-row items-center gap-2 justify-between">
             <Status text={props.status} live={props.online} />
-            <If when={!props.online}>
-              <Action id="connect-core" label="重试" tone="plain" press={props.retry} disabled={props.busy} />
+            <If when={!props.online && !!props.retry}>
+              <Action id="connect-core" label="重试" tone="plain" press={() => props.retry?.()} disabled={props.busy} />
             </If>
           </View>
           {props.diagnostics}

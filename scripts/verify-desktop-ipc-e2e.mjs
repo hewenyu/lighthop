@@ -1,6 +1,8 @@
 #!/usr/bin/env node
 import { spawn, spawnSync } from 'node:child_process'
+import { createHash, randomBytes } from 'node:crypto'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { createServer as createHttpServer } from 'node:http'
 import { createConnection, createServer } from 'node:net'
 import { createSocket } from 'node:dgram'
 import { tmpdir } from 'node:os'
@@ -191,6 +193,176 @@ async function waitForExit(child, timeoutMs = 5000) {
   })
 }
 
+function createPermissionStubIpcServer() {
+  const token = randomBytes(32).toString('hex')
+  const state = {
+    hostSupported: true,
+    screenCaptureOk: false,
+    accessibilityOk: false,
+    screenCaptureRestartRequired: true,
+    loggedIn: false,
+    canHost: false,
+    openedTargets: [],
+    setHostCalls: [],
+  }
+  const sockets = new Set()
+
+  const sendTextFrame = (sock, text) => {
+    const payload = Buffer.from(text, 'utf8')
+    let hdr
+    if (payload.length <= 125) {
+      hdr = Buffer.from([0x81, payload.length])
+    } else {
+      hdr = Buffer.alloc(4)
+      hdr[0] = 0x81
+      hdr[1] = 126
+      hdr.writeUInt16BE(payload.length, 2)
+    }
+    sock.write(Buffer.concat([hdr, payload]))
+  }
+
+  const server = createHttpServer((_req, res) => {
+    res.writeHead(404)
+    res.end()
+  })
+
+  server.on('upgrade', (req, sock) => {
+    if (req.url !== '/ipc' || req.headers.authorization !== `Bearer ${token}` || !req.headers['sec-websocket-key']) {
+      sock.write('HTTP/1.1 401 Unauthorized\r\n\r\n')
+      sock.destroy()
+      return
+    }
+    const accept = createHash('sha1')
+      .update(req.headers['sec-websocket-key'] + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11')
+      .digest('base64')
+    sock.write(
+      'HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n'
+      + `Sec-WebSocket-Accept: ${accept}\r\n\r\n`,
+    )
+    sockets.add(sock)
+    let isAdmin = false
+    let buf = Buffer.alloc(0)
+    sock.on('close', () => sockets.delete(sock))
+    sock.on('error', () => sockets.delete(sock))
+    sock.on('data', (chunk) => {
+      buf = Buffer.concat([buf, chunk])
+      while (buf.length >= 2) {
+        const opcode = buf[0] & 0x0f
+        const masked = (buf[1] & 0x80) !== 0
+        let len = buf[1] & 0x7f
+        let off = 2
+        if (len === 126) {
+          if (buf.length < 4) return
+          len = buf.readUInt16BE(2)
+          off = 4
+        } else if (len === 127) {
+          if (buf.length < 10) return
+          len = Number(buf.readBigUInt64BE(2))
+          off = 10
+        }
+        const need = off + (masked ? 4 : 0) + len
+        if (buf.length < need) return
+        const payload = Buffer.alloc(len)
+        if (masked) {
+          const mask = buf.subarray(off, off + 4)
+          for (let i = 0; i < len; i++) payload[i] = buf[off + 4 + i] ^ mask[i & 3]
+        } else {
+          buf.copy(payload, 0, off, off + len)
+        }
+        buf = buf.subarray(need)
+        if (opcode === 0x8) {
+          sock.end()
+          return
+        }
+        if (opcode !== 0x1) continue
+        const msg = JSON.parse(payload.toString('utf8'))
+        const reply = (result) => sendTextFrame(sock, JSON.stringify({ v: 1, id: msg.id, result }))
+        const perms = () => ({
+          hostSupported: state.hostSupported,
+          canShareDesktop: state.hostSupported && state.screenCaptureOk && state.accessibilityOk,
+          screenCaptureOk: state.screenCaptureOk,
+          accessibilityOk: state.accessibilityOk,
+          screenCaptureRestartRequired: state.screenCaptureRestartRequired,
+        })
+        if (msg.method === 'test.set_state') {
+          isAdmin = true
+          const p = msg.params ?? {}
+          if (p.resetLogs) {
+            state.openedTargets = []
+            state.setHostCalls = []
+          }
+          for (const k of ['hostSupported', 'screenCaptureOk', 'accessibilityOk', 'screenCaptureRestartRequired', 'loggedIn', 'canHost']) {
+            if (k in p) state[k] = Boolean(p[k])
+          }
+          if (p.dropAppConnections) {
+            for (const s of [...sockets]) {
+              if (s !== sock) s.destroy()
+            }
+          }
+          reply({ ok: true, openedTargets: state.openedTargets, setHostCalls: state.setHostCalls, canHost: state.canHost })
+        } else if (msg.method === 'engine.status') {
+          reply({ abiVersion: 1, coreVersion: '0.1.0', activeSessions: 0, ...perms() })
+        } else if (msg.method === 'permissions.status') {
+          reply(perms())
+        } else if (msg.method === 'permissions.open_settings') {
+          state.openedTargets.push(String(msg.params?.target ?? ''))
+          reply({ opened: true })
+        } else if (msg.method === 'auth.status') {
+          reply({
+            configured: true,
+            loggedIn: state.loggedIn,
+            insecureHttp: false,
+            serverUrl: 'https://lighthop.local',
+            userId: 'u1',
+            username: state.loggedIn ? 'alice' : '',
+            deviceId: 'dev-mac',
+            deviceName: 'MacBook Pro',
+            canHost: state.canHost,
+            relayPolicy: 'public_fallback',
+          })
+        } else if (msg.method === 'devices.list') {
+          reply({
+            localDeviceId: 'dev-mac',
+            devices: [{
+              id: 'dev-mac',
+              name: 'MacBook Pro',
+              platform: 'macos',
+              canHost: state.canHost,
+              identityPubkeyHex: 'aa'.repeat(32),
+              online: true,
+              busy: false,
+              isSelf: true,
+              lastSeenAtMs: 1,
+            }],
+          })
+        } else if (msg.method === 'devices.set_host_enabled') {
+          const enabled = Boolean(msg.params?.enabled)
+          state.setHostCalls.push(enabled)
+          state.canHost = enabled
+          reply({ enabled })
+        } else {
+          reply({})
+        }
+        void isAdmin
+      }
+    })
+  })
+
+  return {
+    async start() {
+      await new Promise((res) => server.listen(0, '127.0.0.1', res))
+      const port = server.address().port
+      return JSON.stringify({ url: `ws://127.0.0.1:${port}/ipc`, token, port })
+    },
+    close() {
+      for (const s of sockets) {
+        try { s.destroy() } catch { /* ignore */ }
+      }
+      try { server.close() } catch { /* ignore */ }
+    },
+  }
+}
+
 async function main() {
   const { daemon: explicitDaemon } = parseArgs(process.argv.slice(2))
   const daemonPath = findDaemonBinary(explicitDaemon)
@@ -199,6 +371,7 @@ async function main() {
   const tempDir = mkdtempSync(join(tmpdir(), 'lighthop-ipc-e2e-'))
   const children = []
   const daemonLogs = []
+  const permStub = createPermissionStubIpcServer()
 
   const spawnDaemon = (name, endpointFile, stateDir) => {
     const child = spawn(daemonPath, ['--endpoint-file', endpointFile, '--max-lifetime-ms', '90000'], {
@@ -271,6 +444,7 @@ async function main() {
 
     await runNegativeProbes(ctrlEp.parsed.port, ctrlEp.parsed.token)
 
+    const permStubEndpointRaw = await permStub.start()
     const appDir = resolve('app')
     const nshTmpDir = join(appDir, '.nsh')
     mkdirSync(nshTmpDir, { recursive: true })
@@ -280,6 +454,7 @@ async function main() {
       ctrlEndpointRaw: ctrlEp.raw,
       hostEndpointRaw: hostEp.raw,
       busyEndpointRaw: busyEp.raw,
+      permStubEndpointRaw,
       ctrlStateDir,
       hostStateDir,
       busyStateDir,
@@ -291,13 +466,25 @@ async function main() {
     )
     try {
       const nshBin = process.platform === 'win32' ? 'nsh.exe' : 'nsh'
-      const nshResult = spawnSync(nshBin, ['test', '.nsh/desktop-ipc.e2e.test.tsx'], {
-        cwd: appDir,
-        env: { ...process.env, LH_ENDPOINT: ctrlEp.raw },
-        stdio: 'inherit',
-        timeout: 60000,
+      const nshResult = await new Promise((resolveRun, rejectRun) => {
+        const proc = spawn(nshBin, ['test', '.nsh/desktop-ipc.e2e.test.tsx'], {
+          cwd: appDir,
+          env: { ...process.env, LH_ENDPOINT: ctrlEp.raw },
+          stdio: 'inherit',
+        })
+        const timer = setTimeout(() => {
+          try { proc.kill('SIGKILL') } catch { /* ignore */ }
+          rejectRun(new Error(`NSH live E2E tests timed out after 60000ms`))
+        }, 60000)
+        proc.on('error', (err) => {
+          clearTimeout(timer)
+          rejectRun(new Error(`Failed to execute ${nshBin}: ${err.message}`))
+        })
+        proc.on('close', (status, signal) => {
+          clearTimeout(timer)
+          resolveRun({ status, signal })
+        })
       })
-      if (nshResult.error) throw new Error(`Failed to execute ${nshBin}: ${nshResult.error.message}`)
       if (nshResult.signal) throw new Error(`NSH live E2E tests terminated by signal ${nshResult.signal}`)
       if (nshResult.status !== 0) throw new Error(`NSH live E2E tests failed with exit code ${nshResult.status}`)
     } finally {
@@ -315,6 +502,7 @@ async function main() {
     }
     console.log('verify-desktop-ipc-e2e: live C++ Core <-> pure TSX NSH E2E + secret log audit passed')
   } finally {
+    permStub.close()
     for (const child of children.reverse()) {
       try { child.stdin?.end() } catch { /* ignore */ }
       try { child.kill('SIGTERM') } catch { /* ignore */ }

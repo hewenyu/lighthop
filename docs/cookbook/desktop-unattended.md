@@ -11,7 +11,7 @@
 1. **屏幕与系统音频录制**（Screen Recording）：供 `ScreenCaptureKit` 捕获画面与系统音频。
 2. **辅助功能**（Accessibility）：供 `CGEvent` 注入键盘与鼠标事件（`AXIsProcessTrusted` 校验）。
 
-缺少权限时核心返回显式权限状态，不会静默伪造画面或吞掉输入。
+缺少权限时核心返回显式权限状态与分项布尔值，不会静默伪造画面或吞掉输入；桌面客户端保留远控入口并提供跳转对应系统设置面板及返回自动复检，开启屏幕录制后需重启应用生效。
 
 ### LaunchDaemon 与 LaunchAgent 拆分
 

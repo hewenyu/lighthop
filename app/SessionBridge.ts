@@ -1,4 +1,4 @@
-import websocket from "websocket";
+import { connect as connectWebSocket } from "websocket";
 
 export interface IpcEndpointConfig {
   url: string;
@@ -6,11 +6,25 @@ export interface IpcEndpointConfig {
   port?: number;
 }
 
+export type HostPermissionTarget = "screen_capture" | "accessibility";
+
+export interface HostPermissionStatus {
+  hostSupported: boolean;
+  canShareDesktop: boolean;
+  screenCaptureOk: boolean;
+  accessibilityOk: boolean;
+  screenCaptureRestartRequired: boolean;
+}
+
 export interface EngineStatusResult {
   abiVersion: number;
   coreVersion: string;
   activeSessions: number;
+  hostSupported?: boolean;
   canShareDesktop?: boolean;
+  screenCaptureOk?: boolean;
+  accessibilityOk?: boolean;
+  screenCaptureRestartRequired?: boolean;
 }
 
 export interface SessionCreateResult {
@@ -256,7 +270,7 @@ export class SessionBridge {
     validateLoopbackEndpoint(endpoint.url, endpoint.token);
     const connector: WebSocketConnector =
       options?.connector ??
-      ((url, connectOptions) => websocket.connect(url, connectOptions));
+      ((url, connectOptions) => connectWebSocket(url, connectOptions));
     const transport = await connector(endpoint.url, {
       headers: {
         Authorization: `Bearer ${endpoint.token}`,
@@ -342,6 +356,14 @@ export class SessionBridge {
 
   engineStatus(): Promise<EngineStatusResult> {
     return this.request<EngineStatusResult>("engine.status");
+  }
+
+  permissionsStatus(): Promise<HostPermissionStatus> {
+    return this.request<HostPermissionStatus>("permissions.status");
+  }
+
+  openPermissionSettings(target: HostPermissionTarget): Promise<{ opened: boolean }> {
+    return this.request<{ opened: boolean }>("permissions.open_settings", { target });
   }
 
   createSession(): Promise<SessionCreateResult> {
