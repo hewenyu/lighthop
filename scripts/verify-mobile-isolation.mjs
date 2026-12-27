@@ -5,15 +5,11 @@ import { join, resolve } from 'node:path'
 
 const FORBIDDEN_DEFINED_SYMBOLS = [
   'create_platform_screen_capturer',
-  'create_platform_audio_capturer',
   'create_platform_input_injector',
-  'create_platform_unattended_coordinator',
   'MacScreenAudioCapture',
   'MacInputInjector',
-  'MacLaunchdManager',
   'WinScreenAudioCapture',
   'WinInputInjector',
-  'WinUnattendedPipeServer',
   'SyntheticScreenCapturer',
   'NullInputInjector',
 ]

@@ -15,6 +15,9 @@ inline constexpr std::size_t kMaxInnerPlaintextBytes = 1151;
 inline constexpr std::size_t kReliableHeaderBytes = 12;
 inline constexpr std::size_t kMaxReliableChunkBytes = 1100;
 inline constexpr std::size_t kMaxUnreliableBytes = 1136;
+inline constexpr std::size_t kMaxInflightControl = 32;
+inline constexpr std::size_t kMaxInflightBulk = 16;
+inline constexpr std::size_t kMaxPendingPerLane = 256;
 
 enum class FrameKind : std::uint8_t {
     ReliableData = 1,
@@ -47,9 +50,12 @@ struct OutgoingPacket {
 
 class PriorityMux {
 public:
-    explicit PriorityMux(std::uint32_t rto_ms = 25);
+    explicit PriorityMux(std::uint32_t rto_ms = 30);
 
-    void send_reliable(Lane lane, std::span<const std::uint8_t> payload, std::uint64_t now_ms);
+    void update_rtt(std::uint64_t rtt_us) noexcept;
+    std::uint32_t rto_ms() const noexcept { return rto_ms_; }
+
+    bool send_reliable(Lane lane, std::span<const std::uint8_t> payload, std::uint64_t now_ms);
     void queue_motion(const MotionEvent& ev);
     void queue_media(std::span<const std::uint8_t> payload);
 
@@ -91,6 +97,7 @@ private:
         std::map<std::uint32_t, std::vector<std::uint8_t>> ooo;
     };
 
+    static std::size_t max_inflight(Lane lane) noexcept;
     std::vector<std::uint8_t> encode_reliable_data(Lane lane, std::uint32_t seq, std::span<const std::uint8_t> payload) const;
     std::vector<std::uint8_t> encode_ack(Lane lane) const;
     void apply_ack(Lane lane, std::uint32_t ack_base, std::uint32_t sack_mask);
@@ -98,8 +105,10 @@ private:
     std::uint32_t rto_ms_;
     LaneTx tx_[2];
     LaneRx rx_[2];
-    bool has_motion_ = false;
-    MotionEvent pending_motion_{};
+    bool has_abs_motion_ = false;
+    MotionEvent pending_abs_motion_{};
+    bool has_rel_motion_ = false;
+    MotionEvent pending_rel_motion_{};
     std::deque<std::vector<std::uint8_t>> media_tx_;
 };
 

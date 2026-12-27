@@ -150,8 +150,38 @@ std::vector<std::uint8_t> encode_input_hold(std::uint8_t buttons, const std::set
     return state;
 }
 
-void AntiStuckKeyLedger::confirm_held(const std::vector<std::uint8_t>& state, std::uint64_t now_us) {
-    if (!empty() && state == encode_input_hold(held_mouse_buttons_, held_keys_)) heartbeat(now_us);
+void AntiStuckKeyLedger::confirm_held(const std::vector<std::uint8_t>& state, std::uint64_t now_us, IInputSink& sink) {
+    if (state.empty()) {
+        release_all(sink);
+        return;
+    }
+    if (((state.size() - 1u) % 2u) != 0u) return;
+    const std::uint8_t remote_buttons = state[0];
+    std::set<std::uint16_t> remote_keys;
+    for (std::size_t off = 1u; off < state.size(); off += 2u) {
+        remote_keys.insert(read_u16_be(state.data() + off));
+    }
+    std::vector<std::uint16_t> to_release_keys;
+    for (std::uint16_t hid : held_keys_) {
+        if (remote_keys.find(hid) == remote_keys.end()) {
+            to_release_keys.push_back(hid);
+        }
+    }
+    for (std::uint16_t hid : to_release_keys) {
+        held_keys_.erase(hid);
+        sink.on_key(hid, false);
+    }
+    const std::uint8_t missing_buttons = static_cast<std::uint8_t>(held_mouse_buttons_ & ~remote_buttons);
+    held_mouse_buttons_ = static_cast<std::uint8_t>(held_mouse_buttons_ & remote_buttons);
+    for (std::uint8_t bit = 0; bit < 8u; ++bit) {
+        const std::uint8_t mask = static_cast<std::uint8_t>(1u << bit);
+        if ((missing_buttons & mask) != 0u) {
+            sink.on_mouse_button(mask, false);
+        }
+    }
+    if (!empty()) {
+        heartbeat(now_us);
+    }
 }
 
 void AntiStuckKeyLedger::check_timeout(std::uint64_t now_us, IInputSink& sink) {

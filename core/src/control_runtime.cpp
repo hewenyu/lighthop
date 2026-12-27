@@ -22,6 +22,12 @@ constexpr std::string_view kDeviceIdKey = "device.local_id";
 constexpr std::string_view kRelayPolicyKey = "control.relay_policy";
 constexpr std::string_view kDeviceSlot = "device.identity";
 constexpr std::uint64_t kPeerTimeoutUs = 30'000'000;
+constexpr std::uint64_t kInputHoldIntervalUs = 100'000;
+
+std::uint64_t steady_now_us() noexcept {
+    return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count());
+}
 
 std::string extract_str(const ipc_json::Value* obj, std::string_view key) {
     if (obj == nullptr) return {};
@@ -169,6 +175,14 @@ std::vector<stun::Endpoint> peer_candidates(const ipc_json::Value& doc) {
     return peers;
 }
 
+std::vector<std::uint8_t> wrap_mux_payload(std::uint8_t inner_type, std::span<const std::uint8_t> body) {
+    std::vector<std::uint8_t> buf;
+    buf.reserve(1u + body.size());
+    buf.push_back(inner_type);
+    buf.insert(buf.end(), body.begin(), body.end());
+    return buf;
+}
+
 }
 
 std::string ControlRuntime::resolve_default_state_dir() {
@@ -220,6 +234,10 @@ ControlRuntime::ControlRuntime(std::function<void(std::string)> broadcast_fn)
 }
 
 ControlRuntime::~ControlRuntime() {
+    shutting_down_.store(true, std::memory_order_release);
+    cancel_connect_.store(true, std::memory_order_release);
+    cancel_offer_.store(true, std::memory_order_release);
+    sig_cv_.notify_all();
     stop_active_session(true);
     std::shared_ptr<control::ControlClient> c;
     {
@@ -227,11 +245,19 @@ ControlRuntime::~ControlRuntime() {
         c = std::move(client_);
     }
     if (c) c->stop_presence_ws();
-    std::unique_lock<std::mutex> lock(offers_mu_);
-    offers_cv_.wait(lock, [this]() { return inflight_offers_ == 0; });
-    lock.unlock();
+    join_host_offer_thread();
     stop_active_session(false);
     if (ticket_worker_.valid()) ticket_worker_.wait();
+}
+
+void ControlRuntime::join_host_offer_thread() {
+    std::thread th;
+    {
+        std::unique_lock<std::mutex> lock(offers_mu_);
+        offers_cv_.wait(lock, [this]() { return !offer_in_progress_.load(std::memory_order_acquire); });
+        th = std::move(host_offer_thread_);
+    }
+    if (th.joinable()) th.join();
 }
 
 std::string ControlRuntime::next_seq() {
@@ -259,8 +285,7 @@ void ControlRuntime::broadcast_metrics_snapshot(const SessionMetrics& m) {
         + ",\"fps\":" + std::to_string(m.fps)
         + ",\"bitrateKbps\":" + std::to_string(m.bitrate_kbps)
         + ",\"profile\":" + ipc_json::escape_string(m.profile)
-        + ",\"relativeMouse\":" + std::string(m.relative_mouse ? "true" : "false")
-        + ",\"muted\":" + std::string(m.muted ? "true" : "false");
+        + ",\"relativeMouse\":" + std::string(m.relative_mouse ? "true" : "false");
     broadcast_event("session.metrics", fields);
 }
 
@@ -310,6 +335,17 @@ void ControlRuntime::setup_signal_handlers() {
         stop_active_session(false);
         broadcast_event("auth.revoked", "\"reason\":" + ipc_json::escape_string(reason));
     });
+    client_->set_on_reconnected([this]() {
+        std::string dev_id;
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            dev_id = device_id_;
+        }
+        if (!dev_id.empty()) {
+            broadcast_event("presence.updated",
+                "\"deviceId\":" + ipc_json::escape_string(dev_id) + ",\"online\":true,\"busy\":false");
+        }
+    });
 }
 
 lh_error_t ControlRuntime::configure_server(const ControlRuntimeConfig& cfg, RuntimeStatus& out_status) {
@@ -336,8 +372,7 @@ lh_error_t ControlRuntime::configure_server(const ControlRuntimeConfig& cfg, Run
     }
     if (state_dir_changed) {
         if (old_client) old_client->stop_presence_ws();
-        std::unique_lock<std::mutex> olock(offers_mu_);
-        offers_cv_.wait(olock, [this]() { return inflight_offers_ == 0; });
+        join_host_offer_thread();
     }
 
     std::lock_guard<std::mutex> lock(mu_);
@@ -396,24 +431,18 @@ lh_error_t ControlRuntime::auth_login(std::string_view username, std::string_vie
 lh_error_t ControlRuntime::login(std::string_view username, std::string_view password, RuntimeStatus& out_status) {
     out_status = {};
     std::shared_ptr<control::ControlClient> c;
-    std::string dev_id;
-    std::string dev_name;
-    bool can_host = false;
-    crypto::Ed25519KeyPair id_copy;
+    DeviceSnapshot snap{};
     {
         std::lock_guard<std::mutex> lock(mu_);
         ensure_keystore_and_identity_locked();
         if (server_url_.empty() || !client_ || !identity_loaded_) return LH_ERR_INVALID_STATE;
         c = client_;
-        dev_id = device_id_;
-        dev_name = device_name_;
-        can_host = can_host_;
-        id_copy = identity_;
+        snap = {device_id_, device_name_, can_host_, identity_};
     }
     lh_error_t rc = c->login(username, password);
     if (rc != LH_OK) return rc;
-    rc = c->register_device(dev_id, dev_name, platform_name(), can_host, id_copy);
-    if (rc == LH_OK) rc = c->start_presence_ws(dev_id, id_copy);
+    rc = c->register_device(snap.device_id, snap.device_name, platform_name(), snap.can_host, snap.identity);
+    if (rc == LH_OK) rc = c->start_presence_ws(snap.device_id, snap.identity);
     if (rc != LH_OK) {
         (void)c->logout();
         return rc;
@@ -426,16 +455,20 @@ lh_error_t ControlRuntime::login(std::string_view username, std::string_view pas
 lh_error_t ControlRuntime::auth_status(RuntimeStatus& out_status) {
     std::lock_guard auth_lock(auth_mu_);
     std::shared_ptr<control::ControlClient> restore;
+    DeviceSnapshot snap{};
     {
         std::lock_guard lock(mu_);
         ensure_keystore_and_identity_locked();
         if (client_ && identity_loaded_ && !client_->is_logged_in() && !server_url_.empty()) {
             restore = client_;
+            snap = {device_id_, device_name_, can_host_, identity_};
         }
     }
     if (restore && restore->restore_session() == LH_OK) {
-        if (restore->register_device(device_id_, device_name_, platform_name(), can_host_, identity_) != LH_OK ||
-            restore->start_presence_ws(device_id_, identity_) != LH_OK) (void)restore->logout();
+        if (restore->register_device(snap.device_id, snap.device_name, platform_name(), snap.can_host, snap.identity) != LH_OK ||
+            restore->start_presence_ws(snap.device_id, snap.identity) != LH_OK) {
+            (void)restore->logout();
+        }
     }
     std::lock_guard lock(mu_);
     read_status_locked(out_status);
@@ -460,6 +493,7 @@ void ControlRuntime::read_status_locked(RuntimeStatus& out_status) {
 
 lh_error_t ControlRuntime::auth_logout() {
     std::lock_guard auth_lock(auth_mu_);
+    request_cancel_connect();
     stop_active_session(true);
     std::shared_ptr<control::ControlClient> c;
     {
@@ -477,12 +511,14 @@ lh_error_t ControlRuntime::rename_device(std::string name) {
     }
     std::lock_guard auth_lock(auth_mu_);
     std::shared_ptr<control::ControlClient> c;
+    DeviceSnapshot snap{};
     {
         std::lock_guard lock(mu_);
         if (!client_ || !client_->is_logged_in()) return LH_ERR_AUTH_FAILED;
         c = client_;
+        snap = {device_id_, device_name_, can_host_, identity_};
     }
-    const auto rc = c->register_device(device_id_, name, platform_name(), can_host_, identity_);
+    const auto rc = c->register_device(snap.device_id, name, platform_name(), snap.can_host, snap.identity);
     if (rc == LH_OK) {
         std::lock_guard lock(mu_);
         device_name_ = std::move(name);
@@ -495,6 +531,7 @@ lh_error_t ControlRuntime::set_host_enabled(bool enabled) {
     std::lock_guard auth_lock(auth_mu_);
     if (current_metrics().role == "controller") return LH_ERR_HOST_BUSY;
     std::shared_ptr<control::ControlClient> c;
+    DeviceSnapshot snap{};
     {
         std::lock_guard lock(mu_);
         if (!client_ || !client_->is_logged_in()) return LH_ERR_AUTH_FAILED;
@@ -505,11 +542,12 @@ lh_error_t ControlRuntime::set_host_enabled(bool enabled) {
         }
         c = client_;
         if (!enabled) can_host_ = false;
+        snap = {device_id_, device_name_, enabled, identity_};
     }
     if (!enabled) stop_active_session(true);
-    auto rc = c->register_device(device_id_, device_name_, platform_name(), enabled, identity_);
+    auto rc = c->register_device(snap.device_id, snap.device_name, platform_name(), enabled, snap.identity);
     if (rc != LH_OK) return rc;
-    rc = c->start_presence_ws(device_id_, identity_);
+    rc = c->start_presence_ws(snap.device_id, snap.identity);
     if (rc != LH_OK) return rc;
     std::lock_guard lock(mu_);
     can_host_ = enabled;
@@ -517,19 +555,23 @@ lh_error_t ControlRuntime::set_host_enabled(bool enabled) {
 }
 #endif
 
-lh_error_t ControlRuntime::refresh_devices_locked(control::ControlClient& client, std::vector<control::DeviceInfo>& devices) {
+lh_error_t ControlRuntime::refresh_devices_with_snapshot(
+    control::ControlClient& client,
+    const DeviceSnapshot& snap,
+    std::vector<control::DeviceInfo>& devices
+) {
     const auto rc = client.list_devices(devices);
     if (rc != LH_OK) return rc;
-    const auto self = std::find_if(devices.begin(), devices.end(), [this](const auto& device) {
-        return device.id == device_id_;
+    const auto self = std::find_if(devices.begin(), devices.end(), [&snap](const auto& device) {
+        return device.id == snap.device_id;
     });
-    if (!can_host_ && self != devices.end() && self->can_host) {
-        const auto updated = client.register_device(device_id_, device_name_, platform_name(), false, identity_);
+    if (!snap.can_host && self != devices.end() && self->can_host) {
+        const auto updated = client.register_device(snap.device_id, snap.device_name, platform_name(), false, snap.identity);
         if (updated != LH_OK) return updated;
     } else if (self != devices.end() && self->online && client.ws_connected()) {
         return LH_OK;
     }
-    const auto connected = client.start_presence_ws(device_id_, identity_);
+    const auto connected = client.start_presence_ws(snap.device_id, snap.identity);
     if (connected != LH_OK) return connected;
     return client.list_devices(devices);
 }
@@ -537,14 +579,16 @@ lh_error_t ControlRuntime::refresh_devices_locked(control::ControlClient& client
 lh_error_t ControlRuntime::list_devices(std::string& out_local_device_id, std::vector<control::DeviceInfo>& out_devices) {
     std::lock_guard auth_lock(auth_mu_);
     std::shared_ptr<control::ControlClient> c;
+    DeviceSnapshot snap{};
     {
         std::lock_guard<std::mutex> lock(mu_);
         ensure_keystore_and_identity_locked();
         if (!client_ || !client_->is_logged_in()) return LH_ERR_AUTH_FAILED;
         c = client_;
-        out_local_device_id = device_id_;
+        snap = {device_id_, device_name_, can_host_, identity_};
+        out_local_device_id = snap.device_id;
     }
-    return refresh_devices_locked(*c, out_devices);
+    return refresh_devices_with_snapshot(*c, snap, out_devices);
 }
 
 std::string ControlRuntime::get_relay_policy() const {
@@ -571,22 +615,49 @@ void ControlRuntime::handle_signal_event(const control::SignalEvent& ev) {
         return;
     }
     if (ev.type == "signal.connect") {
+        if (shutting_down_.load(std::memory_order_acquire)) return;
+        std::shared_ptr<control::ControlClient> c;
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            if (!client_ || !client_->is_logged_in() || !can_host_) return;
+            c = client_;
+        }
+        if (offer_in_progress_.exchange(true, std::memory_order_acq_rel)) {
+            const std::string rej = "{\"type\":\"signal.reject\",\"session_id\":" + ipc_json::escape_string(ev.session_id)
+                + ",\"target_device_id\":" + ipc_json::escape_string(ev.from_device_id)
+                + ",\"code\":\"ERR_HOST_BUSY\",\"message\":\"host busy\"}";
+            (void)c->send_signal_json(rej);
+            return;
+        }
+        std::thread previous;
         {
             std::lock_guard<std::mutex> lock(offers_mu_);
-            ++inflight_offers_;
-        }
-        std::thread([this, ev]() {
-            handle_incoming_offer(ev);
-            {
-                std::lock_guard<std::mutex> lock(offers_mu_);
-                --inflight_offers_;
+            if (shutting_down_.load(std::memory_order_acquire)) {
+                offer_in_progress_.store(false, std::memory_order_release);
                 offers_cv_.notify_all();
+                return;
             }
-        }).detach();
+            cancel_offer_.store(false, std::memory_order_release);
+            pending_offer_sid_ = ev.session_id;
+            previous = std::move(host_offer_thread_);
+            host_offer_thread_ = std::thread([this, ev]() {
+                handle_incoming_offer(ev);
+                {
+                    std::lock_guard<std::mutex> olock(offers_mu_);
+                    if (pending_offer_sid_ == ev.session_id) pending_offer_sid_.clear();
+                }
+                offer_in_progress_.store(false, std::memory_order_release);
+                offers_cv_.notify_all();
+            });
+        }
+        if (previous.joinable()) previous.join();
         return;
     }
     if (ev.type == "signal.accept" || ev.type == "signal.reject" || ev.type == "signal.error") {
         std::lock_guard<std::mutex> lock(sig_mu_);
+        if (pending_connecting_sid_.empty() || ev.session_id.empty() || ev.session_id != pending_connecting_sid_) {
+            return;
+        }
         if (ev.type == "signal.accept") {
             pending_answer_.ready = true;
             pending_answer_.session_id = ev.session_id;
@@ -622,6 +693,12 @@ void ControlRuntime::handle_signal_event(const control::SignalEvent& ev) {
         return;
     }
     if (ev.type == "signal.bye") {
+        if (!ev.session_id.empty()) {
+            std::lock_guard<std::mutex> lock(offers_mu_);
+            if (pending_offer_sid_ == ev.session_id) {
+                cancel_offer_.store(true, std::memory_order_release);
+            }
+        }
         bool should_stop = false;
         {
             std::lock_guard<std::mutex> lock(session_mu_);
@@ -675,6 +752,7 @@ void ControlRuntime::handle_incoming_offer(const control::SignalEvent& ev) {
     (void)ev;
     return;
 #else
+    if (shutting_down_.load(std::memory_order_acquire)) return;
     std::string uid, server_url, local_dev_id;
     const auto generation = session_gen_.load();
     bool desktop = false;
@@ -706,9 +784,6 @@ void ControlRuntime::handle_incoming_offer(const control::SignalEvent& ev) {
     if (!offer_doc.has_value() || !offer_doc->is_object()) return;
     const auto ctrl_cands = peer_candidates(*offer_doc);
     const std::string profile = extract_str(&(*offer_doc), "profile");
-    const std::string relay_udp_addr = extract_str(&(*offer_doc), "relay_udp_addr");
-    const std::string relay_wss_url = extract_str(&(*offer_doc), "relay_wss_url");
-    const std::string relay_mode = extract_str(&(*offer_doc), "relay_mode");
     const std::string relay_id = extract_str(&(*offer_doc), "relay_id");
 
     std::vector<std::uint8_t> sid_vec;
@@ -729,15 +804,24 @@ void ControlRuntime::handle_incoming_offer(const control::SignalEvent& ev) {
     tcfg.role = e2ee::Role::Host;
     tcfg.ping_interval = std::chrono::milliseconds(100);
     tcfg.path_timeout = std::chrono::milliseconds(400);
-    if (!relay_udp_addr.empty() || !relay_wss_url.empty()) {
-        std::string rhost;
-        std::uint16_t rport = 0;
-        (void)parse_host_port(relay_udp_addr, rhost, rport);
-        const bool is_priv = (relay_mode == "private");
-        net::TlsOptions wtls{};
-        wtls.allow_insecure_http = (relay_wss_url.rfind("ws://", 0) == 0);
-        tcfg.relay = {true, is_priv, rhost, rport, relay_wss_url, wtls, {}, {}};
-        configure_private_ticket(tcfg, c, relay_id, sctx, generation);
+    // Resolve relay endpoints strictly from the control server allowlist; ignore URLs in peer signal payloads.
+    if (!relay_id.empty()) {
+        std::vector<control::RelayEntry> relays;
+        std::string pub_hex;
+        if (c->list_relays(relays, pub_hex) == LH_OK) {
+            for (const auto& r : relays) {
+                if (!r.enabled || r.id != relay_id) continue;
+                std::string rhost;
+                std::uint16_t rport = 0;
+                (void)parse_host_port(r.udp_addr, rhost, rport);
+                const bool is_priv = (r.mode == "private");
+                net::TlsOptions wtls{};
+                wtls.allow_insecure_http = (r.wss_url.rfind("ws://", 0) == 0);
+                tcfg.relay = {true, is_priv, rhost, rport, r.wss_url, wtls, {}, {}};
+                configure_private_ticket(tcfg, c, r.id, sctx, generation);
+                break;
+            }
+        }
     }
 
     auto host_t = std::make_shared<transport::TransportSession>(
@@ -767,12 +851,98 @@ void ControlRuntime::handle_incoming_offer(const control::SignalEvent& ev) {
         + ",\"payload\":" + ipc_json::escape_string(ans_payload) + "}";
     if (c->send_signal_json(accept_msg) != LH_OK) return;
 
-    if (host_t->perform_handshake_host(authorizer, 3500) != LH_OK ||
+    if (cancel_offer_.load(std::memory_order_acquire) || shutting_down_.load(std::memory_order_acquire)) {
+        host_t->close();
+        return;
+    }
+    if (host_t->perform_handshake_host(authorizer, 3500, &cancel_offer_) != LH_OK ||
         !start_session_pump(host_t, "host", ev.from_device_id, generation, ev.session_id, profile, desktop)) {
-        send_session_bye(*c, ev.session_id, ev.from_device_id);
+        if (!cancel_offer_.load(std::memory_order_acquire) && !shutting_down_.load(std::memory_order_acquire)) {
+            send_session_bye(*c, ev.session_id, ev.from_device_id);
+        }
         host_t->close();
     }
 #endif
+}
+
+void ControlRuntime::reset_mux_state() {
+    std::lock_guard<std::mutex> lock(mux_mu_);
+    mux_ = mux::PriorityMux{};
+    pending_click_abs_ = {};
+    ctrl_held_keys_.clear();
+    ctrl_held_buttons_ = 0;
+}
+
+void ControlRuntime::flush_mux_tx(transport::TransportSession& session, std::size_t max_pkts) {
+    const std::uint64_t now_ms = steady_now_us() / 1000u;
+    for (std::size_t i = 0; i < max_pkts; ++i) {
+        std::optional<mux::OutgoingPacket> pkt;
+        {
+            std::lock_guard<std::mutex> lock(mux_mu_);
+            pkt = mux_.poll_tx(now_ms);
+        }
+        if (!pkt.has_value()) break;
+        (void)session.send_app_data(e2ee::kInnerMuxFrame, pkt->bytes);
+    }
+}
+
+lh_error_t ControlRuntime::send_mux_control(
+    const std::shared_ptr<transport::TransportSession>& session,
+    std::uint8_t inner_type,
+    std::span<const std::uint8_t> body,
+    bool is_controller_input
+) {
+    if (!session) return LH_ERR_INVALID_STATE;
+    const std::uint64_t now_ms = steady_now_us() / 1000u;
+    bool queued = true;
+    {
+        std::lock_guard<std::mutex> lock(mux_mu_);
+        if (inner_type == e2ee::kInnerPointer) {
+            input::PointerEvent ev{};
+            if (!input::decode_pointer(body.data(), body.size(), ev) || !ev.valid()) {
+                return LH_ERR_INVALID_ARG;
+            }
+            if (ev.action == LH_POINTER_ABSOLUTE) {
+                pending_click_abs_ = {true, static_cast<std::uint16_t>(ev.x), static_cast<std::uint16_t>(ev.y)};
+                mux_.queue_motion({0, 0, 0, 0, static_cast<std::uint16_t>(ev.x), static_cast<std::uint16_t>(ev.y), true});
+            } else if (ev.action == LH_POINTER_RELATIVE) {
+                pending_click_abs_.has = false;
+                mux_.queue_motion({ev.x, ev.y, 0, 0, 0, 0, false});
+            } else if (ev.action == LH_POINTER_SCROLL) {
+                mux_.queue_motion({0, 0, ev.x, ev.y, 0, 0, false});
+            } else {
+                if (is_controller_input) {
+                    if (ev.action == LH_POINTER_BUTTON_DOWN) ctrl_held_buttons_ |= static_cast<std::uint8_t>(ev.x);
+                    else if (ev.action == LH_POINTER_BUTTON_UP) ctrl_held_buttons_ &= static_cast<std::uint8_t>(~ev.x);
+                }
+                if (pending_click_abs_.has && (ev.action == LH_POINTER_BUTTON_DOWN || ev.action == LH_POINTER_BUTTON_UP)) {
+                    const auto abs_ev = input::encode_pointer({LH_POINTER_ABSOLUTE, pending_click_abs_.x, pending_click_abs_.y});
+                    const auto abs_wrapped = wrap_mux_payload(e2ee::kInnerPointer, abs_ev);
+                    (void)mux_.send_reliable(mux::Lane::ControlInput, abs_wrapped, now_ms);
+                    pending_click_abs_.has = false;
+                }
+                const auto wrapped = wrap_mux_payload(inner_type, body);
+                queued = mux_.send_reliable(mux::Lane::ControlInput, wrapped, now_ms);
+            }
+        } else {
+            if (is_controller_input) {
+                if (inner_type == e2ee::kInnerInputReset) {
+                    ctrl_held_keys_.clear();
+                    ctrl_held_buttons_ = 0;
+                } else if (inner_type == e2ee::kInnerKeyEvent) {
+                    input::KeyEvent kev{};
+                    if (input::decode_key_event(body.data(), body.size(), kev)) {
+                        if (kev.pressed) ctrl_held_keys_.insert(kev.hid_usage);
+                        else ctrl_held_keys_.erase(kev.hid_usage);
+                    }
+                }
+            }
+            const auto wrapped = wrap_mux_payload(inner_type, body);
+            queued = mux_.send_reliable(mux::Lane::ControlInput, wrapped, now_ms);
+        }
+    }
+    flush_mux_tx(*session, 16u);
+    return queued ? LH_OK : LH_ERR_IO;
 }
 
 bool ControlRuntime::start_session_pump(
@@ -795,6 +965,7 @@ bool ControlRuntime::start_session_pump(
         return false;
     }
     if (active_transport_ || session_gen_.load() != generation) return false;
+    reset_mux_state();
     retired = std::move(pump_thread_);
     active_transport_ = session;
     peer_key_tap_ = peer_key_tap;
@@ -806,11 +977,13 @@ bool ControlRuntime::start_session_pump(
     metrics_.path = transport::path_kind_name(session->active_path());
     broadcast_metrics_snapshot(metrics_);
 
-    pump_thread_ = std::thread([this, session, generation, host, desktop, session_id]() {
-        const auto now_us = []() {
-            return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
-                std::chrono::steady_clock::now().time_since_epoch()).count());
-        };
+    auto control_send = [this, session, host](std::uint8_t inner_type, std::span<const std::uint8_t> payload) {
+        return send_mux_control(session, inner_type, payload, !host);
+    };
+    auto stream = std::make_shared<DesktopStream>(*session, video_sink_, host, desktop, control_send);
+    active_stream_ = stream;
+
+    pump_thread_ = std::thread([this, session, stream, generation, host, desktop, session_id]() {
 #if !defined(LH_CONTROLLER_ONLY) || !LH_CONTROLLER_ONLY
         struct HostInputSink final : input::IInputSink {
             std::unique_ptr<platform::IInputInjector> injector;
@@ -822,7 +995,6 @@ bool ControlRuntime::start_session_pump(
             }
             void pointer(input::PointerEvent ev, input::AntiStuckKeyLedger& ledger, std::uint64_t now) {
                 if (!injector) return;
-                ledger.heartbeat(now);
                 if (ev.action == LH_POINTER_SCROLL) {
                     (void)injector->inject_scroll(ev.x, ev.y);
                     return;
@@ -850,65 +1022,127 @@ bool ControlRuntime::start_session_pump(
         if (inject_input) sink.injector = platform::create_platform_input_injector();
         input::AntiStuckKeyLedger ledger;
 #endif
-        auto stream = std::make_unique<DesktopStream>(*session, video_sink_, host, desktop);
-        auto last_emit = now_us();
+        auto last_emit = steady_now_us();
         auto last_received = last_emit;
+        auto last_ctrl_hold = last_emit;
         auto received_frames = session->stats().rx_frames;
         bool peer_ended = false;
         bool ended = false;
+
+        auto dispatch_inner = [&](std::uint8_t inner_type, std::span<const std::uint8_t> payload, std::uint64_t timestamp) {
+            if (session_gen_.load() != generation || peer_ended) return;
+            if (inner_type == e2ee::kInnerSessionEnd && payload.empty()) {
+                peer_ended = true;
+                return;
+            }
+            e2ee::DecryptedFrame wrapped{};
+            wrapped.inner_type = inner_type;
+            wrapped.payload.assign(payload.begin(), payload.end());
+            if (stream->receive(wrapped, timestamp)) return;
+            if (inner_type == e2ee::kInnerInputReset) {
+#if !defined(LH_CONTROLLER_ONLY) || !LH_CONTROLLER_ONLY
+                if (host) ledger.on_input_reset(sink);
+#endif
+                broadcast_event("session.input_reset", "\"reason\":\"peer_reset\"");
+                return;
+            }
+#if !defined(LH_CONTROLLER_ONLY) || !LH_CONTROLLER_ONLY
+            const bool tap = inner_type == e2ee::kInnerKeyTap;
+            if (host && inner_type == e2ee::kInnerInputHold) {
+                ledger.confirm_held(wrapped.payload, timestamp, sink);
+                return;
+            }
+            if (host && (tap || inner_type == e2ee::kInnerKeyEvent)) {
+                input::KeyEvent key{};
+                if (!input::decode_key_event(payload.data(), payload.size(), key)) return;
+                if (tap && !key.pressed) return;
+                if (ledger.apply_key(key, timestamp, sink) && tap) {
+                    ledger.apply_key({key.hid_usage, false, 0, key.desktop_generation}, timestamp, sink);
+                }
+                return;
+            }
+            if (host && desktop && inner_type == e2ee::kInnerPointer) {
+                input::PointerEvent event{};
+                if (input::decode_pointer(payload.data(), payload.size(), event)) {
+                    sink.pointer(event, ledger, timestamp);
+                }
+                return;
+            }
+#endif
+            if (inner_type != e2ee::kInnerAppData) return;
+            std::string text;
+            clipboard::SyncStatus st;
+            {
+                std::lock_guard lock(session_mu_);
+                if (session_gen_.load() != generation) return;
+                st = clipboard_.ingest_inbound_chunk(payload, text, timestamp);
+            }
+            if (st == clipboard::SyncStatus::Accepted) {
+                broadcast_event("clipboard.received", "\"text\":" + ipc_json::escape_string(text));
+            }
+        };
+
         while (session_gen_.load() == generation) {
+            bool has_mux_tx = false;
+            {
+                std::lock_guard<std::mutex> mlock(mux_mu_);
+                mux_.update_rtt(session->stats().rtt_us);
+                has_mux_tx = (mux_.queued_count(mux::Lane::ControlInput) > 0u
+                    || mux_.queued_count(mux::Lane::BulkClipboard) > 0u
+                    || mux_.inflight_count(mux::Lane::ControlInput) > 0u
+                    || mux_.inflight_count(mux::Lane::BulkClipboard) > 0u);
+            }
             (void)session->poll_once([&](const e2ee::DecryptedFrame& f, transport::PathKind) {
                 if (session_gen_.load() != generation || peer_ended) return;
-                if (f.inner_type == e2ee::kInnerSessionEnd && f.payload.empty()) {
-                    peer_ended = true;
-                    return;
-                }
-                const auto timestamp = now_us();
-                if (stream->receive(f, timestamp)) return;
-                if (f.inner_type == e2ee::kInnerInputReset) {
-#if !defined(LH_CONTROLLER_ONLY) || !LH_CONTROLLER_ONLY
-                    if (host) ledger.on_input_reset(sink);
-#endif
-                    broadcast_event("session.input_reset", "\"reason\":\"peer_reset\"");
-                    return;
-                }
-#if !defined(LH_CONTROLLER_ONLY) || !LH_CONTROLLER_ONLY
-                const bool tap = f.inner_type == e2ee::kInnerKeyTap;
-                if (host && f.inner_type == e2ee::kInnerInputHold) {
-                    ledger.confirm_held(f.payload, timestamp);
-                    return;
-                }
-                if (host && (tap || f.inner_type == e2ee::kInnerKeyEvent)) {
-                    input::KeyEvent key{};
-                    if (!input::decode_key_event(f.payload.data(), f.payload.size(), key)) return;
-                    if (tap && !key.pressed) return;
-                    if (ledger.apply_key(key, timestamp, sink) && tap) {
-                        ledger.apply_key({key.hid_usage, false, 0, key.desktop_generation}, timestamp, sink);
+                const auto timestamp = steady_now_us();
+                if (f.inner_type == e2ee::kInnerMuxFrame) {
+                    std::vector<mux::PriorityMux::Delivery> reliable_out;
+                    std::optional<mux::MotionEvent> motion_out;
+                    std::vector<std::vector<std::uint8_t>> media_out;
+                    bool ok = false;
+                    {
+                        std::lock_guard<std::mutex> mlock(mux_mu_);
+                        ok = mux_.on_rx(f.payload, timestamp / 1000u, reliable_out, motion_out, media_out);
                     }
-                    return;
-                }
-                if (host && desktop && f.inner_type == e2ee::kInnerPointer) {
-                    input::PointerEvent event{};
-                    if (input::decode_pointer(f.payload.data(), f.payload.size(), event)) {
-                        sink.pointer(event, ledger, timestamp);
+                    if (!ok) return;
+                    for (const auto& delivery : reliable_out) {
+                        if (delivery.payload.empty()) continue;
+                        dispatch_inner(delivery.payload[0],
+                            std::span<const std::uint8_t>(delivery.payload).subspan(1), timestamp);
                     }
+#if !defined(LH_CONTROLLER_ONLY) || !LH_CONTROLLER_ONLY
+                    if (host && desktop && motion_out.has_value()) {
+                        if (motion_out->is_absolute) {
+                            sink.pointer({LH_POINTER_ABSOLUTE, motion_out->abs_x, motion_out->abs_y}, ledger, timestamp);
+                        } else if (motion_out->dx != 0 || motion_out->dy != 0) {
+                            sink.pointer({LH_POINTER_RELATIVE, motion_out->dx, motion_out->dy}, ledger, timestamp);
+                        }
+                        if (motion_out->wheel_x != 0 || motion_out->wheel_y != 0) {
+                            sink.pointer({LH_POINTER_SCROLL, motion_out->wheel_x, motion_out->wheel_y}, ledger, timestamp);
+                        }
+                    }
+#endif
                     return;
                 }
-#endif
-                if (f.inner_type != e2ee::kInnerAppData) return;
-                std::string text;
-                clipboard::SyncStatus st;
-                {
-                    std::lock_guard lock(session_mu_);
-                    if (session_gen_.load() != generation) return;
-                    st = clipboard_.ingest_inbound_chunk(f.payload, text);
-                }
-                if (st == clipboard::SyncStatus::Accepted) {
-                    broadcast_event("clipboard.received", "\"text\":" + ipc_json::escape_string(text));
-                }
-            }, 10);
+                dispatch_inner(f.inner_type, f.payload, timestamp);
+            }, has_mux_tx ? 0 : 10);
             if (peer_ended) break;
-            const auto now = now_us();
+
+            const auto now = steady_now_us();
+            flush_mux_tx(*session, 32u);
+            if (!host && now - last_ctrl_hold >= kInputHoldIntervalUs) {
+                std::set<std::uint16_t> held_keys;
+                std::uint8_t held_buttons = 0;
+                {
+                    std::lock_guard<std::mutex> mlock(mux_mu_);
+                    held_keys = ctrl_held_keys_;
+                    held_buttons = ctrl_held_buttons_;
+                }
+                if (held_buttons != 0u || !held_keys.empty()) {
+                    last_ctrl_hold = now;
+                    (void)session->send_app_data(e2ee::kInnerInputHold, input::encode_input_hold(held_buttons, held_keys));
+                }
+            }
 #if !defined(LH_CONTROLLER_ONLY) || !LH_CONTROLLER_ONLY
             if (host) ledger.check_timeout(now, sink);
 #endif
@@ -951,7 +1185,10 @@ bool ControlRuntime::start_session_pump(
 #if !defined(LH_CONTROLLER_ONLY) || !LH_CONTROLLER_ONLY
         if (host) ledger.on_disconnect(sink);
 #endif
-        stream.reset();
+        {
+            std::lock_guard<std::mutex> guard(session_mu_);
+            if (active_stream_ == stream) active_stream_.reset();
+        }
         if (ended || peer_ended) stop_active_session(!peer_ended, session_id);
     });
     lock.unlock();
@@ -961,6 +1198,7 @@ bool ControlRuntime::start_session_pump(
 
 void ControlRuntime::stop_active_session(bool notify_peer, std::string_view expected_id) {
     std::shared_ptr<transport::TransportSession> old_t;
+    std::shared_ptr<DesktopStream> old_stream;
     std::string old_sid;
     std::string old_peer;
     std::thread old_th;
@@ -969,6 +1207,7 @@ void ControlRuntime::stop_active_session(bool notify_peer, std::string_view expe
         if (!expected_id.empty() && expected_id != active_session_id_hex_) return;
         session_gen_.fetch_add(1u);
         old_t = std::move(active_transport_);
+        old_stream = std::move(active_stream_);
         clipboard_ = {};
         old_sid = std::move(active_session_id_hex_);
         old_peer = metrics_.peer_device_id;
@@ -982,7 +1221,9 @@ void ControlRuntime::stop_active_session(bool notify_peer, std::string_view expe
         metrics_.bitrate_kbps = 0;
         metrics_.relative_mouse = false;
     }
+    reset_mux_state();
     if (old_th.joinable()) old_th.join();
+    old_stream.reset();
     if (!old_t) return;
     if (notify_peer) (void)old_t->send_app_data(e2ee::kInnerSessionEnd, {});
     old_t->close();
@@ -1011,13 +1252,14 @@ lh_error_t ControlRuntime::connect_device(
     out_metrics = {};
     out_error_code.clear();
     if (target_device_id.empty()) return LH_ERR_INVALID_ARG;
+    cancel_connect_.store(false, std::memory_order_release);
 
     std::unique_lock auth_lock(auth_mu_);
     std::shared_ptr<control::ControlClient> c;
     crypto::IKeyStore* ks = nullptr;
-    std::string local_id, uid, server_url, policy;
+    std::string uid, server_url, policy;
     bool desktop = false;
-    crypto::Ed25519KeyPair id_copy;
+    DeviceSnapshot snap{};
     {
         std::lock_guard<std::mutex> lock(mu_);
         ensure_keystore_and_identity_locked();
@@ -1031,16 +1273,15 @@ lh_error_t ControlRuntime::connect_device(
         }
         c = client_;
         ks = keystore_.get();
-        local_id = device_id_;
         uid = client_->current_user_id();
         server_url = server_url_;
         policy = relay_policy_;
         desktop = desktop_;
-        id_copy = identity_;
+        snap = {device_id_, device_name_, can_host_, identity_};
     }
 
     std::vector<control::DeviceInfo> devices;
-    const lh_error_t lrc = refresh_devices_locked(*c, devices);
+    const lh_error_t lrc = refresh_devices_with_snapshot(*c, snap, devices);
     auth_lock.unlock();
     if (lrc != LH_OK) return lrc;
     auto it = std::find_if(devices.begin(), devices.end(), [&](const control::DeviceInfo& d) {
@@ -1060,15 +1301,19 @@ lh_error_t ControlRuntime::connect_device(
         broadcast_event("session.error", "\"code\":\"ERR_HOST_BUSY\",\"targetDeviceId\":" + ipc_json::escape_string(target_device_id));
         return LH_ERR_HOST_BUSY;
     }
+    const std::string server_peer_pk_hex = it->identity_pubkey_hex;
 
     stop_active_session(true);
+    if (cancel_connect_.load(std::memory_order_acquire)) {
+        return LH_ERR_INVALID_STATE;
+    }
     const auto generation = session_gen_.load();
 
     std::array<std::uint8_t, 16> sid{};
     (void)crypto::random_bytes(sid.data(), sid.size());
     sid[0] |= 1u;
     const std::string sid_hex = crypto::bytes_to_hex(sid);
-    e2ee::SessionContext sctx{sid, uid, local_id, std::string(target_device_id), server_url};
+    e2ee::SessionContext sctx{sid, uid, snap.device_id, std::string(target_device_id), server_url};
 
     transport::TransportConfig tcfg{};
     tcfg.role = e2ee::Role::Controller;
@@ -1106,8 +1351,16 @@ lh_error_t ControlRuntime::connect_device(
         }
     }
 
-    auto ctrl_t = std::make_shared<transport::TransportSession>(
-        tcfg, std::make_unique<e2ee::E2eeSession>(e2ee::Role::Controller, sctx, id_copy));
+    auto e2ee_session = std::make_unique<e2ee::E2eeSession>(e2ee::Role::Controller, sctx, snap.identity);
+    std::vector<std::uint8_t> server_pk_bytes;
+    if (!server_peer_pk_hex.empty() && crypto::hex_to_bytes(server_peer_pk_hex, server_pk_bytes)
+        && server_pk_bytes.size() == crypto::kEd25519PublicKeyBytes) {
+        std::array<std::uint8_t, crypto::kEd25519PublicKeyBytes> expected_pk{};
+        std::copy(server_pk_bytes.begin(), server_pk_bytes.end(), expected_pk.begin());
+        e2ee_session->set_expected_peer_pk(expected_pk);
+    }
+
+    auto ctrl_t = std::make_shared<transport::TransportSession>(tcfg, std::move(e2ee_session));
     if (ctrl_t->open_udp() != LH_OK) return LH_ERR_IO;
     const bool relay_udp_cfg = tcfg.relay.enabled && !tcfg.relay.udp_host.empty() && tcfg.relay.udp_port > 0u;
     bool udp_relay_ok = false;
@@ -1120,6 +1373,7 @@ lh_error_t ControlRuntime::connect_device(
 
     {
         std::lock_guard<std::mutex> lock(sig_mu_);
+        pending_connecting_sid_ = sid_hex;
         pending_answer_ = {};
     }
 
@@ -1131,14 +1385,15 @@ lh_error_t ControlRuntime::connect_device(
         + ",\"udp_port\":" + std::to_string(advertised_port)
         + ",\"candidates\":" + candidates_to_json_array(offer_cands)
         + ",\"profile\":" + ipc_json::escape_string(prof)
-        + ",\"relay_id\":" + ipc_json::escape_string(relay_id)
-        + ",\"relay_udp_addr\":" + ipc_json::escape_string(relay_udp_addr)
-        + ",\"relay_wss_url\":" + ipc_json::escape_string(relay_wss_url)
-        + ",\"relay_mode\":" + ipc_json::escape_string(relay_mode) + "}";
+        + ",\"relay_id\":" + ipc_json::escape_string(relay_id) + "}";
     const std::string connect_msg = "{\"type\":\"signal.connect\",\"session_id\":" + ipc_json::escape_string(sid_hex)
         + ",\"target_device_id\":" + ipc_json::escape_string(target_device_id)
         + ",\"payload\":" + ipc_json::escape_string(offer_payload) + "}";
     if (c->send_signal_json(connect_msg) != LH_OK) {
+        {
+            std::lock_guard<std::mutex> lock(sig_mu_);
+            if (pending_connecting_sid_ == sid_hex) pending_connecting_sid_.clear();
+        }
         ctrl_t->close();
         return LH_ERR_IO;
     }
@@ -1146,12 +1401,20 @@ lh_error_t ControlRuntime::connect_device(
     PendingOffer ans{};
     {
         std::unique_lock<std::mutex> lock(sig_mu_);
-        if (!sig_cv_.wait_for(lock, std::chrono::milliseconds(3000), [this, &sid_hex]() {
-                return pending_answer_.ready && (pending_answer_.session_id.empty() || pending_answer_.session_id == sid_hex);
-            })) {
+        const bool woke = sig_cv_.wait_for(lock, std::chrono::milliseconds(3000), [this, &sid_hex]() {
+            return cancel_connect_.load(std::memory_order_acquire)
+                || (pending_answer_.ready && pending_answer_.session_id == sid_hex);
+        });
+        const bool cancelled = cancel_connect_.load(std::memory_order_acquire);
+        if (pending_connecting_sid_ == sid_hex) pending_connecting_sid_.clear();
+        if (!woke || cancelled) {
+            pending_answer_ = {};
             lock.unlock();
             send_session_bye(*c, sid_hex, target_device_id);
             ctrl_t->close();
+            if (cancelled) {
+                return LH_ERR_INVALID_STATE;
+            }
             out_error_code = "ERR_TIMEOUT";
             return LH_ERR_TIMEOUT;
         }
@@ -1196,7 +1459,7 @@ lh_error_t ControlRuntime::connect_device(
     }
 
     crypto::TofuResult tofu{};
-    const lh_error_t hrc = ctrl_t->perform_handshake_controller(*ks, tofu, 3500);
+    const lh_error_t hrc = ctrl_t->perform_handshake_controller(*ks, tofu, 3500, &cancel_connect_);
     if (hrc == LH_ERR_PEER_KEY_MISMATCH) {
         ctrl_t->close();
         const std::string expected_hex = crypto::bytes_to_hex(tofu.existing_pk);
@@ -1217,7 +1480,9 @@ lh_error_t ControlRuntime::connect_device(
     if (hrc != LH_OK) {
         ctrl_t->close();
         send_session_bye(*c, sid_hex, target_device_id);
-        out_error_code = "ERR_HANDSHAKE_FAILED";
+        if (!cancel_connect_.load(std::memory_order_acquire)) {
+            out_error_code = "ERR_HANDSHAKE_FAILED";
+        }
         return hrc;
     }
 
@@ -1260,7 +1525,6 @@ lh_error_t ControlRuntime::resolve_tofu(
 lh_error_t ControlRuntime::set_session_controls(
     std::optional<std::string_view> profile,
     std::optional<bool> relative_mouse,
-    std::optional<bool> muted,
     SessionMetrics& out_metrics
 ) {
     {
@@ -1270,11 +1534,28 @@ lh_error_t ControlRuntime::set_session_controls(
             metrics_.profile.assign(*profile);
         }
         if (relative_mouse.has_value()) metrics_.relative_mouse = *relative_mouse;
-        if (muted.has_value()) metrics_.muted = *muted;
         out_metrics = metrics_;
     }
     broadcast_metrics_snapshot(out_metrics);
     return LH_OK;
+}
+
+lh_error_t ControlRuntime::request_keyframe() {
+    std::shared_ptr<DesktopStream> stream;
+    {
+        std::lock_guard<std::mutex> lock(session_mu_);
+        if (!metrics_.active || metrics_.role != "controller" || !active_stream_) {
+            return LH_ERR_INVALID_STATE;
+        }
+        stream = active_stream_;
+    }
+    stream->request_keyframe();
+    return LH_OK;
+}
+
+void ControlRuntime::request_cancel_connect() noexcept {
+    cancel_connect_.store(true, std::memory_order_release);
+    sig_cv_.notify_all();
 }
 
 lh_error_t ControlRuntime::send_clipboard_text(std::string_view utf8_text, bool& sent) {
@@ -1282,25 +1563,40 @@ lh_error_t ControlRuntime::send_clipboard_text(std::string_view utf8_text, bool&
     std::shared_ptr<transport::TransportSession> t;
     std::vector<clipboard::OutgoingChunk> chunks;
     clipboard::SyncStatus st;
+    const std::uint64_t now_us = steady_now_us();
     {
         std::lock_guard lock(session_mu_);
         t = active_transport_;
         if (!t) return LH_ERR_INVALID_STATE;
-        st = clipboard_.prepare_outbound(utf8_text, 0u, false, chunks);
+        st = clipboard_.prepare_outbound(utf8_text, 0u, false, chunks, now_us);
     }
     if (st == clipboard::SyncStatus::RejectedOversize || st == clipboard::SyncStatus::RejectedInvalidUtf8) {
         return LH_ERR_CLIPBOARD_REJECTED;
     }
     if (st != clipboard::SyncStatus::Accepted) return LH_OK;
 
-    for (const auto& c : chunks) {
-        const lh_error_t rc = t->send_app_data(e2ee::kInnerAppData, c.bytes);
-        if (rc != LH_OK) {
-            std::lock_guard lock(session_mu_);
-            if (active_transport_ == t) clipboard_.outbound_failed();
-            return rc;
+    const std::uint64_t now_ms = now_us / 1000u;
+    bool ok = true;
+    {
+        std::lock_guard<std::mutex> mlock(mux_mu_);
+        if (mux_.queued_count(mux::Lane::BulkClipboard) + chunks.size() > mux::kMaxPendingPerLane) {
+            ok = false;
+        } else {
+            for (const auto& c : chunks) {
+                const auto wrapped = wrap_mux_payload(e2ee::kInnerAppData, c.bytes);
+                if (!mux_.send_reliable(mux::Lane::BulkClipboard, wrapped, now_ms)) {
+                    ok = false;
+                    break;
+                }
+            }
         }
     }
+    if (!ok) {
+        std::lock_guard lock(session_mu_);
+        if (active_transport_ == t) clipboard_.outbound_failed();
+        return LH_ERR_IO;
+    }
+    flush_mux_tx(*t, mux::kMaxInflightBulk);
     sent = true;
     return LH_OK;
 }
@@ -1328,12 +1624,14 @@ lh_error_t ControlRuntime::start_hosting() {
 
 lh_error_t ControlRuntime::reset_input_state() {
     std::shared_ptr<transport::TransportSession> t;
+    bool is_controller = false;
     {
         std::lock_guard<std::mutex> lock(session_mu_);
         t = active_transport_;
+        is_controller = (metrics_.role == "controller");
     }
     if (t) {
-        (void)t->send_app_data(e2ee::kInnerInputReset, {});
+        (void)send_mux_control(t, e2ee::kInnerInputReset, {}, is_controller);
     }
     broadcast_event("session.input_reset", "\"reason\":\"client_reset\"");
     return LH_OK;
@@ -1342,13 +1640,15 @@ lh_error_t ControlRuntime::reset_input_state() {
 lh_error_t ControlRuntime::send_key_event(std::uint16_t hid_usage, bool pressed, std::uint8_t modifier_mask) {
     if (hid_usage == 0u) return LH_ERR_INVALID_ARG;
     std::shared_ptr<transport::TransportSession> t;
+    bool is_controller = false;
     {
         std::lock_guard<std::mutex> lock(session_mu_);
         t = active_transport_;
+        is_controller = (metrics_.role == "controller");
     }
     if (!t) return LH_ERR_INVALID_STATE;
     const auto payload = input::encode_key_event({hid_usage, pressed, modifier_mask, 1u});
-    return t->send_app_data(e2ee::kInnerKeyEvent, payload);
+    return send_mux_control(t, e2ee::kInnerKeyEvent, payload, is_controller);
 }
 
 void ControlRuntime::set_video_sink(VideoSink::Callback callback) {
@@ -1368,26 +1668,26 @@ lh_error_t ControlRuntime::send_pointer(std::uint32_t action, std::int32_t x, st
     if (held) {
         return session->send_app_data(e2ee::kInnerInputHold, input::encode_input_hold(static_cast<std::uint8_t>(x), {}));
     }
-    return session->send_app_data(e2ee::kInnerPointer, input::encode_pointer(event));
+    return send_mux_control(session, e2ee::kInnerPointer, input::encode_pointer(event), true);
 }
 
 lh_error_t ControlRuntime::send_key_tap(std::uint16_t hid_usage, std::uint8_t modifier_mask, bool reset_input) {
     if (hid_usage == 0u) return LH_ERR_INVALID_ARG;
     std::shared_ptr<transport::TransportSession> t;
-    bool peer_key_tap;
+    bool peer_key_tap = false;
     {
         std::lock_guard<std::mutex> lock(session_mu_);
         if (metrics_.role == "controller") t = active_transport_;
         peer_key_tap = peer_key_tap_;
     }
     if (!t) return LH_ERR_INVALID_STATE;
-    if (reset_input) (void)t->send_app_data(e2ee::kInnerInputReset, {});
+    if (reset_input) (void)send_mux_control(t, e2ee::kInnerInputReset, {}, true);
     const auto down = input::encode_key_event({hid_usage, true, modifier_mask, 1u});
-    auto rc = t->send_app_data(peer_key_tap ? e2ee::kInnerKeyTap : e2ee::kInnerKeyEvent, down);
+    auto rc = send_mux_control(t, peer_key_tap ? e2ee::kInnerKeyTap : e2ee::kInnerKeyEvent, down, !peer_key_tap);
     if (!peer_key_tap && rc == LH_OK) {
-        rc = t->send_app_data(e2ee::kInnerKeyEvent, input::encode_key_event({hid_usage, false, 0, 1u}));
+        rc = send_mux_control(t, e2ee::kInnerKeyEvent, input::encode_key_event({hid_usage, false, 0, 1u}), true);
     }
-    if (reset_input || rc != LH_OK) (void)t->send_app_data(e2ee::kInnerInputReset, {});
+    if (reset_input || rc != LH_OK) (void)send_mux_control(t, e2ee::kInnerInputReset, {}, true);
     return rc;
 }
 
@@ -1396,6 +1696,7 @@ lh_error_t ControlRuntime::send_ctrl_alt_del() {
 }
 
 lh_error_t ControlRuntime::disconnect_session() {
+    request_cancel_connect();
     stop_active_session(true);
     return LH_OK;
 }

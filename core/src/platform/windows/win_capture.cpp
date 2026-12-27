@@ -7,10 +7,8 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
-#include <audioclient.h>
 #include <d3d11.h>
 #include <dxgi1_2.h>
-#include <mmdeviceapi.h>
 
 #include <algorithm>
 #include <atomic>
@@ -370,168 +368,10 @@ private:
     std::atomic<bool> running_{false};
     std::atomic<std::uint64_t> access_lost_rebuilds_{0};
     std::thread worker_;
-};
-
-bool is_ieee_float_format(const WAVEFORMATEX* wf) noexcept {
-    if (wf == nullptr) return false;
-    if (wf->wFormatTag == WAVE_FORMAT_IEEE_FLOAT) return true;
-    if (wf->wFormatTag == WAVE_FORMAT_EXTENSIBLE && wf->cbSize >= 22u) {
-        static constexpr std::uint8_t kFloatGuid[16] = {
-            0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00,
-            0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71
-        };
-        const auto* ext = reinterpret_cast<const WAVEFORMATEXTENSIBLE*>(wf);
-        return std::memcmp(&ext->SubFormat, kFloatGuid, sizeof(kFloatGuid)) == 0;
-    }
-    return false;
-}
-
-class WinAudioCapturer final : public IAudioCapturer {
-public:
-    ~WinAudioCapturer() override { stop(); }
-
-    lh_error_t start(std::function<void(const AudioChunkPcm&)> on_audio) override {
-        stop();
-        running_.store(true);
-        worker_ = std::thread([this, cb = std::move(on_audio)]() {
-            const HRESULT com_hr = ::CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-            IMMDeviceEnumerator* enumerator = nullptr;
-            IMMDevice* device = nullptr;
-            IAudioClient* audio_client = nullptr;
-            IAudioCaptureClient* capture_client = nullptr;
-            WAVEFORMATEX* mix_fmt = nullptr;
-            bool wasapi_active = false;
-
-            if (SUCCEEDED(::CoCreateInstance(
-                    __uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
-                    __uuidof(IMMDeviceEnumerator), reinterpret_cast<void**>(&enumerator))) && enumerator != nullptr) {
-                if (SUCCEEDED(enumerator->GetDefaultAudioEndpoint(eRender, eConsole, &device)) && device != nullptr) {
-                    if (SUCCEEDED(device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr,
-                            reinterpret_cast<void**>(&audio_client))) && audio_client != nullptr) {
-                        if (SUCCEEDED(audio_client->GetMixFormat(&mix_fmt)) && mix_fmt != nullptr) {
-                            const REFERENCE_TIME hns_buf = 200000;
-                            if (SUCCEEDED(audio_client->Initialize(
-                                    AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK,
-                                    hns_buf, 0, mix_fmt, nullptr))) {
-                                if (SUCCEEDED(audio_client->GetService(__uuidof(IAudioCaptureClient),
-                                        reinterpret_cast<void**>(&capture_client))) && capture_client != nullptr) {
-                                    wasapi_active = SUCCEEDED(audio_client->Start());
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            if (wasapi_active && mix_fmt != nullptr && capture_client != nullptr) {
-                const bool is_float = is_ieee_float_format(mix_fmt);
-                const std::uint32_t sample_rate = mix_fmt->nSamplesPerSec;
-                const std::uint16_t channels = mix_fmt->nChannels;
-                while (running_.load()) {
-                    UINT32 packet_frames = 0;
-                    if (FAILED(capture_client->GetNextPacketSize(&packet_frames))) break;
-                    if (packet_frames == 0u) {
-                        std::this_thread::sleep_for(std::chrono::milliseconds(5));
-                        continue;
-                    }
-                    while (packet_frames > 0u && running_.load()) {
-                        BYTE* data = nullptr;
-                        UINT32 num_frames = 0;
-                        DWORD flags = 0;
-                        if (FAILED(capture_client->GetBuffer(&data, &num_frames, &flags, nullptr, nullptr))) break;
-                        if (cb && num_frames > 0u && channels > 0u) {
-                            AudioChunkPcm chunk{};
-                            chunk.sample_rate = static_cast<int>(sample_rate);
-                            chunk.channels = static_cast<int>(channels);
-                            chunk.pts_us = steady_now_us();
-                            const std::size_t sample_count = static_cast<std::size_t>(num_frames) * channels;
-                            chunk.samples.resize(sample_count, 0);
-                            if ((flags & AUDCLNT_BUFFERFLAGS_SILENT) == 0 && data != nullptr) {
-                                if (is_float && mix_fmt->wBitsPerSample == 32u) {
-                                    const auto* f = reinterpret_cast<const float*>(data);
-                                    for (std::size_t i = 0; i < sample_count; ++i) {
-                                        const float clamped = std::clamp(f[i], -1.0f, 1.0f);
-                                        chunk.samples[i] = static_cast<std::int16_t>(clamped * 32767.0f);
-                                    }
-                                } else if (!is_float && mix_fmt->wBitsPerSample == 16u) {
-                                    std::memcpy(chunk.samples.data(), data, sample_count * sizeof(std::int16_t));
-                                }
-                            }
-                            cb(chunk);
-                        }
-                        (void)capture_client->ReleaseBuffer(num_frames);
-                        if (FAILED(capture_client->GetNextPacketSize(&packet_frames))) break;
-                    }
-                }
-                (void)audio_client->Stop();
-            } else {
-                while (running_.load()) {
-                    AudioChunkPcm silent{};
-                    silent.sample_rate = 48000;
-                    silent.channels = 2;
-                    silent.pts_us = steady_now_us();
-                    silent.samples.assign(960u * 2u, 0);
-                    if (cb) cb(silent);
-                    std::this_thread::sleep_for(std::chrono::milliseconds(20));
-                }
-            }
-
-            if (mix_fmt) ::CoTaskMemFree(mix_fmt);
-            if (capture_client) capture_client->Release();
-            if (audio_client) audio_client->Release();
-            if (device) device->Release();
-            if (enumerator) enumerator->Release();
-            if (SUCCEEDED(com_hr)) ::CoUninitialize();
-        });
-        return LH_OK;
-    }
-
-    void stop() noexcept override {
-        running_.store(false);
-        if (worker_.joinable()) worker_.join();
-    }
-
-private:
-    std::atomic<bool> running_{false};
-    std::thread worker_;
-};
-
-}
-
-struct DxgiRecoveryState {
-    bool needs_rebuild = false;
-    std::uint64_t rebuild_count = 0;
-
-    bool handle_acquire_hresult(long hr) noexcept {
-        if (hr == static_cast<long>(DXGI_ERROR_ACCESS_LOST) ||
-            hr == static_cast<long>(DXGI_ERROR_INVALID_CALL)) {
-            needs_rebuild = true;
-            ++rebuild_count;
-            return true;
-        }
-        return false;
-    }
-
-    void mark_rebuilt() noexcept {
-        needs_rebuild = false;
-    }
-};
-
-bool win_test_dxgi_access_lost_transition(std::uint64_t& out_rebuilds) noexcept {
-    DxgiRecoveryState st{};
-    const bool triggered = st.handle_acquire_hresult(static_cast<long>(DXGI_ERROR_ACCESS_LOST));
-    if (!triggered || !st.needs_rebuild) return false;
-    st.mark_rebuilt();
-    out_rebuilds = st.rebuild_count;
-    return !st.needs_rebuild && out_rebuilds == 1u;
 }
 
 std::unique_ptr<IScreenCapturer> create_platform_screen_capturer() {
     return std::make_unique<WinScreenCapturer>();
-}
-
-std::unique_ptr<IAudioCapturer> create_platform_audio_capturer() {
-    return std::make_unique<WinAudioCapturer>();
 }
 
 lh_error_t open_host_permission_settings(std::string_view target) {

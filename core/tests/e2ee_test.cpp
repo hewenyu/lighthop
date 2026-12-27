@@ -385,6 +385,78 @@ int test_macos_keychain_isolated_home_fallback() {
 }
 #endif
 
+int test_handshake_spoof_and_lost_ready_recovery() {
+    crypto::InMemoryKeyStore ks;
+    crypto::Ed25519KeyPair ctrl_id, host_id, attacker_id;
+    CHECK(crypto::Ed25519KeyPair::generate(ctrl_id) == LH_OK);
+    CHECK(crypto::Ed25519KeyPair::generate(host_id) == LH_OK);
+    CHECK(crypto::Ed25519KeyPair::generate(attacker_id) == LH_OK);
+
+    e2ee::SessionContext ctx{
+        make_session_id(0x70),
+        "user-1",
+        "dev-ctrl",
+        "dev-host",
+        "https://ctrl.local",
+    };
+
+    e2ee::HostSessionAuthorizer auth;
+    auth.preauthorize(ctx, ctrl_id.pk);
+
+    // Spoofed msg1 with wrong key or bad signature must not consume the preauth slot.
+    e2ee::E2eeSession attacker(e2ee::Role::Controller, ctx, attacker_id);
+    std::vector<std::uint8_t> spoof_msg1, msg2;
+    CHECK(attacker.create_handshake_msg1(spoof_msg1) == LH_OK);
+    e2ee::E2eeSession host(e2ee::Role::Host, ctx, host_id);
+    CHECK(host.accept_handshake_msg1_and_create_msg2(spoof_msg1, auth, msg2) == LH_ERR_HANDSHAKE_FAILED);
+
+    e2ee::E2eeSession ctrl(e2ee::Role::Controller, ctx, ctrl_id);
+    std::vector<std::uint8_t> good_msg1;
+    CHECK(ctrl.create_handshake_msg1(good_msg1) == LH_OK);
+    auto bad_sig_msg1 = good_msg1;
+    bad_sig_msg1.back() ^= 0x5Au;
+    CHECK(host.accept_handshake_msg1_and_create_msg2(bad_sig_msg1, auth, msg2) == LH_ERR_HANDSHAKE_FAILED);
+
+    CHECK(host.accept_handshake_msg1_and_create_msg2(good_msg1, auth, msg2) == LH_OK);
+
+    // Forged msg2 with invalid signature and mismatched host_pk must return LH_ERR_HANDSHAKE_FAILED, not TOFU mismatch.
+    ctrl.set_expected_peer_pk(host_id.pk);
+    auto forged_msg2 = msg2;
+    std::copy(attacker_id.pk.begin(), attacker_id.pk.end(), forged_msg2.begin() + 32);
+    crypto::TofuResult tofu{};
+    std::vector<std::uint8_t> ready;
+    CHECK(ctrl.process_handshake_msg2(forged_msg2, ks, tofu, ready) == LH_ERR_HANDSHAKE_FAILED);
+    CHECK(tofu.status != crypto::TofuStatus::Mismatch);
+
+    // Valid msg2 completes controller side; simulate dropped SessionReady and verify first valid c2h frame unlocks host.
+    CHECK(ctrl.process_handshake_msg2(msg2, ks, tofu, ready) == LH_OK);
+    CHECK(!host.is_ready());
+    std::vector<std::uint8_t> app_frame, host_reply;
+    CHECK(ctrl.encrypt_inner(e2ee::kInnerAppData, to_bytes("recover"), app_frame) == LH_OK);
+    e2ee::DecryptedFrame dec{};
+    CHECK(host.decrypt_frame(app_frame, dec) == LH_OK);
+    CHECK(host.is_ready());
+    CHECK(host.encrypt_inner(e2ee::kInnerAppData, to_bytes("reply"), host_reply) == LH_OK);
+    CHECK(ctrl.decrypt_frame(host_reply, dec) == LH_OK);
+    CHECK(std::string(dec.payload.begin(), dec.payload.end()) == "reply");
+
+    // RekeyAnnounce arriving before SessionReady must both unlock ready_ and advance key_id.
+    e2ee::SessionContext ctx2 = ctx;
+    ctx2.session_id = make_session_id(0x91);
+    auth.preauthorize(ctx2, ctrl_id.pk);
+    e2ee::E2eeSession ctrl2(e2ee::Role::Controller, ctx2, ctrl_id);
+    e2ee::E2eeSession host2(e2ee::Role::Host, ctx2, host_id);
+    std::vector<std::uint8_t> m1, m2, r2, rk;
+    CHECK(ctrl2.create_handshake_msg1(m1) == LH_OK);
+    CHECK(host2.accept_handshake_msg1_and_create_msg2(m1, auth, m2) == LH_OK);
+    CHECK(ctrl2.process_handshake_msg2(m2, ks, tofu, r2) == LH_OK);
+    CHECK(ctrl2.maybe_rekey(rk, true) == LH_OK);
+    CHECK(host2.decrypt_frame(rk, dec) == LH_OK);
+    CHECK(host2.is_ready());
+    CHECK(host2.active_tx_key_id() == ctrl2.active_tx_key_id());
+    return 0;
+}
+
 }
 
 int main() {
@@ -392,6 +464,7 @@ int main() {
     if (test_negative_tamper_poison_replay_and_tofu() != 0) return 1;
     if (test_sealed_file_keystore_no_plaintext_seed() != 0) return 1;
     if (test_concurrent_encrypt_rekey_unique_nonces() != 0) return 1;
+    if (test_handshake_spoof_and_lost_ready_recovery() != 0) return 1;
 #if defined(__APPLE__) && (!defined(TARGET_OS_IPHONE) || !TARGET_OS_IPHONE)
     if (test_macos_keychain_isolated_home_fallback() != 0) return 1;
 #endif

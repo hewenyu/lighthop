@@ -27,27 +27,6 @@ export interface EngineStatusResult {
   screenCaptureRestartRequired?: boolean;
 }
 
-export interface SessionCreateResult {
-  handle: string;
-  state: string;
-}
-
-export interface SessionStateResult {
-  handle: string;
-  state: string;
-  windowOpen: boolean;
-}
-
-export interface SessionDestroyResult {
-  handle: string;
-  destroyed: boolean;
-}
-
-export interface SessionEmitEventResult {
-  handle: string;
-  emitted: boolean;
-}
-
 export type RelayPolicy = "p2p_only" | "public_fallback" | "private_relay";
 export type QualityProfile = "office" | "gaming";
 
@@ -95,7 +74,6 @@ export interface SessionMetricsSnapshot {
   bitrateKbps: number;
   profile: QualityProfile;
   relativeMouse: boolean;
-  muted: boolean;
 }
 
 export interface TofuMismatchEvent {
@@ -110,25 +88,8 @@ export interface TofuMismatchEvent {
 export type SessionEvent =
   | {
       v: 1;
-      event: "session.state";
-      seq: string;
-      handle: string;
-      state: string;
-      windowOpen: boolean;
-    }
-  | {
-      v: 1;
-      event: "session.custom";
-      seq: string;
-      handle: string;
-      eventType: number;
-      eventValue: string;
-    }
-  | {
-      v: 1;
       event: "presence.updated";
       seq: string;
-      handle?: string;
       deviceId: string;
       online: boolean;
       busy: boolean;
@@ -137,21 +98,18 @@ export type SessionEvent =
       v: 1;
       event: "auth.revoked";
       seq: string;
-      handle?: string;
       reason: string;
     }
-  | (TofuMismatchEvent & { handle?: string })
+  | TofuMismatchEvent
   | ({
       v: 1;
       event: "session.metrics";
       seq: string;
-      handle?: string;
     } & SessionMetricsSnapshot)
   | {
       v: 1;
       event: "session.error";
       seq: string;
-      handle?: string;
       code: string;
       targetDeviceId?: string;
     }
@@ -159,14 +117,12 @@ export type SessionEvent =
       v: 1;
       event: "clipboard.received";
       seq: string;
-      handle?: string;
       text: string;
     }
   | {
       v: 1;
       event: "session.input_reset";
       seq: string;
-      handle?: string;
       reason: string;
     };
 
@@ -299,18 +255,6 @@ export class SessionBridge {
     };
   }
 
-  onSessionEvent(
-    getActiveHandle: () => string | null,
-    listener: (event: SessionEvent) => void,
-  ): () => void {
-    return this.onEvent((event) => {
-      const activeHandle = getActiveHandle();
-      if (activeHandle !== null && event.handle === activeHandle) {
-        listener(event);
-      }
-    });
-  }
-
   request<T>(
     method: string,
     params?: Record<string, unknown>,
@@ -364,38 +308,6 @@ export class SessionBridge {
 
   openPermissionSettings(target: HostPermissionTarget): Promise<{ opened: boolean }> {
     return this.request<{ opened: boolean }>("permissions.open_settings", { target });
-  }
-
-  createSession(): Promise<SessionCreateResult> {
-    return this.request<SessionCreateResult>("session.create");
-  }
-
-  startSession(handle: string): Promise<SessionStateResult> {
-    return this.request<SessionStateResult>("session.start", { handle });
-  }
-
-  stopSession(handle: string): Promise<SessionStateResult> {
-    return this.request<SessionStateResult>("session.stop", { handle });
-  }
-
-  getSessionState(handle: string): Promise<SessionStateResult> {
-    return this.request<SessionStateResult>("session.get_state", { handle });
-  }
-
-  destroySession(handle: string): Promise<SessionDestroyResult> {
-    return this.request<SessionDestroyResult>("session.destroy", { handle });
-  }
-
-  emitSessionEvent(
-    handle: string,
-    eventType: number,
-    eventValue: string,
-  ): Promise<SessionEmitEventResult> {
-    return this.request<SessionEmitEventResult>("session.emit_event", {
-      handle,
-      eventType,
-      eventValue,
-    });
   }
 
   configureServer(params: {
@@ -465,6 +377,10 @@ export class SessionBridge {
     return this.request<{ sent: boolean }>("session.send_clipboard", { text });
   }
 
+  requestKeyframe(): Promise<{ requested: boolean }> {
+    return this.request<{ requested: boolean }>("session.request_keyframe");
+  }
+
   probeP2p(ip = "", port = 0): Promise<{ probed: boolean }> {
     return this.request<{ probed: boolean }>("session.probe_p2p", { ip, port });
   }
@@ -484,7 +400,6 @@ export class SessionBridge {
   setSessionControls(params: {
     profile?: QualityProfile;
     relativeMouse?: boolean;
-    muted?: boolean;
   }): Promise<SessionMetricsSnapshot> {
     return this.request<SessionMetricsSnapshot>("session.set_controls", params);
   }

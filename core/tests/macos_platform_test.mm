@@ -30,10 +30,6 @@
         }                                                                         \
     } while (0)
 
-namespace lighthop::platform {
-bool macos_verify_agent_uds_peer(int fd, uid_t expected_uid) noexcept;
-}
-
 using namespace lighthop;
 
 namespace {
@@ -104,22 +100,6 @@ int main() {
         CHECK(saw_concealed);
         [pb releaseGlobally];
 
-        int fds[2]{-1, -1};
-        CHECK(::socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
-        CHECK(platform::macos_verify_agent_uds_peer(fds[0], ::geteuid()));
-        CHECK(!platform::macos_verify_agent_uds_peer(fds[0], ::geteuid() + 1u));
-        std::array<std::uint8_t, 32> token{};
-        token.fill(0x5Au);
-        std::vector<std::uint8_t> auth_pkt;
-        CHECK(platform::build_unattended_auth_frame(token, "STATUS", auth_pkt));
-        std::string cmd;
-        auto wrong = token;
-        wrong[3] ^= 0xFFu;
-        CHECK(!platform::verify_unattended_auth_frame(auth_pkt, wrong, cmd));
-        CHECK(platform::verify_unattended_auth_frame(auth_pkt, token, cmd) && cmd == "STATUS");
-        ::close(fds[0]);
-        ::close(fds[1]);
-
         CHECK(platform::macos_keycode_to_hid(0x08u) == 0x06u);
         CHECK(platform::macos_keycode_to_hid(0x35u) == 0x29u);
         CHECK(platform::macos_keycode_to_hid(0x36u) == 0xE7u);
@@ -129,11 +109,6 @@ int main() {
         auto cap = platform::create_platform_screen_capturer();
         CHECK(cap != nullptr);
         (void)cap->check_permissions();
-        auto unatt = platform::create_platform_unattended_coordinator();
-        CHECK(unatt != nullptr);
-        (void)unatt->diagnostics();
-        (void)unatt->prevent_idle_sleep(true);
-        (void)unatt->prevent_idle_sleep(false);
 
         av::VideoFrame encoded_keyframe{};
         platform::VideoFrameRaw decoded_sample{};

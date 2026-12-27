@@ -1,4 +1,4 @@
-import { Image, platform, Scroll, signal, Text, View, windowSize, type JSX } from "nsh";
+import { Image, Scroll, signal, Text, View, windowSize, type JSX } from "nsh";
 import { Action, Icon, IconButton, Notice, Panel, Status, Wordmark } from "./Design";
 import { HostPermissionGuide } from "./HostPermissionGuide";
 import type {
@@ -169,7 +169,6 @@ export function Devices(props: {
   connect: (device: DeviceEntry) => void;
   disconnect: () => void;
   profile: () => void;
-  mute: () => void;
   mouse: () => void;
 }) {
   const short = () => windowSize().height < 500;
@@ -218,9 +217,6 @@ export function Devices(props: {
                     tone="plain" press={props.profile} />
                   <Action id="hud-relative-mouse" label={props.metrics.relativeMouse ? "解锁鼠标 · Esc" : "锁定鼠标"}
                     tone="plain" press={props.mouse} />
-                  <If when={platform.os !== "linux" && peer()?.platform.toLowerCase() !== "linux"}>
-                    <Action id="hud-mute" label={props.metrics.muted ? "取消静音" : "静音"} tone="plain" press={props.mute} />
-                  </If>
                 </View>
               </If>
             </View>

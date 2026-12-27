@@ -49,15 +49,45 @@ std::int32_t sat_add(std::int32_t a, std::int32_t b) noexcept {
     return static_cast<std::int32_t>(sum);
 }
 
+std::vector<std::uint8_t> encode_motion(const MotionEvent& ev) {
+    std::vector<std::uint8_t> out(22u);
+    out[0] = static_cast<std::uint8_t>(FrameKind::UnreliableMotion);
+    out[1] = ev.is_absolute ? 1u : 0u;
+    write_i32_be(out.data() + 2, ev.dx);
+    write_i32_be(out.data() + 6, ev.dy);
+    write_i32_be(out.data() + 10, ev.wheel_x);
+    write_i32_be(out.data() + 14, ev.wheel_y);
+    write_u16_be(out.data() + 18, ev.abs_x);
+    write_u16_be(out.data() + 20, ev.abs_y);
+    return out;
+}
+
 }
 
 PriorityMux::PriorityMux(std::uint32_t rto_ms) : rto_ms_(rto_ms == 0 ? 1 : rto_ms) {}
 
-void PriorityMux::send_reliable(Lane lane, std::span<const std::uint8_t> payload, std::uint64_t) {
+std::size_t PriorityMux::max_inflight(Lane lane) noexcept {
+    return lane == Lane::ControlInput ? kMaxInflightControl : kMaxInflightBulk;
+}
+
+void PriorityMux::update_rtt(std::uint64_t rtt_us) noexcept {
+    if (rtt_us == 0u) return;
+    const std::uint64_t rtt_ms = rtt_us / 1000u;
+    const std::uint64_t computed = (rtt_ms * 3u) / 2u + 20u;
+    rto_ms_ = static_cast<std::uint32_t>(std::clamp<std::uint64_t>(computed, 30u, 1000u));
+}
+
+bool PriorityMux::send_reliable(Lane lane, std::span<const std::uint8_t> payload, std::uint64_t) {
     auto& q = tx_[lane_idx(lane)].pending;
+    const std::size_t needed = payload.empty()
+        ? 1u
+        : ((payload.size() + kMaxReliableChunkBytes - 1u) / kMaxReliableChunkBytes);
+    if (q.size() + needed > kMaxPendingPerLane) {
+        return false;
+    }
     if (payload.empty()) {
         q.emplace_back();
-        return;
+        return true;
     }
     std::size_t offset = 0;
     while (offset < payload.size()) {
@@ -66,24 +96,35 @@ void PriorityMux::send_reliable(Lane lane, std::span<const std::uint8_t> payload
             payload.begin() + static_cast<std::ptrdiff_t>(offset + chunk));
         offset += chunk;
     }
+    return true;
 }
 
 void PriorityMux::queue_motion(const MotionEvent& ev) {
-    if (!has_motion_) {
-        pending_motion_ = ev;
-        has_motion_ = true;
-        return;
-    }
     if (ev.is_absolute) {
-        pending_motion_.is_absolute = true;
-        pending_motion_.abs_x = ev.abs_x;
-        pending_motion_.abs_y = ev.abs_y;
+        if (!has_abs_motion_) {
+            pending_abs_motion_ = ev;
+            pending_abs_motion_.dx = 0;
+            pending_abs_motion_.dy = 0;
+            has_abs_motion_ = true;
+        } else {
+            pending_abs_motion_.abs_x = ev.abs_x;
+            pending_abs_motion_.abs_y = ev.abs_y;
+            pending_abs_motion_.wheel_x = sat_add(pending_abs_motion_.wheel_x, ev.wheel_x);
+            pending_abs_motion_.wheel_y = sat_add(pending_abs_motion_.wheel_y, ev.wheel_y);
+        }
     } else {
-        pending_motion_.dx = sat_add(pending_motion_.dx, ev.dx);
-        pending_motion_.dy = sat_add(pending_motion_.dy, ev.dy);
+        if (!has_rel_motion_) {
+            pending_rel_motion_ = ev;
+            pending_rel_motion_.abs_x = 0;
+            pending_rel_motion_.abs_y = 0;
+            has_rel_motion_ = true;
+        } else {
+            pending_rel_motion_.dx = sat_add(pending_rel_motion_.dx, ev.dx);
+            pending_rel_motion_.dy = sat_add(pending_rel_motion_.dy, ev.dy);
+            pending_rel_motion_.wheel_x = sat_add(pending_rel_motion_.wheel_x, ev.wheel_x);
+            pending_rel_motion_.wheel_y = sat_add(pending_rel_motion_.wheel_y, ev.wheel_y);
+        }
     }
-    pending_motion_.wheel_x = sat_add(pending_motion_.wheel_x, ev.wheel_x);
-    pending_motion_.wheel_y = sat_add(pending_motion_.wheel_y, ev.wheel_y);
 }
 
 void PriorityMux::queue_media(std::span<const std::uint8_t> payload) {
@@ -150,8 +191,7 @@ void PriorityMux::apply_ack(Lane lane, std::uint32_t ack_base, std::uint32_t sac
 }
 
 std::optional<OutgoingPacket> PriorityMux::poll_tx(std::uint64_t now_ms) {
-    // 1. Control/Input lane ACKs and retransmits first (lowest latency).
-    auto poll_lane = [&](Lane lane, bool retransmit_only) -> std::optional<OutgoingPacket> {
+    auto poll_lane = [&](Lane lane) -> std::optional<OutgoingPacket> {
         const std::size_t idx = lane_idx(lane);
         auto& ltx = tx_[idx];
         if (ltx.need_ack) {
@@ -159,13 +199,15 @@ std::optional<OutgoingPacket> PriorityMux::poll_tx(std::uint64_t now_ms) {
             return OutgoingPacket{encode_ack(lane), static_cast<std::uint8_t>(lane), 0, false};
         }
         for (auto& [seq, entry] : ltx.inflight) {
-            if (now_ms >= entry.sent_ms + rto_ms_) {
+            const std::uint32_t shift = std::min<std::uint32_t>(entry.retries, 6u);
+            const std::uint64_t entry_rto = std::min<std::uint64_t>(2000u, static_cast<std::uint64_t>(rto_ms_) << shift);
+            if (now_ms >= entry.sent_ms + entry_rto) {
                 entry.sent_ms = now_ms;
                 ++entry.retries;
                 return OutgoingPacket{entry.wire_bytes, static_cast<std::uint8_t>(lane), seq, true};
             }
         }
-        if (!retransmit_only && !ltx.pending.empty()) {
+        if (!ltx.pending.empty() && ltx.inflight.size() < max_inflight(lane)) {
             const std::uint32_t seq = ltx.next_seq++;
             auto payload = std::move(ltx.pending.front());
             ltx.pending.pop_front();
@@ -176,25 +218,21 @@ std::optional<OutgoingPacket> PriorityMux::poll_tx(std::uint64_t now_ms) {
         return std::nullopt;
     };
 
-    if (auto pkt = poll_lane(Lane::ControlInput, false)) return pkt;
+    if (auto pkt = poll_lane(Lane::ControlInput)) return pkt;
 
-    // 2. Coalesced unreliable mouse motion right behind Control/Input lane.
-    if (has_motion_) {
-        std::vector<std::uint8_t> out(22u);
-        out[0] = static_cast<std::uint8_t>(FrameKind::UnreliableMotion);
-        out[1] = pending_motion_.is_absolute ? 1u : 0u;
-        write_i32_be(out.data() + 2, pending_motion_.dx);
-        write_i32_be(out.data() + 6, pending_motion_.dy);
-        write_i32_be(out.data() + 10, pending_motion_.wheel_x);
-        write_i32_be(out.data() + 14, pending_motion_.wheel_y);
-        write_u16_be(out.data() + 18, pending_motion_.abs_x);
-        write_u16_be(out.data() + 20, pending_motion_.abs_y);
-        has_motion_ = false;
-        pending_motion_ = {};
+    if (has_abs_motion_) {
+        auto out = encode_motion(pending_abs_motion_);
+        has_abs_motion_ = false;
+        pending_abs_motion_ = {};
+        return OutgoingPacket{std::move(out), 0, 0, false};
+    }
+    if (has_rel_motion_) {
+        auto out = encode_motion(pending_rel_motion_);
+        has_rel_motion_ = false;
+        pending_rel_motion_ = {};
         return OutgoingPacket{std::move(out), 0, 0, false};
     }
 
-    // 3. Unreliable real-time A/V media chunks.
     if (!media_tx_.empty()) {
         auto payload = std::move(media_tx_.front());
         media_tx_.pop_front();
@@ -206,8 +244,7 @@ std::optional<OutgoingPacket> PriorityMux::poll_tx(std::uint64_t now_ms) {
         return OutgoingPacket{std::move(out), 2, 0, false};
     }
 
-    // 4. Bulk clipboard lane never preempts Control/Input or real-time media.
-    return poll_lane(Lane::BulkClipboard, false);
+    return poll_lane(Lane::BulkClipboard);
 }
 
 bool PriorityMux::on_rx(

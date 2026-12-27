@@ -100,11 +100,23 @@ std::array<std::uint8_t, 32> digest_normalized_lf(std::string_view text) {
     return sha256_bytes(lf);
 }
 
+void ClipboardSyncEngine::prune_incoming(std::uint64_t now_us) {
+    if (now_us == 0u) return;
+    for (auto it = incoming_.begin(); it != incoming_.end();) {
+        if (it->second.first_seen_us != 0u && now_us >= it->second.first_seen_us + kIncomingTransferTtlUs) {
+            it = incoming_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
 SyncStatus ClipboardSyncEngine::prepare_outbound(
     std::string_view utf8_text,
     std::uint64_t host_change_seq,
     bool is_sensitive,
-    std::vector<OutgoingChunk>& out_chunks
+    std::vector<OutgoingChunk>& out_chunks,
+    std::uint64_t now_us
 ) {
     out_chunks.clear();
     if (secure_desktop_) return SyncStatus::SkippedSecureDesktop;
@@ -121,11 +133,13 @@ SyncStatus ClipboardSyncEngine::prepare_outbound(
         return SyncStatus::SkippedEcho;
     }
     if (has_last_sent_ && digest == last_sent_digest_) {
-        return SyncStatus::SkippedEcho;
+        const bool cooled_down = (now_us != 0u && last_sent_us_ != 0u && now_us >= last_sent_us_ + kResendCooldownUs);
+        if (!cooled_down) return SyncStatus::SkippedEcho;
     }
 
     has_last_sent_ = true;
     last_sent_digest_ = digest;
+    last_sent_us_ = now_us;
 
     const std::uint32_t transfer_id = next_transfer_id_++;
     const std::size_t chunk_count_sz = lf.empty() ? 1u : ((lf.size() + kMaxChunkPayloadBytes - 1u) / kMaxChunkPayloadBytes);
@@ -150,11 +164,14 @@ SyncStatus ClipboardSyncEngine::prepare_outbound(
 
 SyncStatus ClipboardSyncEngine::ingest_inbound_chunk(
     std::span<const std::uint8_t> chunk_bytes,
-    std::string& out_normalized_text
+    std::string& out_normalized_text,
+    std::uint64_t now_us
 ) {
     out_normalized_text.clear();
     if (secure_desktop_) return SyncStatus::SkippedSecureDesktop;
     if (chunk_bytes.size() < kChunkHeaderBytes) return SyncStatus::RejectedInvalidUtf8;
+
+    prune_incoming(now_us);
 
     const std::uint32_t transfer_id = read_u32_be(chunk_bytes.data());
     const std::uint32_t total_bytes = read_u32_be(chunk_bytes.data() + 4);
@@ -163,20 +180,36 @@ SyncStatus ClipboardSyncEngine::ingest_inbound_chunk(
     const std::uint16_t payload_len = read_u16_be(chunk_bytes.data() + 12);
 
     if (total_bytes > kMaxClipboardBytes) return SyncStatus::RejectedOversize;
-    if (chunk_count == 0u || chunk_index >= chunk_count) return SyncStatus::RejectedInvalidUtf8;
-    if (kChunkHeaderBytes + payload_len != chunk_bytes.size()) return SyncStatus::RejectedInvalidUtf8;
-
-    auto& tr = incoming_[transfer_id];
-    if (tr.chunk_count == 0u) {
-        tr.total_bytes = total_bytes;
-        tr.chunk_count = chunk_count;
-    } else if (tr.total_bytes != total_bytes || tr.chunk_count != chunk_count) {
-        incoming_.erase(transfer_id);
+    if (chunk_count == 0u || chunk_count > kMaxChunkCount || chunk_index >= chunk_count) {
         return SyncStatus::RejectedInvalidUtf8;
     }
+    if (total_bytes == 0u && chunk_count != 1u) return SyncStatus::RejectedInvalidUtf8;
+    if (payload_len == 0u && total_bytes != 0u) return SyncStatus::RejectedInvalidUtf8;
+    if (kChunkHeaderBytes + payload_len != chunk_bytes.size()) return SyncStatus::RejectedInvalidUtf8;
+
+    auto it = incoming_.find(transfer_id);
+    if (it == incoming_.end()) {
+        if (incoming_.size() >= kMaxIncomingTransfers) {
+            auto oldest = incoming_.begin();
+            for (auto cand = incoming_.begin(); cand != incoming_.end(); ++cand) {
+                if (cand->second.first_seen_us < oldest->second.first_seen_us) oldest = cand;
+            }
+            incoming_.erase(oldest);
+        }
+        Transfer created{};
+        created.total_bytes = total_bytes;
+        created.chunk_count = chunk_count;
+        created.first_seen_us = now_us;
+        it = incoming_.emplace(transfer_id, std::move(created)).first;
+    } else if (it->second.total_bytes != total_bytes || it->second.chunk_count != chunk_count) {
+        incoming_.erase(it);
+        return SyncStatus::RejectedInvalidUtf8;
+    }
+
+    auto& tr = it->second;
     if (tr.chunks.find(chunk_index) == tr.chunks.end()) {
         if (tr.received_bytes + payload_len > kMaxClipboardBytes) {
-            incoming_.erase(transfer_id);
+            incoming_.erase(it);
             return SyncStatus::RejectedOversize;
         }
         tr.received_bytes += payload_len;
@@ -195,7 +228,7 @@ SyncStatus ClipboardSyncEngine::ingest_inbound_chunk(
         assembled.append(reinterpret_cast<const char*>(part.data()), part.size());
     }
     const std::uint32_t expected_total = tr.total_bytes;
-    incoming_.erase(transfer_id);
+    incoming_.erase(it);
 
     if (assembled.size() != expected_total) return SyncStatus::RejectedOversize;
     if (!is_valid_utf8(assembled)) return SyncStatus::RejectedInvalidUtf8;
@@ -205,6 +238,7 @@ SyncStatus ClipboardSyncEngine::ingest_inbound_chunk(
     has_last_applied_ = true;
     last_applied_digest_ = digest;
     has_last_sent_ = false;
+    last_sent_us_ = 0;
     last_applied_host_seq_ = 0;
     return SyncStatus::Accepted;
 }
@@ -214,6 +248,7 @@ void ClipboardSyncEngine::mark_host_applied(std::string_view normalized_text, st
     last_applied_digest_ = digest_normalized_lf(normalized_text);
     last_applied_host_seq_ = resulting_host_change_seq;
     has_last_sent_ = false;
+    last_sent_us_ = 0;
 }
 
 }

@@ -10,7 +10,7 @@ import type {
 
 const idle: SessionMetricsSnapshot = {
   active: false, role: "", peerDeviceId: "", path: "", rttMs: 0,
-  fps: 0, bitrateKbps: 0, profile: "office", relativeMouse: false, muted: false,
+  fps: 0, bitrateKbps: 0, profile: "office", relativeMouse: false,
 };
 
 function Fixture() {
@@ -96,7 +96,6 @@ function Fixture() {
           connect={() => {}}
           disconnect={() => {}}
           profile={() => {}}
-          mute={() => {}}
           mouse={() => {}}
         />
       </If>

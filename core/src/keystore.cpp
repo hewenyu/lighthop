@@ -51,6 +51,17 @@ std::string slot_hash_hex(std::string_view kind, std::string_view name) {
         reinterpret_cast<const std::uint8_t*>(raw.data()), raw.size()));
 }
 
+#ifdef _WIN32
+std::wstring utf8_to_wide_path(std::string_view utf8) {
+    if (utf8.empty()) return {};
+    const int needed = ::MultiByteToWideChar(CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), nullptr, 0);
+    if (needed <= 0) return {};
+    std::wstring out(static_cast<std::size_t>(needed), L'\0');
+    (void)::MultiByteToWideChar(CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), out.data(), needed);
+    return out;
+}
+#endif
+
 bool write_file_owner_only(const std::string& path, std::span<const std::uint8_t> data) {
 #ifdef _WIN32
     SECURITY_ATTRIBUTES sa{};
@@ -86,19 +97,24 @@ bool write_file_owner_only(const std::string& path, std::span<const std::uint8_t
         ::CloseHandle(token);
     }
 
-    std::string tmp = path + "." + random_hex(6) + ".tmp";
-    HANDLE h = ::CreateFileA(tmp.c_str(), GENERIC_WRITE, 0, sa_ptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+    const std::wstring target_w = utf8_to_wide_path(path);
+    const std::wstring tmp_w = utf8_to_wide_path(path + "." + random_hex(6) + ".tmp");
+    if (target_w.empty() || tmp_w.empty()) {
+        if (dacl != nullptr) ::LocalFree(dacl);
+        return false;
+    }
+    HANDLE h = ::CreateFileW(tmp_w.c_str(), GENERIC_WRITE, 0, sa_ptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (dacl != nullptr) ::LocalFree(dacl);
     if (h == INVALID_HANDLE_VALUE) return false;
     DWORD written = 0;
     const BOOL ok = data.empty() || ::WriteFile(h, data.data(), static_cast<DWORD>(data.size()), &written, nullptr);
     ::CloseHandle(h);
     if (!ok || written != static_cast<DWORD>(data.size())) {
-        ::DeleteFileA(tmp.c_str());
+        ::DeleteFileW(tmp_w.c_str());
         return false;
     }
-    if (!::MoveFileExA(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-        ::DeleteFileA(tmp.c_str());
+    if (!::MoveFileExW(tmp_w.c_str(), target_w.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        ::DeleteFileW(tmp_w.c_str());
         return false;
     }
     return true;
@@ -133,7 +149,9 @@ bool read_file_bytes(const std::string& path, std::vector<std::uint8_t>& out, bo
     out.clear();
     found = false;
 #ifdef _WIN32
-    HANDLE h = ::CreateFileA(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    const std::wstring path_w = utf8_to_wide_path(path);
+    if (path_w.empty()) return false;
+    HANDLE h = ::CreateFileW(path_w.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h == INVALID_HANDLE_VALUE) {
         if (::GetLastError() == ERROR_FILE_NOT_FOUND || ::GetLastError() == ERROR_PATH_NOT_FOUND) return true;
         return false;
@@ -407,6 +425,12 @@ lh_error_t InMemoryKeyStore::trust_new_peer_key(
 SealedFileKeyStore::SealedFileKeyStore(std::string directory_utf8, bool use_os_keychain)
     : dir_(std::move(directory_utf8)), use_os_keychain_(use_os_keychain) {}
 
+SealedFileKeyStore::~SealedFileKeyStore() {
+    std::lock_guard<std::mutex> lock(mu_);
+    secure_zero(master_key_.data(), master_key_.size());
+    key_loaded_ = false;
+}
+
 std::string SealedFileKeyStore::blob_path(std::string_view kind, std::string_view name) const {
     return (std::filesystem::path(dir_) / (slot_hash_hex(kind, name) + ".seal")).string();
 }
@@ -585,6 +609,10 @@ lh_error_t SealedFileKeyStore::ensure_master_key_locked(std::array<std::uint8_t,
             CFRelease(svc);
             CFRelease(acct);
             if (add_st == errSecSuccess) {
+                if (have_key) {
+                    std::error_code rm_ec;
+                    std::filesystem::remove(key_file, rm_ec);
+                }
                 key_loaded_ = true;
                 key_out = master_key_;
                 return LH_OK;
@@ -637,13 +665,8 @@ lh_error_t SealedFileKeyStore::ensure_master_key_locked(std::array<std::uint8_t,
 #ifdef _WIN32
     DATA_BLOB in_blob{32u, master_key_.data()};
     DATA_BLOB out_blob{};
-    BOOL protected_ok = ::CryptProtectData(
+    const BOOL protected_ok = ::CryptProtectData(
         &in_blob, L"LighthopKeyStore", nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &out_blob);
-    if (!protected_ok) {
-        protected_ok = ::CryptProtectData(
-            &in_blob, L"LighthopKeyStore", nullptr, nullptr, nullptr,
-            CRYPTPROTECT_UI_FORBIDDEN | CRYPTPROTECT_LOCAL_MACHINE, &out_blob);
-    }
     if (!protected_ok) {
         secure_zero(master_key_.data(), master_key_.size());
         return LH_ERR_CRYPTO;
