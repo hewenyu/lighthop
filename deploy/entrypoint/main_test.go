@@ -179,3 +179,37 @@ func TestHealthcheckHTTPAndTLS(t *testing.T) {
 		t.Fatalf("closed port code = %d, want 1", code)
 	}
 }
+
+func TestHealthcheckExplicitHostIPv6(t *testing.T) {
+	ln, err := net.Listen("tcp6", "[::1]:0")
+	if err != nil {
+		t.Skipf("IPv6 loopback unavailable: %v", err)
+	}
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/healthz" {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	srv.Listener = ln
+	srv.Start()
+	defer srv.Close()
+
+	_, port, err := net.SplitHostPort(ln.Addr().String())
+	if err != nil {
+		t.Fatalf("split ipv6 addr: %v", err)
+	}
+	cfgPath := filepath.Join(t.TempDir(), "ipv6.json")
+	if err := os.WriteFile(cfgPath, []byte(fmt.Sprintf(`{"listen_addr":"[::1]:%s"}`, port)), 0o600); err != nil {
+		t.Fatalf("write ipv6 config: %v", err)
+	}
+	execFail := func(string, []string, []string) error {
+		t.Fatal("exec should not be called")
+		return nil
+	}
+	var stdout, stderr bytes.Buffer
+	if code := run([]string{"healthcheck", "server", "--config", cfgPath}, func(string) string { return "" }, execFail, &stdout, &stderr); code != 0 {
+		t.Fatalf("ipv6 healthcheck code = %d, stderr = %s", code, stderr.String())
+	}
+}

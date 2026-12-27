@@ -13,10 +13,10 @@ jobs:
     strategy:
       matrix:
         include:
-          - { goos: linux, goarch: amd64 }
-          - { goos: linux, goarch: arm64 }
-          - { goos: darwin, goarch: arm64 }
-          - { goos: windows, goarch: amd64 }
+          - { goos: linux, goarch: amd64, ext: "" }
+          - { goos: linux, goarch: arm64, ext: "" }
+          - { goos: darwin, goarch: arm64, ext: "" }
+          - { goos: windows, goarch: amd64, ext: ".exe" }
     toolcache:
       - { name: gomod, env: GOMODCACHE }
       - { name: gocache, env: GOCACHE }
@@ -261,10 +261,10 @@ jobs:
     environment: release
     release:
       assets:
-        - { from: server-relay.server, archive: none, name: "lighthop-server-${{ matrix.goos }}-${{ matrix.goarch }}" }
-        - { from: server-relay.relay, archive: none, name: "lighthop-relay-${{ matrix.goos }}-${{ matrix.goarch }}" }
+        - { from: server-relay.server, archive: none, name: "lighthop-server-${{ matrix.goos }}-${{ matrix.goarch }}${{ matrix.ext }}" }
+        - { from: server-relay.relay, archive: none, name: "lighthop-relay-${{ matrix.goos }}-${{ matrix.goarch }}${{ matrix.ext }}" }
         - { from: package-linux.linux_pkg, archive: none, name: Lighthop-linux-amd64.tar.gz }
         - { from: android-apk.apk, archive: none, name: lighthop-android-arm64.apk }
         - { from: package-windows.windows_pkg, archive: none, name: Lighthop-windows-amd64.zip }
-        - { from: macos-dmg.dmg, archive: none, name: Lighthop-macos-arm64 }
+        - { from: macos-dmg.dmg, archive: none, name: Lighthop-macos-arm64.dmg }
       github: {}

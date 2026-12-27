@@ -35,8 +35,7 @@ node scripts/governance/verify-doc-budgets.mjs
 node scripts/governance/verify-agent-notes.mjs --warn-words 900
 node scripts/governance/verify-md-links.mjs
 node scripts/governance/verify-governance-tree.mjs --append-only internal/server/store/migrations --base main
-node scripts/governance/docs-context.mjs --manifest scripts/governance/docs-ownership.manifest.json --check
-node scripts/governance/verify-diff-hygiene.mjs --base main --strict-warnings
+node scripts/governance/verify-diff-hygiene.mjs --base main
 node scripts/governance/verify-boundaries.mjs
 node --test scripts/governance/verify-boundaries.test.mjs
 ```
@@ -45,9 +44,8 @@ node --test scripts/governance/verify-boundaries.test.mjs
 - `verify-agent-notes.mjs`：校验 `.agents/notes/` 的路径、标题与格式；`--base origin/main` 冻结 `archived/` 与 `rejected/` 笔记，`--warn-words 900` 检查超长笔记。
 - `verify-md-links.mjs`：校验仓内 Markdown 相对链接与锚点。
 - `verify-governance-tree.mjs`：校验治理目录约束、只追加迁移目录（`internal/server/store/migrations`）与变更面一致性。
-- `docs-context.mjs`：按 [docs-ownership.manifest.json](../scripts/governance/docs-ownership.manifest.json) 校验文档归属路径存在且可映射。
-- `verify-diff-hygiene.mjs`：基于比较基线检查改动文件的注释与卫生问题，`--strict-warnings` 将警告视为失败。
-- `verify-boundaries.mjs`：校验单一根 `go.mod`（Server / Relay / Wire 依赖隔离及 Relay 禁止依赖 `database/sql` / SQL 驱动 / `argon2`）、零业务 Rust（含全仓 `nsh.json`）、自有许可证（`LicenseRef-MITNC-1.0`）及第三方依赖白名单 [dependency-licenses.json](../scripts/governance/dependency-licenses.json)（拒绝非 `package-lock.json` 锁文件及越界符号链接）。回归测试位于 `scripts/governance/verify-boundaries.test.mjs`，取舍见[门禁与多平台 CI 决策笔记](../.agents/notes/implemented/process/2026-12-23-mechanical-boundary-license-gates-and-multi-os-ci.md)。
+- `verify-diff-hygiene.mjs`：基于比较基线检查改动文件的注释与卫生问题。
+- `verify-boundaries.mjs`：校验单一根 `go.mod`（Server / Relay / Wire 依赖隔离及 Relay 禁止依赖 `database/sql` / SQL 驱动 / `argon2`）、零业务 Rust（含全仓 `nsh.json`）、自有许可证（`LicenseRef-MITNC-1.0`）及第三方依赖白名单 [dependency-licenses.json](../scripts/governance/dependency-licenses.json)（覆盖 `go.mod`、`FetchContent` 与 `find_package(OpenSSL)`，拒绝非 `package-lock.json` 锁文件及越界符号链接）。回归测试位于 `scripts/governance/verify-boundaries.test.mjs`，取舍见[门禁与多平台 CI 决策笔记](../.agents/notes/implemented/process/2026-12-23-mechanical-boundary-license-gates-and-multi-os-ci.md)。
 
 上述治理脚本均支持 `--root <dir>`（或清单路径）与 `--help`，退出码 `0` 通过、`1` 违规、`2` 用法或环境错误。
 

@@ -162,6 +162,7 @@ func runHealthcheck(args []string) error {
 		}
 	}
 	scheme := "http"
+	host := "127.0.0.1"
 	port := defaultPort
 	if cfgPath != "" {
 		data, err := os.ReadFile(cfgPath)
@@ -173,9 +174,17 @@ func runHealthcheck(args []string) error {
 			return fmt.Errorf("parse config %s: %w", cfgPath, err)
 		}
 		if addr := strings.TrimSpace(probe.ListenAddr); addr != "" {
-			_, p, err := net.SplitHostPort(addr)
+			h, p, err := net.SplitHostPort(addr)
 			if err != nil || p == "" {
 				return fmt.Errorf("invalid listen_addr %q", addr)
+			}
+			switch strings.TrimSpace(h) {
+			case "", "0.0.0.0":
+				host = "127.0.0.1"
+			case "::":
+				host = "::1"
+			default:
+				host = strings.TrimSpace(h)
 			}
 			port = p
 		}
@@ -192,7 +201,7 @@ func runHealthcheck(args []string) error {
 			},
 		},
 	}
-	endpoint := fmt.Sprintf("%s://127.0.0.1:%s/healthz", scheme, port)
+	endpoint := fmt.Sprintf("%s://%s/healthz", scheme, net.JoinHostPort(host, port))
 	resp, err := client.Get(endpoint)
 	if err != nil {
 		return err

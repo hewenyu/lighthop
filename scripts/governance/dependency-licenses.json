@@ -37,6 +37,12 @@
     },
     {
       "ecosystem": "cmake",
+      "name": "OpenSSL",
+      "version": "system",
+      "license": "Apache-2.0"
+    },
+    {
+      "ecosystem": "cmake",
       "name": "libyuv",
       "version": "system",
       "license": "BSD-3-Clause"
