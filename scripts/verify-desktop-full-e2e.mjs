@@ -2,28 +2,30 @@
 import { spawn, spawnSync } from 'node:child_process'
 import { createSocket } from 'node:dgram'
 import { once } from 'node:events'
-import { randomBytes } from 'node:crypto'
+import { generateKeyPairSync, randomBytes } from 'node:crypto'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer as createHttpServer, request as httpRequest } from 'node:http'
 import { createServer } from 'node:net'
-import { tmpdir } from 'node:os'
+import { networkInterfaces, tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { checkConnectionTimeouts, checkViewerClosed, startDesktopCheck } from './linux-desktop-check.mjs'
 
 function parseArgs(argv) {
   let selfTestCanary = false
   let requirePostgres = false
+  let longPrivateRelay = false
   for (const arg of argv) {
     if (arg === '--self-test-canary') selfTestCanary = true
     else if (arg === '--require-postgres') requirePostgres = true
+    else if (arg === '--long-private-relay') longPrivateRelay = true
     else if (arg === '-h' || arg === '--help') {
-      console.log('Usage: node scripts/verify-desktop-full-e2e.mjs [--self-test-canary] [--require-postgres]')
+      console.log('Usage: node scripts/verify-desktop-full-e2e.mjs [--self-test-canary] [--require-postgres] [--long-private-relay]')
       process.exit(0)
     } else {
       throw new Error(`Unknown argument: ${arg}`)
     }
   }
-  return { selfTestCanary, requirePostgres }
+  return { selfTestCanary, requirePostgres, longPrivateRelay }
 }
 
 function assertNoPlaintextCanary(capturedBuffers, canary) {
@@ -150,12 +152,15 @@ function createUdpRelayProxy(targetPort) {
   const captured = []
   let drop = false
   const clients = new Map()
+  const clientPorts = new Set()
   return {
     captured,
+    clientPorts,
     setDrop(v) { drop = v },
     async start() {
       await new Promise((res) => sock.bind(0, '127.0.0.1', res))
       sock.on('message', (msg, rinfo) => {
+        clientPorts.add(rinfo.port)
         if (drop) return
         captured.push(Buffer.from(msg))
         const key = `${rinfo.address}:${rinfo.port}`
@@ -482,7 +487,56 @@ async function startTempPostgres(baseDir, pgBins) {
   }
 }
 
-async function runDriverSuite(driver, pgBins, daemonPath, serverBin, relayBin) {
+async function checkPrivateRelay(ctrl, host, targetDeviceId, relayProxy, health, path) {
+  const direct = createSocket('udp4')
+  const localAddresses = new Set(Object.values(networkInterfaces()).flat().map(entry => entry.address))
+  let drop = false
+  direct.on('message', (msg, { address, port }) => {
+    if (drop || !localAddresses.has(address) || !relayProxy.clientPorts.has(port)) return
+    for (const peer of relayProxy.clientPorts) {
+      if (peer !== port) direct.send(msg, peer, '127.0.0.1')
+    }
+  })
+  direct.bind(0)
+  await once(direct, 'listening')
+  const transfer = async (sender, receiver, text) => {
+    await sender.request('session.send_clipboard', { text })
+    await receiver.waitForEvent(e => e.event === 'clipboard.received' && e.text === text, 5000, text)
+    if (path === 'UDP Relay') assertNoPlaintextCanary(relayProxy.captured, text)
+  }
+  try {
+    await ctrl.request('relays.set_policy', { policy: 'private_relay' })
+    const initial = await ctrl.request('devices.connect', { targetDeviceId, p2pOverridePort: direct.address().port })
+    if (initial.path !== 'P2P 直连' || (await health()).active_sessions !== 1) {
+      throw new Error(`Expected P2P with a prewarmed private relay, got ${initial.path}`)
+    }
+    console.log(`verify-desktop-full-e2e: [${path}] holding P2P for 125s past relay idle timeout and private ticket expiry`)
+    await sleep(125000)
+    await transfer(ctrl, host, 'P2P_AFTER_TICKET_EXPIRY')
+    const idle = await health()
+    if (idle.active_sessions !== 0 || idle.forwarded_business_bytes !== 0) {
+      throw new Error('Private relay binding did not expire while P2P was active')
+    }
+    ctrl.events.length = host.events.length = 0
+    drop = true
+    const started = Date.now()
+    const migrated = e => e.event === 'session.metrics' && e.active && e.path === path
+    await Promise.all([ctrl, host].map(client => client.waitForEvent(migrated, 10000, `private ${path} migration`)))
+    await transfer(ctrl, host, 'PRIVATE_RELAY_REQUEST')
+    await transfer(host, ctrl, 'PRIVATE_RELAY_REPLY')
+    const bound = await health()
+    if (bound.active_sessions !== 1 || !(bound.forwarded_business_bytes > 0) || bound.dropped_bad_ticket_frames !== 0) {
+      throw new Error('Expected a fresh private binding and encrypted traffic without rejected tickets')
+    }
+    console.log(`verify-desktop-full-e2e: private ${path} recovered bidirectional traffic in ${Date.now() - started}ms`)
+    await ctrl.request('session.disconnect')
+  } finally {
+    direct.close()
+  }
+}
+
+async function runDriverSuite(driver, pgBins, daemonPath, serverBin, relayBin, privatePath = '') {
+  const privateRelay = Boolean(privatePath)
   const tempDir = mkdtempSync(join(tmpdir(), `lighthop-full-e2e-${driver}-`))
   const children = []
   let serverProc = null
@@ -504,6 +558,7 @@ async function runDriverSuite(driver, pgBins, daemonPath, serverBin, relayBin) {
     const relayHttpPort = await getFreeTcpPort()
     const relayUdpPort = await getFreeUdpPort()
     relayProxy = createUdpRelayProxy(relayUdpPort)
+    if (privatePath === 'WSS Relay') relayProxy.setDrop(true)
     const relayProxyPort = await relayProxy.start()
 
     const writeServerCfg = (seedHex) => {
@@ -519,21 +574,23 @@ async function runDriverSuite(driver, pgBins, daemonPath, serverBin, relayBin) {
           name: 'Relay 1',
           udp_addr: `127.0.0.1:${relayProxyPort}`,
           wss_url: `ws://127.0.0.1:${relayHttpPort}/relay/v1/ws`,
-          mode: 'public',
+          mode: privateRelay ? 'private' : 'public',
           enabled: true,
         }],
       }))
       return serverCfgPath
     }
 
-    const serverCfgPath = writeServerCfg(randomBytes(32).toString('hex'))
+    const key = privateRelay ? generateKeyPairSync('ed25519').privateKey.export({ format: 'jwk' }) : null
+    const serverCfgPath = writeServerCfg((key ? Buffer.from(key.d, 'base64url') : randomBytes(32)).toString('hex'))
     const relayCfgPath = join(tempDir, 'relay.json')
     writeFileSync(relayCfgPath, JSON.stringify({
       listen_addr: `127.0.0.1:${relayHttpPort}`,
       udp_listen_addr: `127.0.0.1:${relayUdpPort}`,
       relay_id: 'r1',
-      public_mode: true,
-      private_mode: false,
+      public_mode: !privateRelay,
+      private_mode: privateRelay,
+      ticket_verify_pubkey_hex: key ? Buffer.from(key.x, 'base64url').toString('hex') : undefined,
       session_max_bps: 8000000,
     }))
 
@@ -547,18 +604,19 @@ async function runDriverSuite(driver, pgBins, daemonPath, serverBin, relayBin) {
     const hostEpFile = join(tempDir, 'host.json')
     const ctrlState = join(tempDir, 'ctrl-state')
     const hostState = join(tempDir, 'host-state')
-    const desktop = Boolean(process.env.LH_TEST_HOST_DISPLAY)
+    const desktop = !privateRelay && Boolean(process.env.LH_TEST_HOST_DISPLAY)
     const hostEnv = { ...process.env, LIGHTHOP_STATE_DIR: hostState, LIGHTHOP_DISABLE_OS_KEYCHAIN: '1' }
     if (desktop) {
       hostEnv.DISPLAY = process.env.LH_TEST_HOST_DISPLAY
       hostEnv.XAUTHORITY = process.env.LH_TEST_HOST_AUTHORITY
     }
     const verifyDesktop = desktop ? startDesktopCheck(hostEnv, children, tempDir) : null
-    const ctrlProc = attachStderrCapture(spawn(daemonPath, ['--endpoint-file', ctrlEpFile, '--max-lifetime-ms', '90000'], {
+    const lifetime = privateRelay ? '180000' : '90000'
+    const ctrlProc = attachStderrCapture(spawn(daemonPath, ['--endpoint-file', ctrlEpFile, '--max-lifetime-ms', lifetime], {
       stdio: ['pipe', 'ignore', 'pipe'],
       env: { ...process.env, LIGHTHOP_STATE_DIR: ctrlState, LIGHTHOP_DISABLE_OS_KEYCHAIN: '1' },
     }))
-    const hostProc = attachStderrCapture(spawn(daemonPath, ['--endpoint-file', hostEpFile, '--max-lifetime-ms', '90000'], {
+    const hostProc = attachStderrCapture(spawn(daemonPath, ['--endpoint-file', hostEpFile, '--max-lifetime-ms', lifetime], {
       stdio: ['pipe', 'ignore', 'pipe'],
       env: hostEnv,
     }))
@@ -570,7 +628,7 @@ async function runDriverSuite(driver, pgBins, daemonPath, serverBin, relayBin) {
     host = createRpcClient(hostEp.parsed)
     await ctrl.connect()
     await host.connect()
-    await checkStatusDuringLogin(ctrl, ctrlEp.parsed)
+    if (!privateRelay) await checkStatusDuringLogin(ctrl, ctrlEp.parsed)
 
     const serverUrl = `http://127.0.0.1:${serverPort}`
     if (desktop) {
@@ -583,6 +641,11 @@ async function runDriverSuite(driver, pgBins, daemonPath, serverBin, relayBin) {
     await host.request('server.configure', { url: serverUrl, allowInsecureHttp: true, stateDir: hostState, deviceName: 'Host', canHost: true, desktop })
     const hostAuth = await host.request('auth.register', { username: 'e2e-user', password: 'StrongPassword!99' })
     await ctrl.request('auth.login', { username: 'e2e-user', password: 'StrongPassword!99' })
+    if (privateRelay) {
+      await checkPrivateRelay(ctrl, host, hostAuth.deviceId, relayProxy,
+        () => waitForHealth(`http://127.0.0.1:${relayHttpPort}/healthz`, relayProc, 'lighthop-relay'), privatePath)
+      return
+    }
     const setSharing = async enabled => {
       await host.request('devices.set_host_enabled', { enabled })
       const list = await ctrl.request('devices.list')
@@ -724,7 +787,7 @@ async function runDriverSuite(driver, pgBins, daemonPath, serverBin, relayBin) {
 }
 
 async function main() {
-  const { selfTestCanary, requirePostgres } = parseArgs(process.argv.slice(2))
+  const { selfTestCanary, requirePostgres, longPrivateRelay } = parseArgs(process.argv.slice(2))
   if (selfTestCanary) {
     let caught = false
     try {
@@ -748,6 +811,13 @@ async function main() {
   const serverBin = findOrBuildGoBinary('lighthop-server', './cmd/lighthop-server')
   const relayBin = findOrBuildGoBinary('lighthop-relay', './cmd/lighthop-relay')
 
+  if (longPrivateRelay) {
+    const results = await Promise.allSettled(['UDP Relay', 'WSS Relay'].map(path =>
+      runDriverSuite('sqlite', null, daemonPath, serverBin, relayBin, path)))
+    const failures = results.filter(r => r.status === 'rejected')
+    if (failures.length) throw new Error(failures.map(r => r.reason.message).join(', '))
+    return
+  }
   await runDriverSuite('sqlite', null, daemonPath, serverBin, relayBin)
 
   const pgBins = findPostgresBinaries()

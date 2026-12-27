@@ -24,6 +24,15 @@ namespace lighthop::transport {
 
 namespace {
 
+constexpr std::uint8_t kAckBadTicket = 2u;
+constexpr auto kRebindInterval = std::chrono::seconds(2);
+
+bool ticket_needs_renewal(const RelayTicket& ticket) {
+    const auto deadline = std::chrono::system_clock::now() + kRebindInterval;
+    return ticket.value.empty() || ticket.exp_ms <= std::chrono::duration_cast<std::chrono::milliseconds>(
+        deadline.time_since_epoch()).count();
+}
+
 std::uint64_t steady_now_us() noexcept {
     return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
         std::chrono::steady_clock::now().time_since_epoch()).count());
@@ -332,6 +341,7 @@ bool TransportSession::is_ready() const noexcept {
 }
 
 void TransportSession::close() noexcept {
+    if (wss_rebind_.valid()) wss_rebind_.wait();
     if (wss_) wss_->close();
     udp_.close();
     if (e2ee_) e2ee_->wipe();
@@ -378,10 +388,11 @@ std::optional<lh_error_t> TransportSession::handle_udp_bind_reply(UdpBind& bind,
         const auto proof = build_bind_proof_frame(
             e2ee_->context().session_id, cfg_.relay.private_mode, cfg_.role, bind.nonce,
             read_u32_be(frame.payload.data() + 18), std::span<const std::uint8_t, 32>(frame.payload.data() + 22, 32u),
-            cfg_.relay.slot_secret, cfg_.relay.ticket);
+            cfg_.relay.slot_secret, cfg_.relay.ticket.value);
         if (udp_.send_to(relay_resolved_ip_, cfg_.relay.udp_port, proof) != LH_OK) return LH_ERR_IO;
         bind.proof_sent = true;
     } else if (frame.header.type == wire::MessageType::BindAck) {
+        if (bind.proof_sent && cfg_.relay.private_mode && frame.payload[0] == kAckBadTicket) cfg_.relay.ticket = {};
         if (frame.payload[0] != 0u) return LH_ERR_AUTH_FAILED;
         if (bind.proof_sent) return LH_OK;
     }
@@ -430,7 +441,7 @@ lh_error_t TransportSession::prewarm_wss_relay(int timeout_ms) {
         0u,
         zero_cookie,
         cfg_.relay.slot_secret,
-        cfg_.relay.ticket);
+        cfg_.relay.ticket.value);
     if (wss_->send_binary(proof) != LH_OK) return LH_ERR_IO;
 
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
@@ -442,12 +453,15 @@ lh_error_t TransportSession::prewarm_wss_relay(int timeout_ms) {
         if (msg.opcode != net::WsOpcode::Binary) continue;
         wire::Frame frame{};
         if (wire::decode_frame(msg.data, frame) != wire::WireError::Ok) continue;
-        if (frame.header.type == wire::MessageType::BindAck && frame.payload.size() >= 2u) {
+        if (frame.header.type == wire::MessageType::BindAck && frame.payload.size() >= 2u
+            && frame.header.session_tag == e2ee_->context().session_id
+            && frame.payload[1] == static_cast<std::uint8_t>(cfg_.role)) {
             if (frame.payload[0] == 0u) {
                 std::lock_guard<std::mutex> lock(mu_);
                 wss_relay_bound_ = true;
                 return LH_OK;
             }
+            if (cfg_.relay.private_mode && frame.payload[0] == kAckBadTicket) cfg_.relay.ticket = {};
             return LH_ERR_AUTH_FAILED;
         }
     }
@@ -846,7 +860,38 @@ void TransportSession::handle_incoming_frame(
     }
 }
 
+void TransportSession::poll_relay_recovery() {
+    using namespace std::chrono_literals;
+    if (ticket_renewal_.valid() && ticket_renewal_.wait_for(0s) == std::future_status::ready) {
+        auto ticket = ticket_renewal_.get();
+        if (!ticket_needs_renewal(ticket)) {
+            cfg_.relay.ticket = std::move(ticket);
+            next_relay_probe_ = {};
+            next_rebind_ = {};
+        }
+    }
+    if (wss_rebind_.valid() && wss_rebind_.wait_for(0s) == std::future_status::ready) {
+        if (wss_rebind_.get() == LH_OK) next_relay_probe_ = {};
+        else wss_->close();
+    }
+}
+
+void TransportSession::rebind_relay(PathKind path) {
+    if (ticket_renewal_.valid() || wss_rebind_.valid()) return;
+    rebind_.reset();
+    if (cfg_.relay.private_mode && ticket_needs_renewal(cfg_.relay.ticket)) {
+        if (cfg_.relay.renew_ticket) ticket_renewal_ = cfg_.relay.renew_ticket();
+        return;
+    }
+    if (path == PathKind::UdpRelay) {
+        if (start_udp_bind(rebind_.emplace()) != LH_OK) rebind_.reset();
+    } else {
+        wss_rebind_ = std::async(std::launch::async, [this]() { return prewarm_wss_relay(); });
+    }
+}
+
 void TransportSession::check_liveness_and_fallback(std::chrono::steady_clock::time_point now) {
+    poll_relay_recovery();
     PathKind active = PathKind::None;
     bool need_ping = false;
     PathKind fallback = PathKind::None;
@@ -863,13 +908,12 @@ void TransportSession::check_liveness_and_fallback(std::chrono::steady_clock::ti
         } else if (now >= next_relay_probe_) {
             if (active == PathKind::P2P && udp_relay_bound_) {
                 fallback = PathKind::UdpRelay;
-                if (now >= next_rebind_) {
-                    rebind = true;
-                    next_rebind_ = now + std::chrono::seconds(2);
-                }
-            } else if (active != PathKind::WssRelay && wss_relay_bound_) {
+                rebind = now >= next_rebind_;
+            } else if (active != PathKind::WssRelay && wss_relay_bound_ && !wss_rebind_.valid()) {
                 fallback = PathKind::WssRelay;
+                rebind = cfg_.relay.private_mode && !wss_->is_open() && now >= next_rebind_;
             }
+            if (rebind) next_rebind_ = now + kRebindInterval;
             next_relay_probe_ = now + cfg_.path_timeout;
         }
         if (now - last_ping_sent_ >= cfg_.ping_interval) {
@@ -878,7 +922,7 @@ void TransportSession::check_liveness_and_fallback(std::chrono::steady_clock::ti
         }
     }
     if (rebind) {
-        if (start_udp_bind(rebind_.emplace()) != LH_OK) rebind_.reset();
+        rebind_relay(fallback);
     } else if (fallback != PathKind::None) {
         (void)send_path_challenge(fallback);
     }
@@ -903,7 +947,7 @@ lh_error_t TransportSession::poll_once(
     bool check_wss = false, wss_active = false;
     {
         std::lock_guard lock(mu_);
-        check_wss = wss_relay_bound_;
+        check_wss = wss_relay_bound_ && !wss_rebind_.valid();
         wss_active = check_wss && active_path_ == PathKind::WssRelay;
     }
     if (udp_.is_open()) {

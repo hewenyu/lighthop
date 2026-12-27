@@ -12,6 +12,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <functional>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -129,6 +130,8 @@ private:
     void setup_signal_handlers();
     void handle_signal_event(const control::SignalEvent& ev);
     void handle_incoming_offer(const control::SignalEvent& ev);
+    void configure_private_ticket(transport::TransportConfig& cfg, const std::shared_ptr<control::ControlClient>& client,
+        const std::string& relay_id, const e2ee::SessionContext& context, std::uint64_t generation);
     bool start_session_pump(
         std::shared_ptr<transport::TransportSession> session,
         std::string role,
@@ -181,6 +184,7 @@ private:
     std::shared_ptr<transport::TransportSession> active_transport_;
     bool peer_key_tap_ = false;
     std::thread pump_thread_;
+    std::future<void> ticket_worker_;
     SessionMetrics metrics_;
     std::string active_session_id_hex_;
     std::vector<std::string> early_bye_sids_;

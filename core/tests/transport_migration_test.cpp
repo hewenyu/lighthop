@@ -325,19 +325,9 @@ int main() {
             << "\"relays\":[{\"id\":\"r1\",\"name\":\"R1\",\"udp_addr\":\"127.0.0.1:" << relay_udp_port
             << "\",\"wss_url\":\"ws://127.0.0.1:" << relay_http_port << "/relay/v1/ws\",\"mode\":\"public\",\"enabled\":true}]}\n";
     }
-    const auto relay_cfg_path = tmp / "relay.json";
-    {
-        std::ofstream ofs(relay_cfg_path);
-        ofs << "{\"listen_addr\":\"127.0.0.1:" << relay_http_port << "\","
-            << "\"udp_listen_addr\":\"127.0.0.1:" << relay_udp_port << "\","
-            << "\"relay_id\":\"r1\",\"public_mode\":true,\"private_mode\":false,\"idle_timeout_ms\":1500}\n";
-    }
-
     ChildProc server_proc, relay_proc;
     CHECK(spawn_binary(server_bin, {"serve", "--config", server_cfg_path.string()}, server_proc));
-    CHECK(spawn_binary(relay_bin, {"serve", "--config", relay_cfg_path.string()}, relay_proc));
     CHECK(wait_for_http_health("http://127.0.0.1:" + std::to_string(server_port) + "/healthz"));
-    CHECK(wait_for_http_health("http://127.0.0.1:" + std::to_string(relay_http_port) + "/healthz"));
 
     // ControlClient end-to-end registration & presence against real lighthop-server.
     crypto::InMemoryKeyStore ctrl_ks, host_ks;
@@ -363,6 +353,17 @@ int main() {
     CHECK(ctrl_client.register_device("host-dev", "Host", "linux", true, host_id) == LH_OK);
     std::vector<control::DeviceInfo> devs;
     CHECK(ctrl_client.list_devices(devs) == LH_OK && devs.size() == 2u);
+    std::vector<control::RelayEntry> relays;
+    std::string verify_key;
+    CHECK(ctrl_client.list_relays(relays, verify_key) == LH_OK);
+    const auto relay_cfg_path = tmp / "relay.json";
+    {
+        std::ofstream ofs(relay_cfg_path);
+        ofs << "{\"listen_addr\":\"127.0.0.1:" << relay_http_port << "\","
+            << "\"udp_listen_addr\":\"127.0.0.1:" << relay_udp_port << "\","
+            << "\"relay_id\":\"r1\",\"public_mode\":true,\"private_mode\":true,\"ticket_verify_pubkey_hex\":\"" << verify_key << "\",\"idle_timeout_ms\":1500}\n";
+    }
+
     CHECK(ctrl_client.start_presence_ws("ctrl-dev", ctrl_id) == LH_OK);
     CHECK(ctrl_client.list_devices(devs) == LH_OK);
     CHECK(std::any_of(devs.begin(), devs.end(), [](const auto& d) { return d.id == "ctrl-dev" && d.online; }));
@@ -402,8 +403,11 @@ int main() {
         CHECK(result.get() == (retransmit ? LH_ERR_TIMEOUT : LH_OK));
     }
 
-    // Case 1: LAN P2P direct succeeds within 200ms -> Relay forwarded_business_bytes strictly 0.
-    {
+    enum class Fallback { PublicUdp, PrivateUdp, PrivateWss };
+    for (auto mode : {Fallback::PublicUdp, Fallback::PrivateUdp, Fallback::PrivateWss}) {
+        relay_proc.stop();
+        CHECK(spawn_binary(relay_bin, {"serve", "--config", relay_cfg_path.string()}, relay_proc));
+        CHECK(wait_for_http_health("http://127.0.0.1:" + std::to_string(relay_http_port) + "/healthz"));
         using namespace std::chrono_literals;
         using Clock = std::chrono::steady_clock;
         const auto sid = rand_session_id();
@@ -415,16 +419,52 @@ int main() {
         ccfg.role = e2ee::Role::Controller;
         ccfg.ping_interval = 100ms;
         ccfg.path_timeout = 400ms;
-        ccfg.relay = {true, false, "127.0.0.1", relay_udp_port, "", {}, "", {}};
+        ccfg.relay = {true, false, "127.0.0.1", relay_udp_port, "", {}, {}, {}};
         transport::TransportConfig hcfg = ccfg;
         hcfg.role = e2ee::Role::Host;
+
+        const bool private_mode = mode != Fallback::PublicUdp;
+        const bool wss = mode == Fallback::PrivateWss;
+        int ctrl_renewals = 0, host_renewals = 0;
+        if (private_mode) {
+            auto configure = [&](transport::TransportConfig& cfg, int& renewals) {
+                const bool host = cfg.role == e2ee::Role::Host;
+                const auto issue = [&, host]() -> transport::RelayTicket {
+                    control::RelayTicket ticket;
+                    if (ctrl_client.issue_relay_ticket("r1", crypto::bytes_to_hex(sid),
+                        host ? "host-dev" : "ctrl-dev", host ? "ctrl-dev" : "host-dev",
+                        host ? "host" : "controller", ticket) != LH_OK) return {};
+                    return {ticket.ticket, ticket.exp_ms};
+                };
+                cfg.relay.private_mode = true;
+                cfg.relay.wss_url = "ws://127.0.0.1:" + std::to_string(relay_http_port) + "/relay/v1/ws";
+                cfg.relay.wss_tls.allow_insecure_http = true;
+                cfg.relay.ticket = issue();
+                if (!host || wss) {
+                    cfg.relay.ticket.exp_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        (std::chrono::system_clock::now() + 1s).time_since_epoch()).count();
+                }
+                cfg.relay.renew_ticket = [&, issue, host]() {
+                    const bool unavailable = ++renewals == 1 && !host && !wss;
+                    return std::async(std::launch::async, [issue, unavailable]() {
+                        return unavailable ? transport::RelayTicket{} : issue();
+                    });
+                };
+            };
+            configure(ccfg, ctrl_renewals);
+            configure(hcfg, host_renewals);
+        }
 
         transport::TransportSession ctrl_t(ccfg, std::make_unique<e2ee::E2eeSession>(e2ee::Role::Controller, sctx, ctrl_id));
         transport::TransportSession host_t(hcfg, std::make_unique<e2ee::E2eeSession>(e2ee::Role::Host, sctx, host_id));
         CHECK(ctrl_t.open_udp() == LH_OK && host_t.open_udp() == LH_OK);
         stun::Endpoint mapped{};
         CHECK(ctrl_t.discover_stun_endpoint(mapped) == LH_OK && mapped.port == ctrl_t.local_udp_port());
-        CHECK(ctrl_t.prewarm_udp_relay() == LH_OK && host_t.prewarm_udp_relay() == LH_OK);
+        if (wss) {
+            CHECK(ctrl_t.prewarm_wss_relay() == LH_OK && host_t.prewarm_wss_relay() == LH_OK);
+        } else {
+            CHECK(ctrl_t.prewarm_udp_relay() == LH_OK && host_t.prewarm_udp_relay() == LH_OK);
+        }
         ctrl_t.set_p2p_peer("127.0.0.1", host_t.local_udp_port());
         host_t.set_p2p_peer("127.0.0.1", ctrl_t.local_udp_port());
 
@@ -457,13 +497,18 @@ int main() {
         CHECK(health.find("\"active_sessions\":0") != std::string::npos);
         CHECK(health_has_zero_business_bytes(health));
         CHECK(ctrl_t.active_path() == transport::PathKind::P2P && host_t.active_path() == transport::PathKind::P2P);
+        CHECK(ctrl_renewals == 0 && host_renewals == 0);
         ctrl_t.clear_p2p_peer();
         host_t.clear_p2p_peer();
-        const auto relay = transport::PathKind::UdpRelay;
-        const auto recovery = Clock::now() + 4s;
+        const auto relay = wss ? transport::PathKind::WssRelay : transport::PathKind::UdpRelay;
+        const auto recovery = Clock::now() + 6s;
         while ((ctrl_t.active_path() != relay || host_t.active_path() != relay) && Clock::now() < recovery) {
             ctrl_t.poll_once(nullptr, 10);
             host_t.poll_once(nullptr, 10);
+        }
+        if (private_mode) {
+            CHECK(ctrl_renewals == (wss ? 1 : 2));
+            CHECK(host_renewals == (wss ? 1 : 0));
         }
         CHECK(ctrl_t.active_path() == relay && host_t.active_path() == relay);
         CHECK(ctrl_t.send_app_data(e2ee::kInnerAppData, bytes_of("after-expiry")) == LH_OK);
@@ -499,7 +544,7 @@ int main() {
         ccfg.direct_first_window = std::chrono::milliseconds(150);
         ccfg.path_timeout = std::chrono::milliseconds(350);
         ccfg.ping_interval = std::chrono::milliseconds(100);
-        ccfg.relay = {true, false, "127.0.0.1", ctrl_relay_proxy.port(), "", {}, "", {}};
+        ccfg.relay = {true, false, "127.0.0.1", ctrl_relay_proxy.port(), "", {}, {}, {}};
         transport::TransportConfig hcfg = ccfg;
         hcfg.role = e2ee::Role::Host;
         hcfg.relay.udp_port = host_relay_proxy.port();
@@ -616,7 +661,7 @@ int main() {
         transport::TransportConfig ccfg{};
         ccfg.role = e2ee::Role::Controller;
         ccfg.direct_first_window = std::chrono::milliseconds(50);
-        ccfg.relay = {true, false, "", 0, wss_url, wtls, "", {}};
+        ccfg.relay = {true, false, "", 0, wss_url, wtls, {}, {}};
         transport::TransportConfig hcfg = ccfg;
         hcfg.role = e2ee::Role::Host;
 

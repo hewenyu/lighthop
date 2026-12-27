@@ -237,6 +237,7 @@ ControlRuntime::~ControlRuntime() {
     offers_cv_.wait(lock, [this]() { return inflight_offers_ == 0; });
     lock.unlock();
     stop_active_session(false);
+    if (ticket_worker_.valid()) ticket_worker_.wait();
 }
 
 std::string ControlRuntime::next_seq() {
@@ -644,6 +645,38 @@ void ControlRuntime::handle_signal_event(const control::SignalEvent& ev) {
     }
 }
 
+void ControlRuntime::configure_private_ticket(
+    transport::TransportConfig& cfg,
+    const std::shared_ptr<control::ControlClient>& client,
+    const std::string& relay_id,
+    const e2ee::SessionContext& context,
+    std::uint64_t generation
+) {
+    if (!cfg.relay.private_mode || relay_id.empty()) return;
+    const bool host = cfg.role == e2ee::Role::Host;
+    const auto issue = [client, relay_id, host, sid = crypto::bytes_to_hex(context.session_id),
+                        caller = host ? context.host_device_id : context.controller_device_id,
+                        peer = host ? context.controller_device_id : context.host_device_id]() -> transport::RelayTicket {
+        control::RelayTicket ticket{};
+        if (client->issue_relay_ticket(relay_id, sid, caller, peer, host ? "host" : "controller", ticket) != LH_OK
+            || ticket.relay_id != relay_id) return {};
+        return {std::move(ticket.ticket), ticket.exp_ms};
+    };
+    cfg.relay.ticket = issue();
+    cfg.relay.renew_ticket = [this, generation, issue]() -> std::future<transport::RelayTicket> {
+        std::lock_guard lock(session_mu_);
+        if (session_gen_.load() != generation) return {};
+        if (ticket_worker_.valid() && ticket_worker_.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return {};
+        std::packaged_task<transport::RelayTicket()> task([this, generation, issue]() {
+            std::lock_guard auth_lock(auth_mu_);
+            return session_gen_.load() == generation ? issue() : transport::RelayTicket{};
+        });
+        auto result = task.get_future();
+        ticket_worker_ = std::async(std::launch::async, std::move(task));
+        return result;
+    };
+}
+
 void ControlRuntime::handle_incoming_offer(const control::SignalEvent& ev) {
 #if defined(LH_CONTROLLER_ONLY) && LH_CONTROLLER_ONLY
     (void)ev;
@@ -705,21 +738,15 @@ void ControlRuntime::handle_incoming_offer(const control::SignalEvent& ev) {
     tcfg.role = e2ee::Role::Host;
     tcfg.ping_interval = std::chrono::milliseconds(100);
     tcfg.path_timeout = std::chrono::milliseconds(400);
-    std::string host_ticket;
     if (!relay_udp_addr.empty() || !relay_wss_url.empty()) {
         std::string rhost;
         std::uint16_t rport = 0;
         (void)parse_host_port(relay_udp_addr, rhost, rport);
         const bool is_priv = (relay_mode == "private");
-        if (is_priv && !relay_id.empty()) {
-            control::RelayTicket tk{};
-            if (c->issue_relay_ticket(relay_id, ev.session_id, local_dev_id, ev.from_device_id, "host", tk) == LH_OK) {
-                host_ticket = tk.ticket;
-            }
-        }
         net::TlsOptions wtls{};
         wtls.allow_insecure_http = (relay_wss_url.rfind("ws://", 0) == 0);
-        tcfg.relay = {true, is_priv, rhost, rport, relay_wss_url, wtls, host_ticket, {}};
+        tcfg.relay = {true, is_priv, rhost, rport, relay_wss_url, wtls, {}, {}};
+        configure_private_ticket(tcfg, c, relay_id, sctx, generation);
     }
 
     auto host_t = std::make_shared<transport::TransportSession>(
@@ -1050,6 +1077,7 @@ lh_error_t ControlRuntime::connect_device(
     (void)crypto::random_bytes(sid.data(), sid.size());
     sid[0] |= 1u;
     const std::string sid_hex = crypto::bytes_to_hex(sid);
+    e2ee::SessionContext sctx{sid, uid, local_id, std::string(target_device_id), server_url};
 
     transport::TransportConfig tcfg{};
     tcfg.role = e2ee::Role::Controller;
@@ -1079,20 +1107,13 @@ lh_error_t ControlRuntime::connect_device(
             std::uint16_t rport = 0;
             (void)parse_host_port(relay_udp_addr, rhost, rport);
             const bool is_priv = (relay_mode == "private");
-            std::string ticket_str;
-            if (is_priv) {
-                control::RelayTicket tk{};
-                if (c->issue_relay_ticket(relay_id, sid_hex, local_id, target_device_id, "controller", tk) == LH_OK) {
-                    ticket_str = tk.ticket;
-                }
-            }
             net::TlsOptions wtls{};
             wtls.allow_insecure_http = (relay_wss_url.rfind("ws://", 0) == 0);
-            tcfg.relay = {true, is_priv, rhost, rport, relay_wss_url, wtls, ticket_str, {}};
+            tcfg.relay = {true, is_priv, rhost, rport, relay_wss_url, wtls, {}, {}};
+            configure_private_ticket(tcfg, c, relay_id, sctx, generation);
         }
     }
 
-    e2ee::SessionContext sctx{sid, uid, local_id, std::string(target_device_id), server_url};
     auto ctrl_t = std::make_shared<transport::TransportSession>(
         tcfg, std::make_unique<e2ee::E2eeSession>(e2ee::Role::Controller, sctx, id_copy));
     if (ctrl_t->open_udp() != LH_OK) return LH_ERR_IO;
