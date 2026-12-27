@@ -1,0 +1,84 @@
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+    compress: "true"
+
+services:
+  server:
+    image: hewenyulucky/lighthop:${LIGHTHOP_TAG:-latest}
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    command: ["server", "serve", "--config", "/etc/lighthop/server.json"]
+    ports:
+      - "${LIGHTHOP_SERVER_BIND:-0.0.0.0}:${LIGHTHOP_SERVER_PORT:-8443}:8443/tcp"
+    volumes:
+      - "${LIGHTHOP_SERVER_CONFIG:-./server.json}:/etc/lighthop/server.json:ro"
+      - "${LIGHTHOP_TLS_DIR:-./tls}:/etc/lighthop/tls:ro"
+      - lighthop-server-data:/var/lib/lighthop
+    tmpfs:
+      - /tmp:uid=65532,gid=65532,mode=1777
+      - /run/lighthop:uid=65532,gid=65532,mode=0700
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/lighthop-entrypoint", "healthcheck", "server", "--config", "/etc/lighthop/server.json"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    stop_grace_period: 15s
+    restart: unless-stopped
+    logging: *default-logging
+
+  relay:
+    image: hewenyulucky/lighthop:${LIGHTHOP_TAG:-latest}
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    command: ["relay", "serve", "--config", "/etc/lighthop/relay.json"]
+    ports:
+      - "${LIGHTHOP_RELAY_BIND:-0.0.0.0}:${LIGHTHOP_RELAY_TCP_PORT:-9443}:9443/tcp"
+      - "${LIGHTHOP_RELAY_BIND:-0.0.0.0}:${LIGHTHOP_RELAY_UDP_PORT:-9444}:9444/udp"
+    volumes:
+      - "${LIGHTHOP_RELAY_CONFIG:-./relay.json}:/etc/lighthop/relay.json:ro"
+      - "${LIGHTHOP_TLS_DIR:-./tls}:/etc/lighthop/tls:ro"
+    tmpfs:
+      - /tmp:uid=65532,gid=65532,mode=1777
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/lighthop-entrypoint", "healthcheck", "relay", "--config", "/etc/lighthop/relay.json"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
+    stop_grace_period: 15s
+    restart: unless-stopped
+    logging: *default-logging
+
+  postgres:
+    image: postgres:16-alpine
+    profiles: ["postgres"]
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-lighthop}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-changeme}
+      POSTGRES_DB: ${POSTGRES_DB:-lighthop}
+    volumes:
+      - lighthop-postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER:-lighthop} -d $${POSTGRES_DB:-lighthop}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    stop_grace_period: 30s
+    restart: unless-stopped
+    logging: *default-logging
+
+volumes:
+  lighthop-server-data: {}
+  lighthop-postgres-data: {}

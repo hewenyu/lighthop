@@ -27,7 +27,8 @@
       ],
       "read": [
         ".agents/notes/implemented/architecture/2026-12-23-decoupled-control-plane-and-blind-e2ee-relay.md",
-        ".agents/notes/implemented/architecture/2026-12-23-dual-driver-storage-argon2id-auth-and-instant-revocation.md"
+        ".agents/notes/implemented/architecture/2026-12-23-dual-driver-storage-argon2id-auth-and-instant-revocation.md",
+        ".agents/notes/implemented/architecture/2026-12-27-multi-arch-distroless-docker-role-image-and-kiln-buildkit-publish.md"
       ]
     },
     {
@@ -39,7 +40,8 @@
         "docs/architecture.md"
       ],
       "read": [
-        ".agents/notes/implemented/architecture/2026-12-23-decoupled-control-plane-and-blind-e2ee-relay.md"
+        ".agents/notes/implemented/architecture/2026-12-23-decoupled-control-plane-and-blind-e2ee-relay.md",
+        ".agents/notes/implemented/architecture/2026-12-27-multi-arch-distroless-docker-role-image-and-kiln-buildkit-publish.md"
       ]
     },
     {
@@ -79,11 +81,19 @@
     },
     {
       "id": "governance-and-ci",
-      "paths": ["scripts/**", ".kiln/**", "AGENTS.md", "CLAUDE.md", "docs/**"],
-      "docs": ["AGENTS.md", "docs/AGENTS.md", "docs/development.md", "README.md"],
+      "paths": ["scripts/**", ".kiln/**", "deploy/**", ".dockerignore", "AGENTS.md", "CLAUDE.md", "docs/**"],
+      "docs": [
+        "AGENTS.md",
+        "docs/AGENTS.md",
+        "docs/development.md",
+        "docs/cookbook/deploy-server.md",
+        "docs/cookbook/deploy-relay.md",
+        "README.md"
+      ],
       "read": [
         ".agents/notes/implemented/process/2026-12-23-mechanical-boundary-license-gates-and-multi-os-ci.md",
-        ".agents/notes/implemented/architecture/2026-12-27-windows-and-macos-native-desktop-streaming-and-kiln-packaging.md"
+        ".agents/notes/implemented/architecture/2026-12-27-windows-and-macos-native-desktop-streaming-and-kiln-packaging.md",
+        ".agents/notes/implemented/architecture/2026-12-27-multi-arch-distroless-docker-role-image-and-kiln-buildkit-publish.md"
       ]
     }
   ]

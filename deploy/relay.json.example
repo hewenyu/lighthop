@@ -1,0 +1,14 @@
+{
+  "listen_addr": "0.0.0.0:9443",
+  "udp_listen_addr": "0.0.0.0:9444",
+  "public_url": "https://relay.example.com:9443",
+  "relay_id": "relay-1",
+  "public_mode": true,
+  "private_mode": false,
+  "session_max_bps": 20000000,
+  "global_max_bps": 200000000,
+  "max_sessions": 4096,
+  "max_sessions_per_owner": 64,
+  "half_open_timeout_ms": 15000,
+  "idle_timeout_ms": 60000
+}

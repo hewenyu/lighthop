@@ -71,3 +71,4 @@ flowchart LR
 - [桌面原生宿主适配器与无人值守权限拆分](../.agents/notes/implemented/architecture/2026-12-25-desktop-native-host-and-unattended-privilege-split.md)
 - [移动端主控专用薄宿主与二进制隔离门禁](../.agents/notes/implemented/architecture/2026-12-25-mobile-controller-only-embed-hosts.md)
 - [Windows 与 macOS 原生桌面串流及 Kiln 全平台打包流水线](../.agents/notes/implemented/architecture/2026-12-27-windows-and-macos-native-desktop-streaming-and-kiln-packaging.md)
+- [多架构 Distroless 角色容器镜像与 Kiln BuildKit 发布](../.agents/notes/implemented/architecture/2026-12-27-multi-arch-distroless-docker-role-image-and-kiln-buildkit-publish.md)

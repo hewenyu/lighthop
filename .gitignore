@@ -20,3 +20,9 @@ node_modules/
 .env.*
 .vscode/
 .idea/
+
+# Deploy local runtime configs & certs
+deploy/*.json
+!deploy/*.json.example
+deploy/tls/*
+!deploy/tls/.gitkeep
