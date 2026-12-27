@@ -10,6 +10,7 @@
 #include <chrono>
 #include <cstdint>
 #include <functional>
+#include <future>
 #include <mutex>
 #include <optional>
 #include <span>
@@ -27,6 +28,11 @@ enum class PathKind : std::uint8_t {
 
 const char* path_kind_name(PathKind kind) noexcept;
 
+struct RelayTicket {
+    std::string value;
+    std::int64_t exp_ms = 0;
+};
+
 struct RelayBindConfig {
     bool enabled = false;
     bool private_mode = false;
@@ -34,8 +40,9 @@ struct RelayBindConfig {
     std::uint16_t udp_port = 0;
     std::string wss_url;
     net::TlsOptions wss_tls;
-    std::string ticket;
+    RelayTicket ticket;
     std::array<std::uint8_t, 16> slot_secret{};
+    std::function<std::future<RelayTicket>()> renew_ticket{};
 };
 
 struct TransportConfig {
@@ -149,6 +156,8 @@ private:
     };
     lh_error_t start_udp_bind(UdpBind& bind);
     std::optional<lh_error_t> handle_udp_bind_reply(UdpBind& bind, std::span<const std::uint8_t> raw);
+    void poll_relay_recovery();
+    void rebind_relay(PathKind path);
 
     struct PendingChallenge {
         bool active = false;
@@ -193,6 +202,8 @@ private:
     std::chrono::steady_clock::time_point next_relay_probe_{};
     std::chrono::steady_clock::time_point next_rebind_{};
     std::optional<UdpBind> rebind_;
+    std::future<RelayTicket> ticket_renewal_;
+    std::future<lh_error_t> wss_rebind_;
 
     PendingChallenge pending_challenge_{};
     std::uint64_t rtt_us_ = 0;

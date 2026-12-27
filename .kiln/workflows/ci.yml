@@ -76,6 +76,7 @@ jobs:
           cmake --build build/core-ctrl --parallel 3
           ctest --test-dir build/core-ctrl -C Release --output-on-failure --no-tests=error --timeout 120
           node scripts/verify-desktop-full-e2e.mjs --self-test-canary
+          node scripts/verify-desktop-full-e2e.mjs --long-private-relay
           PG_BIN="$(ls -d /usr/lib/postgresql/*/bin | sort -V | tail -n 1)"
           d="$PWD"; while [ "$d" != "/" ]; do chmod a+rx "$d"; d="$(dirname "$d")"; done
           chmod -R a+rX scripts protocol app build

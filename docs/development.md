@@ -94,7 +94,10 @@ nsh build
 node scripts/verify-desktop-ipc-e2e.mjs
 node scripts/verify-desktop-full-e2e.mjs --self-test-canary
 node scripts/verify-desktop-full-e2e.mjs --require-postgres
+node scripts/verify-desktop-full-e2e.mjs --long-private-relay
 ```
+
+`--long-private-relay` 单独运行 Linux CI 中的私有中继测试。两组客户端分别预绑定 UDP 和 WebSocket 中继，保持直连 125 秒，确认空闲绑定已回收且中继业务流量为零，再切断直连。测试检查两端报告的路径、双向剪贴板传输和中继验票结果。
 
 ## Linux X11 桌面
 
