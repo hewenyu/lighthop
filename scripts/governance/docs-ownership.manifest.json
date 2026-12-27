@@ -53,7 +53,8 @@
       "read": [
         ".agents/notes/implemented/architecture/2026-12-23-loopback-websocket-ipc-and-callback-drain-barrier.md",
         ".agents/notes/implemented/architecture/2026-12-25-priority-mux-av-sync-and-anti-stuck-input.md",
-        ".agents/notes/implemented/architecture/2026-12-25-desktop-native-host-and-unattended-privilege-split.md"
+        ".agents/notes/implemented/architecture/2026-12-25-desktop-native-host-and-unattended-privilege-split.md",
+        ".agents/notes/implemented/architecture/2026-12-27-windows-and-macos-native-desktop-streaming-and-kiln-packaging.md"
       ]
     },
     {
@@ -81,7 +82,8 @@
       "paths": ["scripts/**", ".kiln/**", "AGENTS.md", "CLAUDE.md", "docs/**"],
       "docs": ["AGENTS.md", "docs/AGENTS.md", "docs/development.md", "README.md"],
       "read": [
-        ".agents/notes/implemented/process/2026-12-23-mechanical-boundary-license-gates-and-multi-os-ci.md"
+        ".agents/notes/implemented/process/2026-12-23-mechanical-boundary-license-gates-and-multi-os-ci.md",
+        ".agents/notes/implemented/architecture/2026-12-27-windows-and-macos-native-desktop-streaming-and-kiln-packaging.md"
       ]
     }
   ]

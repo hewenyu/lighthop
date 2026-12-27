@@ -11,6 +11,9 @@
 #include <string>
 #include <string_view>
 #include <vector>
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#endif
 
 namespace lighthop::platform {
 
@@ -76,6 +79,7 @@ MappedPoint map_view_point_to_remote(
 ) noexcept;
 
 std::optional<std::uint16_t> hid_to_macos_keycode(std::uint16_t hid_usage) noexcept;
+std::uint16_t macos_keycode_to_hid(std::uint16_t mac_keycode) noexcept;
 std::optional<std::uint16_t> hid_to_win_scancode(std::uint16_t hid_usage, bool& out_extended) noexcept;
 std::optional<std::uint16_t> win_scancode_to_hid(std::uint16_t scancode, bool extended) noexcept;
 bool is_concealed_clipboard_type(std::string_view uti_or_format) noexcept;
@@ -178,16 +182,21 @@ inline constexpr bool kControllerOnlyBuild = true;
 inline constexpr bool kControllerOnlyBuild = false;
 #endif
 
-#if defined(LH_X11) || defined(_WIN32)
+#if defined(LH_X11) || defined(_WIN32) || (defined(__APPLE__) && (!defined(TARGET_OS_IPHONE) || !TARGET_OS_IPHONE))
 #define LH_HAS_DESKTOP_VIEWER 1
 #else
 #define LH_HAS_DESKTOP_VIEWER 0
 #endif
 
-#if (!defined(LH_CONTROLLER_ONLY) || !LH_CONTROLLER_ONLY) && (defined(LH_X11) || defined(_WIN32))
+#if (!defined(LH_CONTROLLER_ONLY) || !LH_CONTROLLER_ONLY) && (defined(LH_X11) || defined(_WIN32) || (defined(__APPLE__) && (!defined(TARGET_OS_IPHONE) || !TARGET_OS_IPHONE)))
 #define LH_HAS_DESKTOP_HOST 1
 #else
 #define LH_HAS_DESKTOP_HOST 0
+#endif
+
+#if defined(__APPLE__) && (!defined(TARGET_OS_IPHONE) || !TARGET_OS_IPHONE)
+void macos_init_daemon_app_loop() noexcept;
+void macos_pump_daemon_app_loop(int timeout_ms) noexcept;
 #endif
 
 lh_error_t check_role_supported(std::uint32_t role) noexcept;

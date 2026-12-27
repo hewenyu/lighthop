@@ -42,4 +42,4 @@ Android 在直连、UDP 中继和 WebSocket 中继下都可以用触控板移动
 
 ## 许可证 (License)
 
-本项目采用 **[MIT + NO CLAUDE License (`MITNC-1.0`)](./LICENSE)** 协议发布（`SPDX-License-Identifier: LicenseRef-MITNC-1.0`）。Linux 和 Android 构建包附带项目及所用运行库的许可声明。
+本项目采用 **[MIT + NO CLAUDE License (`MITNC-1.0`)](./LICENSE)** 协议发布（`SPDX-License-Identifier: LicenseRef-MITNC-1.0`）。Linux、Windows、macOS 和 Android 构建包附带项目及所用运行库的许可声明。

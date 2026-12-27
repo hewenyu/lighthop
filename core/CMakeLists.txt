@@ -149,6 +149,16 @@ if(WIN32 AND NOT LIGHTHOP_CONTROLLER_ONLY)
     install(TARGETS lighthop_win_launcher RUNTIME DESTINATION . COMPONENT desktop)
 endif()
 
+if(APPLE AND NOT IOS AND NOT LIGHTHOP_CONTROLLER_ONLY)
+    add_executable(lighthop_macos_launcher src/platform/macos/macos_launcher.cpp)
+    set_target_properties(lighthop_macos_launcher PROPERTIES
+        OUTPUT_NAME Lighthop
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/launcher"
+    )
+    target_compile_options(lighthop_macos_launcher PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion)
+    install(TARGETS lighthop_macos_launcher RUNTIME DESTINATION . COMPONENT desktop)
+endif()
+
 if(MSVC)
     target_compile_options(lighthop_ipc_daemon PRIVATE /W4)
 else()
@@ -249,7 +259,8 @@ set(_lighthop_test_targets
 if(APPLE AND NOT IOS AND NOT LIGHTHOP_CONTROLLER_ONLY)
     add_executable(macos_platform_test tests/macos_platform_test.mm)
     set_source_files_properties(tests/macos_platform_test.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
-    target_link_libraries(macos_platform_test PRIVATE lighthop_core "-framework AppKit" "-framework Foundation")
+    target_include_directories(macos_platform_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_link_libraries(macos_platform_test PRIVATE lighthop_core Threads::Threads "-framework AppKit" "-framework Foundation")
     add_test(NAME macos_platform_test COMMAND macos_platform_test)
     list(APPEND _lighthop_test_targets macos_platform_test)
 endif()

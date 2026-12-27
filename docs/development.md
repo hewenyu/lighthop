@@ -117,6 +117,15 @@ pwsh -NoProfile -File scripts/verify-windows-package.ps1
 
 `build-windows.ps1` 构建 C++20 核心、`Lighthop.exe` 原生启动器与 NSH Windows 桌面包并归档为 `build/windows/Lighthop.zip`。`verify-windows-package.ps1` 从压缩包启动桌面端，校验本机回环 IPC 响应、跨 30 秒超时保活以及退出后的临时目录清理。
 
+## macOS 桌面
+
+```sh
+bash scripts/build-macos.sh
+bash scripts/verify-macos-package.sh
+```
+
+`build-macos.sh` 构建 C++20 核心、Mach-O 启动器与 NSH `Lighthop.app`，执行 ad-hoc 签名并归档为 `build/macos/Lighthop.zip`。`verify-macos-package.sh` 校验签名与许可声明，启动 `.app` 验证 `0600` 回环 IPC、跨 30 秒超时保活与退出清理。
+
 ## 移动端主控专用薄宿主
 
 ```sh
@@ -134,4 +143,4 @@ node scripts/verify-mobile-isolation.mjs \
 
 ## CI
 
-[.kiln/workflows/ci.yml](../.kiln/workflows/ci.yml) 在 Kiln 的 `linux/amd64`、`darwin/arm64`、`windows/amd64`（声明式 `msvc: x64`）Runner 上运行 Go 构建与双库测试、C++20 CMake 构建与 CTest（含 `-DLIGHTHOP_CONTROLLER_ONLY=ON`）、NSH 静态检查/无头测试/字节码构建、`verify-desktop-ipc-e2e.mjs`、`verify-desktop-full-e2e.mjs`、Linux/Windows 桌面打包验证以及 Android APK 与 iOS Simulator `.app` 符号隔离门禁；[.kiln/workflows/governance.yml](../.kiln/workflows/governance.yml) 执行基于变更基线的治理门禁；[.kiln/workflows/release.yml](../.kiln/workflows/release.yml) 在 PR 上校验各平台产物打包，并在合入 `main` 自动打 `v*` tag 后发布 GitHub Release；自动合并与打 tag 规则位于 [.kiln/merge.yml](../.kiln/merge.yml)。
+[.kiln/workflows/ci.yml](../.kiln/workflows/ci.yml) 在 Kiln 的 `linux/amd64`、`darwin/arm64`、`windows/amd64`（声明式 `msvc: x64`）Runner 上运行 Go 构建与双库测试、C++20 CMake 构建与 CTest（含 `-DLIGHTHOP_CONTROLLER_ONLY=ON`）、NSH 静态检查/无头测试/字节码构建、`verify-desktop-ipc-e2e.mjs`、`verify-desktop-full-e2e.mjs`、Linux/Windows/macOS 桌面打包验证以及 Android APK 与 iOS Simulator `.app` 符号隔离门禁；[.kiln/workflows/governance.yml](../.kiln/workflows/governance.yml) 执行基于变更基线的治理门禁；[.kiln/workflows/release.yml](../.kiln/workflows/release.yml) 在 PR 上校验各平台产物打包，并在合入 `main` 自动打 `v*` tag 后发布 GitHub Release；自动合并与打 tag 规则位于 [.kiln/merge.yml](../.kiln/merge.yml)。

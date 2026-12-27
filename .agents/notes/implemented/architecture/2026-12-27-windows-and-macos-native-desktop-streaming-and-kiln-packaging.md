@@ -1,0 +1,28 @@
+# Agent Note: Native Windows and macOS desktop streaming and Kiln packaging over X11-only streaming and hosted Actions
+
+Status: implemented
+
+## Problem
+
+Lighthop 最初仅在 Linux X11 上接入了 `DesktopStream` 编解码与独立远控窗口，Windows 编解码停留在 `SyntheticAvBackend` 占位，Windows 与 macOS 均缺少原生打包、启动器与包生命周期验证。同时 GitHub Actions 托管 `macos-latest` Runner 获取超时，缺少端到端的合并队列、自动打 tag 与全平台发布闭环。
+
+## Decision
+
+分两批 PR 落地 Windows 与 macOS 原生桌面串流、独立打包验证与自托管 Kiln CI/发布流水线：
+
+1. **统一 `ViewerWindow` 与 `DesktopStream` 边界**：将 `ViewerInput`、`ViewerWindow` 与 Windows/macOS 反查键码表上移至 `core/include/lighthop/platform.hpp`，通过 `LH_HAS_DESKTOP_VIEWER` 与 `LH_HAS_DESKTOP_HOST` 统一启用 Linux X11、Windows 与 macOS 桌面主控/被控路径，同时在 `LIGHTHOP_CONTROLLER_ONLY=ON` 时保持被控端物理裁剪。
+2. **Windows 原生实现与打包**：`win_codec.cpp` 接入系统 MediaFoundation `CMSH264EncoderMFT` / `CMSH264DecoderMFT` 低延迟 Annex-B 编解码（零第三方依赖）；`win_capture.cpp` 补充 1600×900 偶数缩放、GDI 回退与窗口站权限探测；`win_session_window.cpp` 实现 `ViewerWindow`；`keystore.cpp` 在 Session 0 下支持 `CRYPTPROTECT_LOCAL_MACHINE` 搭配受保护用户专属 DACL 回退；新增 Win32 GUI 启动器 `win_launcher.cpp` 与 `scripts/build-windows.ps1`、`scripts/verify-windows-package.ps1`。
+3. **macOS 原生实现与打包**：`macos_capture.mm` 将 ScreenCaptureKit 输出按比例限制在 1600×900 偶数分辨率；`macos_codec.mm` 缓存 SPS/PPS/VPS 避免关键帧重建 `VTDecompressionSession`；`macos_session_window.mm` 实现 `ViewerWindow`（Metal 渲染、键鼠/滚轮/Esc 解锁与失焦重置），并在 `ipc_daemon.cpp` 主线程泵送 `NSApplication`/`CFRunLoop` 消除 `dispatch_sync(dispatch_get_main_queue(), ...)` 死锁；`keystore.cpp` 检查默认 Keychain 解锁状态并禁用交互弹窗，避免无头 Runner 挂起；新增 Mach-O 启动器 `macos_launcher.cpp` 与 `scripts/build-macos.sh`、`scripts/verify-macos-package.sh`（ad-hoc 签名 + `ditto` 打包）。
+4. **全平台迁移至 Kiln CI、合并队列与自动发布**：以 `.kiln/workflows/{governance,ci,release}.yml`、`.kiln/merge.yml` 与 `.kiln/runtimes.lock` 替代 `.github/workflows/`，在自有 `linux/amd64`、`windows/amd64`（声明式 `msvc: x64`）与 `darwin/arm64` Runner 上执行全量测试、打包校验、自动合并队列与 `v*` tag 自动发版。
+
+## Alternatives considered
+
+- **在 Windows 引入外部 OpenH264 / FFmpeg 动态库。** 落选：增加第三方许可证台账与打包体积，系统内置 MediaFoundation H.264 MFT 已原生可用。
+- **使用 `.bat`/`.ps1` 包装 Windows 启动器、使用 shell 脚本作为 macOS `.app` 主入口。** 落选：Windows 批处理会闪烁控制台窗口，macOS shell 入口会使 TCC 权限归属 `/bin/bash` 而非应用包。
+- **在无头 Runner 中强制解锁或绕过系统权限检查。** 落选：违背权限探测如实上报原则；改由非交互式密钥回退与编译测试覆盖编解码、窗口与加密视频通道。
+
+## Consequences
+
+- Linux、Windows 与 macOS 三端共享同一套桌面主控/被控授权流程（`canShareDesktop`、`devices.set_host_enabled`、`desktop: true`）与启动器 `--until-stdin-closes` 生命周期契约。
+- `release.yml` 与 `merge.yml` 覆盖 `server-relay`（4 平台）、`Lighthop-linux-amd64.tar.gz`、`lighthop-android-arm64.apk`、`Lighthop-windows-amd64.zip` 与 `Lighthop-macos-arm64.zip` 并在合入 `main` 后自动打标发布。
+- macOS 分发包当前使用 ad-hoc 签名；正式公证上架前需在发布流程接入 Apple Developer ID 与 notarization。

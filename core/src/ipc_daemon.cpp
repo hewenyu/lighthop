@@ -1,3 +1,4 @@
+#include "lighthop/platform.hpp"
 #include "lighthop_core.h"
 
 #include <atomic>
@@ -104,12 +105,21 @@ int main(int argc, char** argv) {
         watcher_state->cv.notify_all();
     });
 
+#if defined(__APPLE__) && (!defined(TARGET_OS_IPHONE) || !TARGET_OS_IPHONE)
+    lighthop::platform::macos_init_daemon_app_loop();
+#endif
     {
         std::unique_lock<std::mutex> lock(watcher_state->mu);
         while (!watcher_state->stdin_closed
             && !g_signal_stop.load(std::memory_order_acquire)
             && (until_stdin_closes || std::chrono::steady_clock::now() < deadline)) {
+#if defined(__APPLE__) && (!defined(TARGET_OS_IPHONE) || !TARGET_OS_IPHONE)
+            lock.unlock();
+            lighthop::platform::macos_pump_daemon_app_loop(50);
+            lock.lock();
+#else
             watcher_state->cv.wait_for(lock, std::chrono::milliseconds(50));
+#endif
         }
     }
 

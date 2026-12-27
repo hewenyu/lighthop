@@ -50,7 +50,7 @@ function messageFor(error: unknown, fallback: string) {
 
 function App() {
   const mobile = !!host.params.controllerOnly || platform.os === "android" || platform.os === "ios";
-  const explicitDesktop = !mobile && (platform.os === "linux" || platform.os === "windows");
+  const explicitDesktop = !mobile;
   const endpoint = readEffectiveEndpoint();
   const core = signal<SessionBridge | null>(null);
   const status = signal("核心离线");

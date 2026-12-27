@@ -7,8 +7,10 @@
 #import <Foundation/Foundation.h>
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstring>
 #include <mutex>
 
@@ -151,8 +153,15 @@ public:
                 }
                 SCContentFilter* filter = [[SCContentFilter alloc] initWithDisplay:chosen excludingWindows:@[]];
                 SCStreamConfiguration* cfg = [[SCStreamConfiguration alloc] init];
-                cfg.width = static_cast<size_t>(chosen.width);
-                cfg.height = static_cast<size_t>(chosen.height);
+                const double src_w = chosen.width > 0 ? static_cast<double>(chosen.width) : 1280.0;
+                const double src_h = chosen.height > 0 ? static_cast<double>(chosen.height) : 720.0;
+                const double scale = std::min({1.0, 1600.0 / src_w, 900.0 / src_h});
+                std::size_t dst_w = static_cast<std::size_t>(std::lround(src_w * scale));
+                std::size_t dst_h = static_cast<std::size_t>(std::lround(src_h * scale));
+                dst_w = std::max<std::size_t>(2u, dst_w & ~static_cast<std::size_t>(1u));
+                dst_h = std::max<std::size_t>(2u, dst_h & ~static_cast<std::size_t>(1u));
+                cfg.width = dst_w;
+                cfg.height = dst_h;
                 cfg.pixelFormat = kCVPixelFormatType_32BGRA;
                 cfg.minimumFrameInterval = CMTimeMake(1, static_cast<int32_t>(fps > 0 ? fps : 60u));
                 cfg.showsCursor = YES;
