@@ -33,6 +33,8 @@ func RunWithStdin(ctx context.Context, args []string, stdin io.Reader, stdout, s
 			return runServe(ctx, args[1:], stdout, stderr)
 		case "user":
 			return runUser(ctx, args[1:], stdin, stdout, stderr)
+		case "ticket-pubkey":
+			return runTicketPubKey(ctx, args[1:], stdout, stderr)
 		}
 	}
 
@@ -42,7 +44,7 @@ func RunWithStdin(ctx context.Context, args []string, stdin io.Reader, stdout, s
 	validateConfig := flags.Bool("validate-config", false, "validate configuration and exit")
 	configPath := flags.String("config", "", "path to a JSON configuration file")
 	flags.Usage = func() {
-		fmt.Fprintln(stderr, "usage: lighthop-server [--version] [--validate-config] [--config <path>] | serve [--config <path>] | user <create|list|passwd|disable|enable>")
+		fmt.Fprintln(stderr, "usage: lighthop-server [--version] [--validate-config] [--config <path>] | serve [--config <path>] | user <create|list|passwd|disable|enable> | ticket-pubkey --config <path>")
 	}
 	if err := flags.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {

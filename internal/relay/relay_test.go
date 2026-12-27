@@ -143,3 +143,23 @@ func TestDefaultConfigValidates(t *testing.T) {
 		t.Fatalf("DefaultConfig().Validate() = %v", err)
 	}
 }
+
+func TestPrivateOnlyConfigDefaultsPublicModeFalse(t *testing.T) {
+	path := writeConfig(t, `{
+		"private_mode": true,
+		"ticket_verify_pubkey_hex": "`+strings.Repeat("22", 32)+`"
+	}`)
+	cfg, err := loadConfig(path)
+	if err != nil {
+		t.Fatalf("loadConfig: %v", err)
+	}
+	if cfg.PublicMode {
+		t.Fatalf("expected PublicMode=false when private_mode=true and public_mode omitted")
+	}
+	if !cfg.PrivateMode {
+		t.Fatalf("expected PrivateMode=true")
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("Validate: %v", err)
+	}
+}

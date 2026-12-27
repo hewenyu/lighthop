@@ -3,6 +3,9 @@ package server
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -10,7 +13,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -18,7 +21,9 @@ import (
 
 	"github.com/hewenyu/lighthop/internal/server/auth"
 	"github.com/hewenyu/lighthop/internal/server/pgtest"
+	"github.com/hewenyu/lighthop/internal/server/presence"
 	"github.com/hewenyu/lighthop/internal/server/store"
+	"github.com/hewenyu/lighthop/internal/ws"
 )
 
 var testPG *pgtest.Cluster
@@ -113,6 +118,56 @@ func waitForEvent(t *testing.T, ch <-chan auth.RevocationEvent) auth.RevocationE
 	}
 }
 
+func registerAndDialWS(t *testing.T, client *http.Client, baseURL, accessToken, userID, deviceID string, priv ed25519.PrivateKey) *ws.Conn {
+	t.Helper()
+	pub := priv.Public().(ed25519.PublicKey)
+	pubHex := hex.EncodeToString(pub)
+	nowMs := time.Now().UTC().UnixMilli()
+	sigHex := hex.EncodeToString(ed25519.Sign(priv, DevicePopMessage(userID, deviceID, "linux", true, pubHex, nowMs)))
+	body := fmt.Sprintf(`{"device_id":%q,"name":"Alice Host","platform":"linux","can_host":true,"identity_pubkey_hex":%q,"timestamp_ms":%d,"signature_hex":%q}`,
+		deviceID, pubHex, nowMs, sigHex)
+	status, raw := httpJSON(t, client, http.MethodPost, baseURL+"/api/v1/devices/register", body, accessToken)
+	if status != http.StatusCreated && status != http.StatusOK {
+		t.Fatalf("register device status=%d body=%s", status, string(raw))
+	}
+	wsTS := time.Now().UTC().UnixMilli()
+	wsSig := hex.EncodeToString(ed25519.Sign(priv, WSPopMessage(userID, deviceID, wsTS)))
+	h := http.Header{}
+	h.Set("Authorization", "Bearer "+accessToken)
+	h.Set("X-Lighthop-Timestamp", strconv.FormatInt(wsTS, 10))
+	h.Set("X-Lighthop-Signature", wsSig)
+	wsURL := "ws" + strings.TrimPrefix(baseURL, "http") + "/api/v1/ws?device_id=" + deviceID
+	conn, _, err := ws.Dial(context.Background(), wsURL, h, nil, 64<<10)
+	if err != nil {
+		t.Fatalf("ws.Dial: %v", err)
+	}
+	return conn
+}
+
+func waitForWSTerminated(t *testing.T, conn *ws.Conn, wantReason string) {
+	t.Helper()
+	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	for {
+		op, payload, err := conn.ReadMessage()
+		if err != nil {
+			t.Fatalf("expected session.terminated(%s) before read err: %v", wantReason, err)
+		}
+		if op != ws.OpcodeText {
+			continue
+		}
+		var msg presence.SignalMessage
+		if err := json.Unmarshal(payload, &msg); err != nil {
+			t.Fatalf("unmarshal ws signal: %v", err)
+		}
+		if msg.Type == "session.terminated" {
+			if msg.Reason != wantReason {
+				t.Fatalf("session.terminated reason=%q, want %q", msg.Reason, wantReason)
+			}
+			return
+		}
+	}
+}
+
 func TestUserCLIInstantRevocationAndZeroSecretLeakageDualDriver(t *testing.T) {
 	drivers := []string{store.DriverSQLite, store.DriverPostgres}
 	for _, drv := range drivers {
@@ -144,7 +199,7 @@ func TestUserCLIInstantRevocationAndZeroSecretLeakageDualDriver(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 
-			srv, err := NewServer(ctx, cfg, WithLogger(logger))
+			srv, err := NewServer(ctx, cfg, WithLogger(logger), WithSessionVerifyInterval(50*time.Millisecond))
 			if err != nil {
 				t.Fatalf("NewServer(%s): %v", drv, err)
 			}
@@ -192,6 +247,31 @@ func TestUserCLIInstantRevocationAndZeroSecretLeakageDualDriver(t *testing.T) {
 				t.Fatalf("user list leaked password hash: %q", listOut)
 			}
 
+			// Origin header must be rejected on unauthenticated auth POST endpoints.
+			for _, ep := range []struct {
+				path string
+				body string
+			}{
+				{"/api/v1/auth/register", `{"username":"mallory","password":"ValidPassword123!"}`},
+				{"/api/v1/auth/login", fmt.Sprintf(`{"username":"alice","password":%q}`, pw1)},
+				{"/api/v1/auth/refresh", `{"refresh_token":"dummy"}`},
+			} {
+				req, err := http.NewRequest(http.MethodPost, baseURL+ep.path, strings.NewReader(ep.body))
+				if err != nil {
+					t.Fatalf("new origin req: %v", err)
+				}
+				req.Header.Set("Content-Type", "application/json")
+				req.Header.Set("Origin", "https://evil.example")
+				resp, err := client.Do(req)
+				if err != nil {
+					t.Fatalf("origin req %s: %v", ep.path, err)
+				}
+				_ = resp.Body.Close()
+				if resp.StatusCode != http.StatusForbidden {
+					t.Fatalf("%s with Origin returned %d, want 403", ep.path, resp.StatusCode)
+				}
+			}
+
 			status, raw := httpJSON(t, client, http.MethodPost, baseURL+"/api/v1/auth/login",
 				fmt.Sprintf(`{"username":"alice","password":%q}`, pw1), "")
 			if status != http.StatusOK {
@@ -205,14 +285,18 @@ func TestUserCLIInstantRevocationAndZeroSecretLeakageDualDriver(t *testing.T) {
 				t.Fatalf("me before disable = %d, want 200", status)
 			}
 
+			_, devPriv, err := ed25519.GenerateKey(rand.Reader)
+			if err != nil {
+				t.Fatalf("generate device key: %v", err)
+			}
+			ws0 := registerAndDialWS(t, client, baseURL, tok0.AccessToken, tok0.User.ID, "alice-host-1", devPriv)
+			defer ws0.Close()
+
 			code, disableOut, disableErr := runCLI(t, "", "user", "disable", "--config", cfgPath, "alice")
 			if code != 0 {
 				t.Fatalf("user disable exit=%d stdout=%q stderr=%q", code, disableOut, disableErr)
 			}
-			evDisable := waitForEvent(t, eventCh)
-			if evDisable.Type != auth.RevocationTypeUser || evDisable.UserID != tok0.User.ID || evDisable.AuthVersion != 2 {
-				t.Fatalf("unexpected disable revocation event: %+v", evDisable)
-			}
+			waitForWSTerminated(t, ws0, "revoked")
 			if status, _ := httpJSON(t, client, http.MethodGet, baseURL+"/api/v1/auth/me", "", tok0.AccessToken); status != http.StatusUnauthorized {
 				t.Fatalf("me after disable = %d, want 401", status)
 			}
@@ -243,14 +327,14 @@ func TestUserCLIInstantRevocationAndZeroSecretLeakageDualDriver(t *testing.T) {
 				t.Fatalf("unmarshal tok1: %v", err)
 			}
 
+			ws1 := registerAndDialWS(t, client, baseURL, tok1.AccessToken, tok1.User.ID, "alice-host-1", devPriv)
+			defer ws1.Close()
+
 			code, passwdOut, passwdErr := runCLI(t, pw2+"\n", "user", "passwd", "--config", cfgPath, "--password-stdin", "alice")
 			if code != 0 {
 				t.Fatalf("user passwd exit=%d stdout=%q stderr=%q", code, passwdOut, passwdErr)
 			}
-			evPasswd := waitForEvent(t, eventCh)
-			if evPasswd.Type != auth.RevocationTypeUser || evPasswd.UserID != tok0.User.ID || evPasswd.AuthVersion != 4 {
-				t.Fatalf("unexpected passwd revocation event: %+v", evPasswd)
-			}
+			waitForWSTerminated(t, ws1, "revoked")
 			if status, _ := httpJSON(t, client, http.MethodGet, baseURL+"/api/v1/auth/me", "", tok1.AccessToken); status != http.StatusUnauthorized {
 				t.Fatalf("me after passwd = %d, want 401", status)
 			}
@@ -263,9 +347,54 @@ func TestUserCLIInstantRevocationAndZeroSecretLeakageDualDriver(t *testing.T) {
 				fmt.Sprintf(`{"username":"alice","password":%q}`, pw1), ""); status != http.StatusUnauthorized {
 				t.Fatalf("login with old password = %d, want 401", status)
 			}
-			if status, _ := httpJSON(t, client, http.MethodPost, baseURL+"/api/v1/auth/login",
-				fmt.Sprintf(`{"username":"alice","password":%q}`, pw2), ""); status != http.StatusOK {
+			status, raw = httpJSON(t, client, http.MethodPost, baseURL+"/api/v1/auth/login",
+				fmt.Sprintf(`{"username":"alice","password":%q}`, pw2), "")
+			if status != http.StatusOK {
 				t.Fatalf("login with new password = %d, want 200", status)
+			}
+			var tok2 httpTokenResp
+			if err := json.Unmarshal(raw, &tok2); err != nil {
+				t.Fatalf("unmarshal tok2: %v", err)
+			}
+
+			// In-process logout still publishes RevocationTypeFamily immediately.
+			if status, _ := httpJSON(t, client, http.MethodPost, baseURL+"/api/v1/auth/logout", "", tok2.AccessToken); status != http.StatusNoContent {
+				t.Fatalf("logout status = %d, want 204", status)
+			}
+			evLogout := waitForEvent(t, eventCh)
+			if evLogout.Type != auth.RevocationTypeFamily || evLogout.UserID != tok0.User.ID {
+				t.Fatalf("unexpected logout revocation event: %+v", evLogout)
+			}
+
+			// Verify PruneExpiredSessions removes old revoked sessions.
+			pruned, err := srv.Store().PruneExpiredSessions(ctx, time.Now().UTC().Add(time.Minute).UnixMilli())
+			if err != nil || pruned == 0 {
+				t.Fatalf("PruneExpiredSessions pruned=%d err=%v", pruned, err)
+			}
+
+			// Verify revoked device reactivation with matching owner/key succeeds.
+			status, raw = httpJSON(t, client, http.MethodPost, baseURL+"/api/v1/auth/login",
+				fmt.Sprintf(`{"username":"alice","password":%q}`, pw2), "")
+			if status != http.StatusOK {
+				t.Fatalf("login tok3 = %d", status)
+			}
+			var tok3 httpTokenResp
+			_ = json.Unmarshal(raw, &tok3)
+			if status, _ := httpJSON(t, client, http.MethodDelete, baseURL+"/api/v1/devices/alice-host-1", "", tok3.AccessToken); status != http.StatusNoContent {
+				t.Fatalf("delete device status=%d, want 204", status)
+			}
+			wsRe := registerAndDialWS(t, client, baseURL, tok3.AccessToken, tok3.User.ID, "alice-host-1", devPriv)
+			_ = wsRe.Close()
+
+			// Different key on same device_id must still fail with 409.
+			otherPub, otherPriv, _ := ed25519.GenerateKey(rand.Reader)
+			otherPubHex := hex.EncodeToString(otherPub)
+			tsNow := time.Now().UTC().UnixMilli()
+			otherSig := hex.EncodeToString(ed25519.Sign(otherPriv, DevicePopMessage(tok3.User.ID, "alice-host-1", "linux", true, otherPubHex, tsNow)))
+			conflictBody := fmt.Sprintf(`{"device_id":"alice-host-1","name":"Evil","platform":"linux","can_host":true,"identity_pubkey_hex":%q,"timestamp_ms":%d,"signature_hex":%q}`,
+				otherPubHex, tsNow, otherSig)
+			if status, _ := httpJSON(t, client, http.MethodPost, baseURL+"/api/v1/devices/register", conflictBody, tok3.AccessToken); status != http.StatusConflict {
+				t.Fatalf("different key re-register status=%d, want 409", status)
 			}
 
 			allCaptured := strings.Join([]string{
@@ -278,6 +407,18 @@ func TestUserCLIInstantRevocationAndZeroSecretLeakageDualDriver(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestUserListReadOnlyDoesNotCreateSQLiteFile(t *testing.T) {
+	missingDB := filepath.Join(t.TempDir(), "does-not-exist.db")
+	cfgPath := writeConfig(t, fmt.Sprintf(`{"database":{"driver":"sqlite","path":%q}}`, missingDB))
+	code, stdout, stderr := runCLI(t, "", "user", "list", "--config", cfgPath)
+	if code != 0 || stdout != "" {
+		t.Fatalf("user list missing db exit=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+	if _, err := os.Stat(missingDB); !os.IsNotExist(err) {
+		t.Fatalf("user list unexpectedly created %s (err=%v)", missingDB, err)
 	}
 }
 
@@ -347,160 +488,5 @@ func TestServeSubcommandGracefulShutdown(t *testing.T) {
 				t.Fatalf("serve(%s) exit = %d, want 0 (stderr=%q)", drv, code, stderr.String())
 			}
 		})
-	}
-}
-
-func TestAdminUnixSocketGuards(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		return
-	}
-	for _, drv := range []string{store.DriverSQLite, store.DriverPostgres} {
-		drv := drv
-		t.Run(drv, func(t *testing.T) {
-			newDBCfg := func(name string) store.Config {
-				if drv == store.DriverSQLite {
-					return store.Config{Driver: store.DriverSQLite, Path: filepath.Join(t.TempDir(), name)}
-				}
-				return store.Config{Driver: store.DriverPostgres, DSN: testPG.NewSchemaDSN(t)}
-			}
-
-			longDir := filepath.Join(t.TempDir(), strings.Repeat("a", 120))
-			cfg := DefaultConfig()
-			cfg.ListenAddr = "127.0.0.1:0"
-			cfg.Database = newDBCfg("long.db")
-			cfg.Admin.RuntimeDir = longDir
-			if _, err := NewServer(context.Background(), cfg); err == nil {
-				t.Fatal("expected overly long unix socket path to fail gracefully")
-			}
-
-			shortDir, err := os.MkdirTemp("/tmp", "lh-adm-")
-			if err != nil {
-				t.Fatalf("mkdirtemp: %v", err)
-			}
-			t.Cleanup(func() { _ = os.RemoveAll(shortDir) })
-			if err := os.Chmod(shortDir, 0o700); err != nil {
-				t.Fatalf("chmod: %v", err)
-			}
-
-			symlinkTarget := filepath.Join(shortDir, "target")
-			if err := os.Mkdir(symlinkTarget, 0o755); err != nil {
-				t.Fatalf("mkdir target: %v", err)
-			}
-			if err := os.Chmod(symlinkTarget, 0o755); err != nil {
-				t.Fatalf("chmod target: %v", err)
-			}
-			symlinkDir := filepath.Join(shortDir, "symdir")
-			if err := os.Symlink(symlinkTarget, symlinkDir); err != nil {
-				t.Fatalf("symlink dir: %v", err)
-			}
-			cfgSym := DefaultConfig()
-			cfgSym.ListenAddr = "127.0.0.1:0"
-			cfgSym.Database = newDBCfg("sym.db")
-			cfgSym.Admin.RuntimeDir = symlinkDir
-			if _, err := NewServer(context.Background(), cfgSym); err == nil {
-				t.Fatal("expected symlink admin runtime dir to be rejected")
-			}
-			targetInfo, err := os.Lstat(symlinkTarget)
-			if err != nil || targetInfo.Mode().Perm() != 0o755 {
-				t.Fatalf("symlink target permissions modified: mode=%v err=%v", targetInfo.Mode().Perm(), err)
-			}
-
-			regSockDir := filepath.Join(shortDir, "regsock")
-			if err := os.Mkdir(regSockDir, 0o700); err != nil {
-				t.Fatalf("mkdir regsock: %v", err)
-			}
-			regSockPath := filepath.Join(regSockDir, "admin.sock")
-			if err := os.WriteFile(regSockPath, []byte("keep-me"), 0o600); err != nil {
-				t.Fatalf("write regular file at sock path: %v", err)
-			}
-			cfgReg := DefaultConfig()
-			cfgReg.ListenAddr = "127.0.0.1:0"
-			cfgReg.Database = newDBCfg("reg.db")
-			cfgReg.Admin.RuntimeDir = regSockDir
-			if _, err := NewServer(context.Background(), cfgReg); err == nil {
-				t.Fatal("expected regular file at admin.sock to be rejected")
-			}
-			if _, err := os.Lstat(regSockPath); err != nil {
-				t.Fatalf("regular file at admin.sock was removed: %v", err)
-			}
-
-			liveDir := filepath.Join(shortDir, "live")
-			cfg1 := DefaultConfig()
-			cfg1.ListenAddr = "127.0.0.1:0"
-			cfg1.Database = newDBCfg("live.db")
-			cfg1.Admin.RuntimeDir = liveDir
-
-			srv1, err := NewServer(context.Background(), cfg1)
-			if err != nil {
-				t.Fatalf("srv1: %v", err)
-			}
-			defer func() { _ = srv1.Close() }()
-
-			if _, err := NewServer(context.Background(), cfg1); err == nil {
-				t.Fatal("expected second server to fail when admin socket is served by live instance")
-			}
-		})
-	}
-}
-
-func TestServeRejectsExistingInsecureAdminRuntimeDirWithoutChmod(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		return
-	}
-	baseDir, err := os.MkdirTemp("/tmp", "lh-mode-")
-	if err != nil {
-		t.Fatalf("mkdirtemp: %v", err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(baseDir) })
-
-	insecureDir := filepath.Join(baseDir, "runtime-0755")
-	if err := os.Mkdir(insecureDir, 0o755); err != nil {
-		t.Fatalf("mkdir insecure dir: %v", err)
-	}
-	if err := os.Chmod(insecureDir, 0o755); err != nil {
-		t.Fatalf("chmod insecure dir: %v", err)
-	}
-
-	cfg := DefaultConfig()
-	cfg.ListenAddr = "127.0.0.1:0"
-	cfg.Database = store.Config{
-		Driver: store.DriverSQLite,
-		Path:   filepath.Join(t.TempDir(), "serve-insecure.db"),
-	}
-	cfg.Admin.RuntimeDir = insecureDir
-	raw, err := json.Marshal(cfg)
-	if err != nil {
-		t.Fatalf("marshal config: %v", err)
-	}
-	cfgPath := writeConfig(t, string(raw))
-
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	var stdout, stderr syncBuffer
-	done := make(chan int, 1)
-	go func() {
-		done <- RunWithStdin(ctx, []string{"serve", "--config", cfgPath}, strings.NewReader(""), &stdout, &stderr)
-	}()
-
-	var code int
-	select {
-	case code = <-done:
-	case <-time.After(1 * time.Second):
-		cancel()
-		code = <-done
-	}
-
-	if code != 1 {
-		t.Fatalf("serve exit = %d, want 1 (stdout=%q stderr=%q)", code, stdout.String(), stderr.String())
-	}
-	if !strings.Contains(stderr.String(), "has mode 0755, want 0700") {
-		t.Fatalf("stderr = %q, want mode 0755 rejection", stderr.String())
-	}
-	info, err := os.Lstat(insecureDir)
-	if err != nil {
-		t.Fatalf("lstat insecure dir: %v", err)
-	}
-	if got := info.Mode().Perm(); got != 0o755 {
-		t.Fatalf("existing admin runtime dir mode modified: got %04o, want 0755", got)
 	}
 }

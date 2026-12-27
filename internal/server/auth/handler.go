@@ -198,7 +198,18 @@ func (s *Service) handleHealthz(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 }
 
+func rejectBrowserOrigin(w http.ResponseWriter, r *http.Request) bool {
+	if r.Header.Get("Origin") != "" {
+		writeError(w, http.StatusForbidden, "forbidden_origin", "cross-origin browser requests are not allowed")
+		return true
+	}
+	return false
+}
+
 func (s *Service) handleRegister(w http.ResponseWriter, r *http.Request) {
+	if rejectBrowserOrigin(w, r) {
+		return
+	}
 	if !s.allowRegistration {
 		writeError(w, http.StatusForbidden, "registration_disabled", "self-registration is disabled")
 		return
@@ -249,6 +260,9 @@ func (s *Service) handleRegister(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Service) handleLogin(w http.ResponseWriter, r *http.Request) {
+	if rejectBrowserOrigin(w, r) {
+		return
+	}
 	var req credentialsRequest
 	if status, code, msg := decodeStrictJSON(w, r, &req); status != 0 {
 		writeError(w, status, code, msg)
@@ -383,6 +397,9 @@ func (s *Service) handleLogin(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Service) handleRefresh(w http.ResponseWriter, r *http.Request) {
+	if rejectBrowserOrigin(w, r) {
+		return
+	}
 	var req refreshRequest
 	if status, code, msg := decodeStrictJSON(w, r, &req); status != 0 {
 		writeError(w, status, code, msg)

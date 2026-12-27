@@ -2,7 +2,6 @@ package server
 
 import (
 	"bytes"
-	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -12,7 +11,6 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 
@@ -24,6 +22,7 @@ type AuthConfig struct {
 	TrustedProxies    []string `json:"trusted_proxies,omitempty"`
 }
 
+// AdminConfig is retained solely so legacy server.json files still parse under DisallowUnknownFields.
 type AdminConfig struct {
 	RuntimeDir string `json:"runtime_dir,omitempty"`
 }
@@ -125,6 +124,7 @@ func (c Config) Validate() error {
 		}
 	}
 	seenRelays := make(map[string]struct{}, len(c.Relays))
+	hasEnabledPrivateRelay := false
 	for i, r := range c.Relays {
 		id := strings.TrimSpace(r.ID)
 		if id == "" {
@@ -140,6 +140,12 @@ func (c Config) Validate() error {
 		if r.MaxBps < 0 {
 			return fmt.Errorf("relays[%d].max_bps must be non-negative", i)
 		}
+		if r.Enabled && r.Mode == "private" {
+			hasEnabledPrivateRelay = true
+		}
+	}
+	if hasEnabledPrivateRelay && strings.TrimSpace(c.TicketSigningSeedHex) == "" {
+		return errors.New("ticket_signing_seed_hex is required when an enabled relay uses private mode")
 	}
 	return nil
 }
@@ -157,29 +163,6 @@ func (c Config) TrustedProxyPrefixes() ([]netip.Prefix, error) {
 		prefixes = append(prefixes, prefix)
 	}
 	return prefixes, nil
-}
-
-func (c Config) ResolveAdminRuntimeDir() (string, error) {
-	if explicit := strings.TrimSpace(c.Admin.RuntimeDir); explicit != "" {
-		return filepath.Clean(explicit), nil
-	}
-	var identity string
-	if c.Database.Driver == store.DriverSQLite {
-		absPath, err := filepath.Abs(c.Database.Path)
-		if err != nil {
-			return "", fmt.Errorf("resolve sqlite path: %w", err)
-		}
-		candidate := filepath.Join(filepath.Dir(absPath), ".lh-run")
-		if !adminPathExceedsLimit(candidate) {
-			return candidate, nil
-		}
-		identity = "sqlite:" + absPath
-	} else {
-		identity = "postgres:" + strings.TrimSpace(c.Database.DSN)
-	}
-	sum := sha256.Sum256([]byte(identity))
-	tag := hex.EncodeToString(sum[:6])
-	return defaultShortAdminRuntimeDir(tag), nil
 }
 
 func loadConfig(path string) (Config, error) {

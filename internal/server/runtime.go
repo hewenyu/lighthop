@@ -23,15 +23,16 @@ import (
 type Option func(*serverOptions)
 
 type serverOptions struct {
-	logger             *slog.Logger
-	argon2Params       auth.Argon2Params
-	hashConcurrency    int
-	hashWaitTimeout    time.Duration
-	accessTTL          time.Duration
-	refreshTTL         time.Duration
-	rateLimiterConfig  *auth.RateLimiterConfig
-	clock              func() time.Time
-	revocationObserver []auth.RevocationObserver
+	logger                *slog.Logger
+	argon2Params          auth.Argon2Params
+	hashConcurrency       int
+	hashWaitTimeout       time.Duration
+	accessTTL             time.Duration
+	refreshTTL            time.Duration
+	rateLimiterConfig     *auth.RateLimiterConfig
+	clock                 func() time.Time
+	sessionVerifyInterval time.Duration
+	revocationObserver    []auth.RevocationObserver
 }
 
 func WithLogger(logger *slog.Logger) Option {
@@ -66,6 +67,10 @@ func WithClock(clock func() time.Time) Option {
 	return func(o *serverOptions) { o.clock = clock }
 }
 
+func WithSessionVerifyInterval(d time.Duration) Option {
+	return func(o *serverOptions) { o.sessionVerifyInterval = d }
+}
+
 func WithRevocationObserver(obs auth.RevocationObserver) Option {
 	return func(o *serverOptions) {
 		if obs != nil {
@@ -83,9 +88,11 @@ type Server struct {
 	ticketPubHex string
 	listener     net.Listener
 	httpServer   *http.Server
-	admin        *adminServer
+	clock        func() time.Time
 	logger       *slog.Logger
 
+	stopCh    chan struct{}
+	bgWg      sync.WaitGroup
 	closeOnce sync.Once
 }
 
@@ -162,9 +169,10 @@ func NewServer(ctx context.Context, cfg Config, opts ...Option) (*Server, error)
 	}
 
 	presenceHub := presence.NewHub(presence.HubConfig{
-		Store:  st,
-		Logger: logger,
-		Clock:  o.clock,
+		Store:                 st,
+		Logger:                logger,
+		Clock:                 o.clock,
+		SessionVerifyInterval: o.sessionVerifyInterval,
 	})
 	hub.Subscribe(presenceHub)
 
@@ -207,24 +215,8 @@ func NewServer(ctx context.Context, cfg Config, opts ...Option) (*Server, error)
 	authSvc.RegisterRoutes(mux)
 	ctrlAPI.registerRoutes(mux)
 
-	runtimeDir, err := cfg.ResolveAdminRuntimeDir()
-	if err != nil {
-		presenceHub.Close()
-		_ = st.Close()
-		return nil, err
-	}
-	adminSrv, err := startAdminServer(runtimeDir, st, hub)
-	if err != nil {
-		presenceHub.Close()
-		_ = st.Close()
-		return nil, err
-	}
-
 	ln, err := net.Listen("tcp", cfg.ListenAddr)
 	if err != nil {
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		_ = adminSrv.Close(shutdownCtx)
-		cancel()
 		presenceHub.Close()
 		_ = st.Close()
 		return nil, fmt.Errorf("listen %s: %w", cfg.ListenAddr, err)
@@ -247,8 +239,9 @@ func NewServer(ctx context.Context, cfg Config, opts ...Option) (*Server, error)
 		ticketPubHex: ticketPubHex,
 		listener:     ln,
 		httpServer:   httpSrv,
-		admin:        adminSrv,
+		clock:        clockFn,
 		logger:       logger,
+		stopCh:       make(chan struct{}),
 	}, nil
 }
 
@@ -272,7 +265,39 @@ func (s *Server) SubscribeRevocations(obs auth.RevocationObserver) func() {
 	return s.revocations.Subscribe(obs)
 }
 
+const (
+	sessionPruneInterval  = 15 * time.Minute
+	sessionPruneRetention = 24 * time.Hour
+)
+
+func (s *Server) pruneExpiredSessionsOnce(ctx context.Context) {
+	cutoffMs := s.clock().UTC().Add(-sessionPruneRetention).UnixMilli()
+	pCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	if _, err := s.store.PruneExpiredSessions(pCtx, cutoffMs); err != nil && ctx.Err() == nil {
+		s.logger.Warn("prune expired auth sessions failed", "err", err)
+	}
+}
+
 func (s *Server) Serve(ctx context.Context) error {
+	s.bgWg.Add(1)
+	go func() {
+		defer s.bgWg.Done()
+		s.pruneExpiredSessionsOnce(ctx)
+		ticker := time.NewTicker(sessionPruneInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-s.stopCh:
+				return
+			case <-ticker.C:
+				s.pruneExpiredSessionsOnce(ctx)
+			}
+		}
+	}()
+
 	errCh := make(chan error, 1)
 	go func() {
 		var err error
@@ -307,6 +332,7 @@ func (s *Server) Serve(ctx context.Context) error {
 func (s *Server) Close() error {
 	var closeErr error
 	s.closeOnce.Do(func() {
+		close(s.stopCh)
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 
@@ -322,11 +348,7 @@ func (s *Server) Close() error {
 		if s.listener != nil {
 			_ = s.listener.Close()
 		}
-		if s.admin != nil {
-			if err := s.admin.Close(shutdownCtx); err != nil && !errors.Is(err, http.ErrServerClosed) {
-				errs = append(errs, err)
-			}
-		}
+		s.bgWg.Wait()
 		if s.store != nil {
 			if err := s.store.Close(); err != nil {
 				errs = append(errs, err)

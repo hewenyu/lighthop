@@ -223,7 +223,7 @@ func (a *controlAPI) handleRegisterDevice(w http.ResponseWriter, r *http.Request
 		return
 	}
 	nowMs := a.clock().UTC().UnixMilli()
-	if absInt64(nowMs-req.TimestampMs) > devicePopMaxSkewMs {
+	if req.TimestampMs <= 0 || absInt64(nowMs-req.TimestampMs) > devicePopMaxSkewMs {
 		writeAPIError(w, http.StatusBadRequest, "invalid_timestamp", "timestamp_ms is outside the allowed clock skew")
 		return
 	}
@@ -491,7 +491,7 @@ func (a *controlAPI) handleWS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	nowMs := a.clock().UTC().UnixMilli()
-	if absInt64(nowMs-tsMs) > devicePopMaxSkewMs {
+	if tsMs <= 0 || absInt64(nowMs-tsMs) > devicePopMaxSkewMs {
 		writeAPIError(w, http.StatusBadRequest, "invalid_timestamp", "timestamp is outside the allowed clock skew")
 		return
 	}
@@ -515,5 +515,5 @@ func (a *controlAPI) handleWS(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		return
 	}
-	a.presence.ServeConn(r.Context(), dev, sess.FamilyID, conn)
+	a.presence.ServeConn(r.Context(), dev, sess, conn)
 }
