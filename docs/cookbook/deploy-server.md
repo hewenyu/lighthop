@@ -4,7 +4,7 @@
 
 ## 职责与网络边界
 
-`lighthop-server` 仅承载账号鉴权、设备注册、在线状态、信令交换、中继目录分发与短期票据签发，**不转发音视频、输入或剪贴板数据流**。数据库、密码哈希与管理员撤销通道仅存在于本服务中，与独立中继节点 `lighthop-relay` 完全隔离；即使使用同一容器镜像，每个容器也只通过首参 `server` 或 `relay` 启动单一服务。
+`lighthop-server` 仅承载账号鉴权、设备注册、在线状态、信令交换、中继目录分发与短期票据签发，**不转发音视频、输入或剪贴板数据流**。数据库、密码哈希与会话即时吊销逻辑仅存在于本服务中，与独立中继节点 `lighthop-relay` 完全隔离；即使使用同一容器镜像，每个容器也只通过首参 `server` 或 `relay` 启动单一服务。
 
 ## Docker Compose 部署（推荐）
 
@@ -65,7 +65,6 @@ docker run -d --name lighthop-server --restart unless-stopped \
   -v "$PWD/tls:/etc/lighthop/tls:ro" \
   -v lighthop-server-data:/var/lib/lighthop \
   --tmpfs /tmp:uid=65532,gid=65532,mode=1777 \
-  --tmpfs /run/lighthop:uid=65532,gid=65532,mode=0700 \
   --log-driver json-file --log-opt max-size=10m --log-opt max-file=3 --log-opt compress=true \
   hewenyulucky/lighthop:latest server serve --config /etc/lighthop/server.json
 ```
@@ -107,8 +106,8 @@ printf '%s\n' "$NEW_PASSWORD" | ./build/bin/lighthop-server user passwd --config
 
 - **直接终止 TLS**：将 `fullchain.pem` 与 `privkey.pem` 放入 `deploy/tls/`（确保 UID `65532` 可读）或设置 `LIGHTHOP_TLS_DIR`，在 `server.json` 成对配置 `tls_cert_file: "/etc/lighthop/tls/fullchain.pem"` 与 `tls_key_file: "/etc/lighthop/tls/privkey.pem"`，镜像内建健康检查会自动切换为 `https://127.0.0.1:<port>/healthz`。
 - **反向代理终止 TLS**：设置 `LIGHTHOP_SERVER_BIND=127.0.0.1`（或二进制 `listen_addr: "127.0.0.1:8443"`），`public_url` 填外部 `https://` 地址，并在 `auth.trusted_proxies` 中显式列出代理 CIDR。未命中来源拒绝采信 `X-Forwarded-For` / `X-Real-IP`。
-- **私有中继票据种子**：执行 `openssl rand -hex 32` 写入 `ticket_signing_seed_hex`，将对应 Ed25519 公钥配置给 `lighthop-relay` 的 `ticket_verify_pubkey_hex`。轮换种子或重启 `lighthop-server` 不会中断已建立的端到端加密会话。
-- **本地即时吊销通道**：POSIX 下 `admin.runtime_dir` 要求属主匹配且权限 `0700`（Unix Socket `0600`）；Windows 使用受保护 DACL 的本地凭证文件。`user disable` 与 `user passwd` 提交事务后立即递增 `auth_version` 并实时踢除在线信令连接。
+- **私有中继票据种子**：配置了任意启用的 `private` 中继时必须填写 `ticket_signing_seed_hex`（`openssl rand -hex 32`）。执行 `lighthop-server ticket-pubkey --config /etc/lighthop/server.json` 导出对应 Ed25519 公钥并填入 `lighthop-relay` 的 `ticket_verify_pubkey_hex`。轮换种子或重启 `lighthop-server` 不会中断已建立的端到端加密会话。
+- **即时吊销**：`user disable` 与 `user passwd` 在事务内递增 `auth_version` 并吊销全部活跃会话，`auth_sessions JOIN users` 对旧令牌立即返回 `401`；旧配置中的 `admin` 字段仅作兼容保留并忽略。
 
 ## 升级、备份与回滚
 

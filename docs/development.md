@@ -58,6 +58,7 @@ go run ./cmd/lighthop-server --version
 go run ./cmd/lighthop-server --validate-config
 go run ./cmd/lighthop-server serve --config server.json
 go run ./cmd/lighthop-server user list --config server.json
+go run ./cmd/lighthop-server ticket-pubkey --config server.json
 go run ./cmd/lighthop-relay --version
 go run ./cmd/lighthop-relay --validate-config
 ```

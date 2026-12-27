@@ -10,10 +10,10 @@ Status: implemented
 
 在 C++20 核心 `core/` 内实现多路优先级复用、音画同步自适应档位与状态化反卡键账本：
 
-- **优先级复用（`core/include/lighthop/mux.hpp`、`core/src/mux.cpp`）**：划分为有序可靠性通道——控制/输入/剪贴板走高优先级可靠通道，音频与实时视频帧走低延迟通道；调度器严格先排空高优先级输入与控制包，避免大视频分片阻塞键鼠响应。
+- **优先级复用（`core/include/lighthop/mux.hpp`、`core/src/mux.cpp`）**：经 `kInnerMuxFrame`（`0x19`）接入实时会话——控制/输入/剪贴板走高优先级可靠通道，`UnreliableMotion` 合并高频位移；视频丢片走选择性 `kInnerVideoNack`（`0x1A`）与立即 PLI 关键帧请求。
 - **反卡键输入账本（`core/include/lighthop/input_ledger.hpp`、`core/src/input_ledger.cpp`）**：追踪所有已按下的键盘键码与鼠标按键，支持序列去重；断连、切换模式、应用退后台或触发 `INPUT_RESET` 时一次性合成释放事件清空所有活跃按键。
 - **纯文本剪贴板同步（`core/include/lighthop/clipboard_sync.hpp`、`core/src/clipboard_sync.cpp`）**：仅同步合法 UTF-8 纯文本，经 `libsodium` SHA-256 指纹去重并限制体积，防止回环风暴与异常载荷；超出或非法 UTF-8 返回 `LH_ERR_CLIPBOARD_REJECTED`（`-19`）。
-- **音画同步与场景档位（`core/include/lighthop/av_pipeline.hpp`、`core/src/av_pipeline.cpp`）**：复用 C ABI 既有常量 `LH_PROFILE_OFFICE`（`1u`）与 `LH_PROFILE_GAMING`（`2u`），分别偏向文字清晰度（较低帧率、高清晰度约束）与游戏高帧率低延迟；基于音频主时钟与抖动缓冲窗口协调音画偏移。
+- **音画同步与场景档位（`core/include/lighthop/av_pipeline.hpp`、`core/src/av_pipeline.cpp`）**：复用 C ABI 既有常量 `LH_PROFILE_OFFICE`（`1u`）与 `LH_PROFILE_GAMING`（`2u`），分别偏向文字清晰度（较低帧率、高清晰度约束）与游戏高帧率低延迟；后续完整低延迟 Opus 音频管线见 [2026-12-27-low-latency-opus-audio-pipeline-and-clock-drift-design.md](../../proposed/feature/2026-12-27-low-latency-opus-audio-pipeline-and-clock-drift-design.md)。
 
 ## Alternatives considered
 

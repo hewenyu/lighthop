@@ -1,6 +1,7 @@
 # Agent Note: Desktop native host adapters and unattended privilege split over monolithic elevated host
 
 Status: implemented
+Archived: 2026-12-27
 
 ## Problem
 
@@ -24,4 +25,4 @@ Windows 与 macOS 被控端需支持开机自启、锁屏远程唤醒与提权�
 
 - Linux/macOS/Windows 桌面构建通过 `platform_state_test`、`macos_platform_test`（macOS）与 `windows_platform_test`（Windows，含受限令牌验证受保护 DACL 管道返回 `ERROR_ACCESS_DENIED`）。
 - 移动端主控构建在编译期物理隔离被控端实现，并可由符号表门禁自动校验。
-- 实际部署权限与系统配置步骤记录于 [desktop-unattended.md](../../../../docs/cookbook/desktop-unattended.md)。
+- 历史部署记录路径为 `docs/cookbook/desktop-unattended.md`（已于 2026-12-27 移除，详见 [2026-12-27-unified-session-dataflow-and-control-state-hardening.md](../../implemented/simplification/2026-12-27-unified-session-dataflow-and-control-state-hardening.md)）。
