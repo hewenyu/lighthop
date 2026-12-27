@@ -10,9 +10,11 @@
 #include <array>
 #include <cctype>
 #include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <deque>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -55,6 +57,7 @@ constexpr std::size_t kMaxHttpHeaderLines = 32;
 constexpr std::size_t kMaxWsMessageBytes = 65536;
 constexpr std::size_t kMaxSendBufferBytes = 1024 * 1024;
 constexpr std::size_t kMaxConnections = 64;
+constexpr std::size_t kMaxControlRequests = 64;
 constexpr auto kHandshakeTimeout = std::chrono::milliseconds(2000);
 constexpr std::string_view kWsGuid = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
@@ -729,7 +732,25 @@ std::string error_message_for_code(lh_error_t code) {
 }
 
 struct IpcServer::Impl {
+    explicit Impl(IpcServer& owner) : owner_(owner) {}
+
+    struct ControlRequest {
+        std::uint64_t connection;
+        ipc_json::Value document;
+    };
+    struct Outbound {
+        std::uint64_t recipient;
+        std::string payload;
+    };
+    IpcServer& owner_;
+    std::uint64_t next_connection = 1;
+    std::deque<ControlRequest> requests;
+    std::condition_variable work_ready;
+    std::thread control_thread;
+    std::vector<Outbound> outbound;
+
     struct Connection {
+        std::uint64_t id = 0;
         NativeSocket sock = kInvalidSocket;
         std::chrono::steady_clock::time_point connected_at = std::chrono::steady_clock::now();
         bool upgraded = false;
@@ -1105,6 +1126,22 @@ struct IpcServer::Impl {
         return *parsed;
     }
 
+    void run_control_requests() {
+        std::unique_lock lock(owner_.outbound_mu_);
+        while (true) {
+            work_ready.wait(lock, [&] { return owner_.stop_requested_ || !requests.empty(); });
+            if (owner_.stop_requested_) return;
+            auto request = std::move(requests.front());
+            requests.pop_front();
+            lock.unlock();
+            auto reply = execute_rpc(request.document, owner_.engine_);
+            lock.lock();
+            if (owner_.stop_requested_) return;
+            outbound.push_back({request.connection, std::move(reply)});
+            signal_wakeup_locked();
+        }
+    }
+
     void handle_rpc_message(Connection& conn, std::string_view text, lh_engine_t* engine) {
         auto doc = ipc_json::parse(text);
         if (!doc.has_value() || !doc->is_object()) {
@@ -1130,7 +1167,6 @@ struct IpcServer::Impl {
             queue_send(conn, frame);
             return;
         }
-        const std::string& method = method_val->as_string();
         const ipc_json::Value* params = doc->find("params");
         if (params != nullptr && !params->is_object()) {
             std::string frame;
@@ -1139,6 +1175,30 @@ struct IpcServer::Impl {
             return;
         }
 
+        const auto& method = method_val->as_string();
+        std::string reply;
+        if (method.starts_with("auth.") || method.starts_with("devices.") || method.starts_with("relays.")
+            || method == "server.configure" || method == "tofu.resolve" || method == "session.disconnect") {
+            std::lock_guard lock(owner_.outbound_mu_);
+            if (owner_.stop_requested_) return;
+            if (requests.size() < kMaxControlRequests) {
+                requests.push_back({conn.id, std::move(*doc)});
+                work_ready.notify_one();
+                return;
+            }
+            reply = make_error_json(id_json, LH_ERR_INVALID_STATE, "control request queue full");
+        } else {
+            reply = execute_rpc(*doc, engine);
+        }
+        std::string frame;
+        append_ws_frame(frame, 0x1u, reply);
+        queue_send(conn, frame);
+    }
+
+    static std::string execute_rpc(const ipc_json::Value& doc, lh_engine_t* engine) {
+        const auto& method = doc.find("method")->as_string();
+        const auto* params = doc.find("params");
+        const auto id_json = serialize_id(doc.find("id"));
         std::string reply;
         if (method == "engine.status") {
             const std::size_t active = engine->active_session_count();
@@ -1556,9 +1616,7 @@ struct IpcServer::Impl {
         }
 
 send_reply:
-        std::string frame;
-        append_ws_frame(frame, 0x1u, reply);
-        queue_send(conn, frame);
+        return reply;
     }
 
     void handle_ws_frames(Connection& conn, lh_engine_t* engine) {
@@ -1707,7 +1765,7 @@ send_reply:
     }
 };
 
-IpcServer::IpcServer(lh_engine_t* engine) : impl_(std::make_unique<Impl>()), engine_(engine) {}
+IpcServer::IpcServer(lh_engine_t* engine) : impl_(std::make_unique<Impl>(*this)), engine_(engine) {}
 
 IpcServer::~IpcServer() {
     (void)stop();
@@ -1821,19 +1879,21 @@ lh_error_t IpcServer::start(const char* endpoint_file_utf8, std::uint16_t* out_p
         running_ = true;
     }
 
+    impl_->control_thread = std::thread([this] { impl_->run_control_requests(); });
     io_thread_ = std::thread([this]() {
         while (true) {
-            std::vector<std::string> broadcasts;
+            std::vector<Impl::Outbound> messages;
             {
                 std::lock_guard<std::mutex> lock(outbound_mu_);
                 if (stop_requested_) break;
-                broadcasts.swap(pending_broadcasts_);
+                messages.swap(impl_->outbound);
             }
-            if (!broadcasts.empty()) {
-                for (const std::string& msg : broadcasts) {
+            if (!messages.empty()) {
+                for (const auto& msg : messages) {
                     std::string frame;
-                    append_ws_frame(frame, 0x1u, msg);
+                    append_ws_frame(frame, 0x1u, msg.payload);
                     for (auto& conn : impl_->connections) {
+                        if (msg.recipient != 0 && msg.recipient != conn.id) continue;
                         if (conn.upgraded && !conn.closed && !conn.close_after_write) {
                             impl_->queue_send(conn, frame);
                             impl_->flush_connection(conn);
@@ -1866,8 +1926,12 @@ lh_error_t IpcServer::start(const char* endpoint_file_utf8, std::uint16_t* out_p
             }
 
             impl_->connections.erase(
-                std::remove_if(impl_->connections.begin(), impl_->connections.end(), [](Impl::Connection& c) {
+                std::remove_if(impl_->connections.begin(), impl_->connections.end(), [this](Impl::Connection& c) {
                     if (c.closed) {
+                        {
+                            std::lock_guard lock(outbound_mu_);
+                            std::erase_if(impl_->requests, [&](const auto& req) { return req.connection == c.id; });
+                        }
                         close_socket(c.sock);
                         c.sock = kInvalidSocket;
                         return true;
@@ -1936,6 +2000,7 @@ lh_error_t IpcServer::start(const char* endpoint_file_utf8, std::uint16_t* out_p
                     set_tcp_nodelay(client);
 
                     Impl::Connection conn;
+                    conn.id = impl_->next_connection++;
                     conn.sock = client;
                     conn.connected_at = std::chrono::steady_clock::now();
                     impl_->connections.push_back(std::move(conn));
@@ -2007,13 +2072,16 @@ lh_error_t IpcServer::start(const char* endpoint_file_utf8, std::uint16_t* out_p
 }
 
 lh_error_t IpcServer::stop() {
-    if (io_thread_.joinable() && io_thread_.get_id() == std::this_thread::get_id()) {
+    if ((io_thread_.joinable() && io_thread_.get_id() == std::this_thread::get_id())
+        || (impl_->control_thread.joinable() && impl_->control_thread.get_id() == std::this_thread::get_id())) {
         return LH_ERR_WOULD_DEADLOCK;
     }
 
     {
         std::lock_guard<std::mutex> lock(outbound_mu_);
         stop_requested_ = true;
+        impl_->requests.clear();
+        impl_->work_ready.notify_one();
         if (running_) {
             impl_->signal_wakeup_locked();
         }
@@ -2022,12 +2090,13 @@ lh_error_t IpcServer::stop() {
     if (io_thread_.joinable()) {
         io_thread_.join();
     }
+    if (impl_->control_thread.joinable()) impl_->control_thread.join();
 
     {
         std::lock_guard<std::mutex> lock(outbound_mu_);
         running_ = false;
         stop_requested_ = true;
-        pending_broadcasts_.clear();
+        impl_->outbound.clear();
         impl_->close_wake_write_locked();
     }
 
@@ -2042,7 +2111,7 @@ lh_error_t IpcServer::stop() {
 void IpcServer::broadcast_json(std::string payload) {
     std::lock_guard<std::mutex> lock(outbound_mu_);
     if (!running_ || stop_requested_) return;
-    pending_broadcasts_.push_back(std::move(payload));
+    impl_->outbound.push_back({0, std::move(payload)});
     impl_->signal_wakeup_locked();
 }
 

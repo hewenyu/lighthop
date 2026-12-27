@@ -1,9 +1,10 @@
 #!/usr/bin/env node
 import { spawn, spawnSync } from 'node:child_process'
 import { createSocket } from 'node:dgram'
+import { once } from 'node:events'
 import { randomBytes } from 'node:crypto'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import { request as httpRequest } from 'node:http'
+import { createServer as createHttpServer, request as httpRequest } from 'node:http'
 import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
@@ -352,6 +353,38 @@ function createRpcClient(endpoint) {
   }
 }
 
+async function checkStatusDuringLogin(client, endpoint) {
+  const observer = createRpcClient(endpoint)
+  const server = createHttpServer()
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  try {
+    await observer.connect()
+    await client.request('server.configure', { url: `http://127.0.0.1:${server.address().port}`, allowInsecureHttp: true })
+    const arrived = once(server, 'request')
+    const login = client.request('auth.login', { username: 'slow-login', password: 'test-only' }).catch(error => error)
+    const [request, response] = await Promise.race([arrived, login.then(() => { throw new Error('Expected HTTP login request') })])
+    request.resume()
+    let policy
+    try {
+      const statuses = await Promise.all([observer, client].map(c => c.request('engine.status', {}, 2000)))
+      if (statuses.some(s => s.abiVersion !== 1)) throw new Error('Invalid status while login pending')
+      policy = observer.request('relays.get_policy').catch(error => error)
+      await observer.request('engine.status', {}, 2000)
+    } finally {
+      response.writeHead(503, { 'Content-Length': 0, Connection: 'close' })
+      response.end()
+    }
+    const error = await login
+    if (!error.message?.startsWith('RPC -9:')) throw new Error('Login response routed incorrectly')
+    if ((await policy).policy !== 'public_fallback') throw new Error('Response delivered to the wrong IPC connection')
+  } finally {
+    observer.close()
+    server.close()
+    server.closeAllConnections()
+  }
+}
+
 function findPostgresBinaries() {
   const initdbName = process.platform === 'win32' ? 'initdb.exe' : 'initdb'
   const pgCtlName = process.platform === 'win32' ? 'pg_ctl.exe' : 'pg_ctl'
@@ -537,6 +570,7 @@ async function runDriverSuite(driver, pgBins, daemonPath, serverBin, relayBin) {
     host = createRpcClient(hostEp.parsed)
     await ctrl.connect()
     await host.connect()
+    await checkStatusDuringLogin(ctrl, ctrlEp.parsed)
 
     const serverUrl = `http://127.0.0.1:${serverPort}`
     if (desktop) {
