@@ -1,9 +1,10 @@
 #!/usr/bin/env node
 import { spawn, spawnSync } from 'node:child_process'
 import { createSocket } from 'node:dgram'
+import { once } from 'node:events'
 import { randomBytes } from 'node:crypto'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import { request as httpRequest } from 'node:http'
+import { createServer as createHttpServer, request as httpRequest } from 'node:http'
 import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
@@ -352,6 +353,38 @@ function createRpcClient(endpoint) {
   }
 }
 
+async function checkStatusDuringLogin(client, endpoint) {
+  const observer = createRpcClient(endpoint)
+  const server = createHttpServer()
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  try {
+    await observer.connect()
+    await client.request('server.configure', { url: `http://127.0.0.1:${server.address().port}`, allowInsecureHttp: true })
+    const arrived = once(server, 'request')
+    const login = client.request('auth.login', { username: 'slow-login', password: 'test-only' }).catch(error => error)
+    const [request, response] = await Promise.race([arrived, login.then(() => { throw new Error('Expected HTTP login request') })])
+    request.resume()
+    let policy
+    try {
+      const statuses = await Promise.all([observer, client].map(c => c.request('engine.status', {}, 2000)))
+      if (statuses.some(s => s.abiVersion !== 1)) throw new Error('Invalid status while login pending')
+      policy = observer.request('relays.get_policy').catch(error => error)
+      await observer.request('engine.status', {}, 2000)
+    } finally {
+      response.writeHead(503, { 'Content-Length': 0, Connection: 'close' })
+      response.end()
+    }
+    const error = await login
+    if (!error.message?.startsWith('RPC -9:')) throw new Error('Login response routed incorrectly')
+    if ((await policy).policy !== 'public_fallback') throw new Error('Response delivered to the wrong IPC connection')
+  } finally {
+    observer.close()
+    server.close()
+    server.closeAllConnections()
+  }
+}
+
 function findPostgresBinaries() {
   const initdbName = process.platform === 'win32' ? 'initdb.exe' : 'initdb'
   const pgCtlName = process.platform === 'win32' ? 'pg_ctl.exe' : 'pg_ctl'
@@ -537,6 +570,7 @@ async function runDriverSuite(driver, pgBins, daemonPath, serverBin, relayBin) {
     host = createRpcClient(hostEp.parsed)
     await ctrl.connect()
     await host.connect()
+    await checkStatusDuringLogin(ctrl, ctrlEp.parsed)
 
     const serverUrl = `http://127.0.0.1:${serverPort}`
     if (desktop) {
@@ -566,6 +600,9 @@ async function runDriverSuite(driver, pgBins, daemonPath, serverBin, relayBin) {
       throw new Error(`[${driver}] expected P2P 直连, got ${p2pMetrics.path}`)
     }
     if (verifyDesktop) await verifyDesktop(ctrl, p2pMetrics.path)
+    const canaryUdp = 'CANARY_CLIPBOARD_E2EE_9917'
+    await ctrl.request('session.send_clipboard', { text: canaryUdp })
+    await host.waitForEvent(e => e.event === 'clipboard.received' && e.text === canaryUdp, 5000, 'P2P clipboard')
     const rHealth1 = await waitForHealth(`http://127.0.0.1:${relayHttpPort}/healthz`, relayProc, 'lighthop-relay')
     if (rHealth1.forwarded_business_bytes !== 0) {
       throw new Error(`[${driver}] expected 0 forwarded_business_bytes on P2P, got ${rHealth1.forwarded_business_bytes}`)
@@ -583,10 +620,12 @@ async function runDriverSuite(driver, pgBins, daemonPath, serverBin, relayBin) {
       throw new Error(`[${driver}] expected UDP Relay, got ${udpMetrics.path}`)
     }
     if (verifyDesktop) await verifyDesktop(ctrl, udpMetrics.path)
-    const canaryUdp = 'CANARY_CLIPBOARD_E2EE_9917'
     host.events.length = 0
-    await ctrl.request('session.send_clipboard', { text: canaryUdp })
-    await host.waitForEvent((e) => e.event === 'clipboard.received' && e.text === canaryUdp, 5000, 'UDP Relay canary clipboard')
+    const resent = await ctrl.request('session.send_clipboard', { text: canaryUdp })
+    if (!resent.sent) throw new Error('Identical text suppressed across sessions')
+    await host.waitForEvent(e => e.event === 'clipboard.received' && e.text === canaryUdp, 5000, 'same clipboard text after reconnect')
+    const duplicate = await ctrl.request('session.send_clipboard', { text: canaryUdp })
+    if (duplicate.sent) throw new Error('Duplicate reported as sent within the same session')
     assertNoPlaintextCanary(relayProxy.captured, canaryUdp)
     const rHealth2 = await waitForHealth(`http://127.0.0.1:${relayHttpPort}/healthz`, relayProc, 'lighthop-relay')
     if (!(rHealth2.forwarded_business_bytes > 0)) {

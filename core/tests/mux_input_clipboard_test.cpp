@@ -249,6 +249,10 @@ int main() {
         win_peer.mark_host_applied(win_applied, 11u);
         CHECK(win_peer.prepare_outbound("line1\r\nline2\r\n", 12u, false, chunks) == clipboard::SyncStatus::Accepted);
         CHECK(!chunks.empty());
+        win_peer.outbound_failed();
+        CHECK(win_peer.prepare_outbound("line1\nline2\n", 12u, false, chunks) == clipboard::SyncStatus::Accepted);
+        CHECK(!chunks.empty());
+        CHECK(win_peer.prepare_outbound("line1\nline2\n", 12u, false, chunks) == clipboard::SyncStatus::SkippedEcho);
     }
 
     // 5. Negative Case 3: 2 MiB oversize, invalid UTF-8, sensitive, secure desktop, and non-preemption of Lane 0.

@@ -7,7 +7,6 @@
 #include <mutex>
 #include <string>
 #include <thread>
-#include <vector>
 
 namespace lighthop {
 
@@ -35,7 +34,6 @@ private:
     std::mutex outbound_mu_;
     bool running_ = false;
     bool stop_requested_ = false;
-    std::vector<std::string> pending_broadcasts_;
     std::thread io_thread_;
 };
 

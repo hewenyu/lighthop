@@ -99,7 +99,7 @@ public:
         std::optional<bool> muted,
         SessionMetrics& out_metrics
     );
-    lh_error_t send_clipboard_text(std::string_view utf8_text);
+    lh_error_t send_clipboard_text(std::string_view utf8_text, bool& sent);
     lh_error_t probe_p2p(std::string_view ip, std::uint16_t port);
     lh_error_t start_hosting();
     lh_error_t reset_input_state();
@@ -184,7 +184,6 @@ private:
     SessionMetrics metrics_;
     std::string active_session_id_hex_;
     std::vector<std::string> early_bye_sids_;
-    std::mutex clip_mu_;
     clipboard::ClipboardSyncEngine clipboard_;
 };
 

@@ -330,7 +330,7 @@ int main() {
         std::ofstream ofs(relay_cfg_path);
         ofs << "{\"listen_addr\":\"127.0.0.1:" << relay_http_port << "\","
             << "\"udp_listen_addr\":\"127.0.0.1:" << relay_udp_port << "\","
-            << "\"relay_id\":\"r1\",\"public_mode\":true,\"private_mode\":false}\n";
+            << "\"relay_id\":\"r1\",\"public_mode\":true,\"private_mode\":false,\"idle_timeout_ms\":1500}\n";
     }
 
     ChildProc server_proc, relay_proc;
@@ -404,6 +404,8 @@ int main() {
 
     // Case 1: LAN P2P direct succeeds within 200ms -> Relay forwarded_business_bytes strictly 0.
     {
+        using namespace std::chrono_literals;
+        using Clock = std::chrono::steady_clock;
         const auto sid = rand_session_id();
         e2ee::SessionContext sctx{sid, ctrl_client.current_user_id(), "ctrl-dev", "host-dev", server_url};
         e2ee::HostSessionAuthorizer auth;
@@ -411,10 +413,11 @@ int main() {
 
         transport::TransportConfig ccfg{};
         ccfg.role = e2ee::Role::Controller;
+        ccfg.ping_interval = 100ms;
+        ccfg.path_timeout = 400ms;
         ccfg.relay = {true, false, "127.0.0.1", relay_udp_port, "", {}, "", {}};
-        transport::TransportConfig hcfg{};
+        transport::TransportConfig hcfg = ccfg;
         hcfg.role = e2ee::Role::Host;
-        hcfg.relay = {true, false, "127.0.0.1", relay_udp_port, "", {}, "", {}};
 
         transport::TransportSession ctrl_t(ccfg, std::make_unique<e2ee::E2eeSession>(e2ee::Role::Controller, sctx, ctrl_id));
         transport::TransportSession host_t(hcfg, std::make_unique<e2ee::E2eeSession>(e2ee::Role::Host, sctx, host_id));
@@ -441,7 +444,41 @@ int main() {
             }, 30);
         }
         CHECK(got_p2p);
-        CHECK(health_has_zero_business_bytes(relay_forwarded_business_bytes(relay_http_port)));
+        auto health = relay_forwarded_business_bytes(relay_http_port);
+        CHECK(health.find("\"active_sessions\":1") != std::string::npos);
+        const auto expiry = Clock::now() + 5s;
+        while (health.find("\"active_sessions\":0") == std::string::npos && Clock::now() < expiry) {
+            for (int i = 0; i < 5; ++i) {
+                ctrl_t.poll_once(nullptr, 10);
+                host_t.poll_once(nullptr, 10);
+            }
+            health = relay_forwarded_business_bytes(relay_http_port);
+        }
+        CHECK(health.find("\"active_sessions\":0") != std::string::npos);
+        CHECK(health_has_zero_business_bytes(health));
+        CHECK(ctrl_t.active_path() == transport::PathKind::P2P && host_t.active_path() == transport::PathKind::P2P);
+        ctrl_t.clear_p2p_peer();
+        host_t.clear_p2p_peer();
+        const auto relay = transport::PathKind::UdpRelay;
+        const auto recovery = Clock::now() + 4s;
+        while ((ctrl_t.active_path() != relay || host_t.active_path() != relay) && Clock::now() < recovery) {
+            ctrl_t.poll_once(nullptr, 10);
+            host_t.poll_once(nullptr, 10);
+        }
+        CHECK(ctrl_t.active_path() == relay && host_t.active_path() == relay);
+        CHECK(ctrl_t.send_app_data(e2ee::kInnerAppData, bytes_of("after-expiry")) == LH_OK);
+        CHECK(host_t.send_app_data(e2ee::kInnerAppData, bytes_of("after-expiry-reply")) == LH_OK);
+        bool got_request = false, got_reply = false;
+        const auto delivery = Clock::now() + 2s;
+        while ((!got_request || !got_reply) && Clock::now() < delivery) {
+            host_t.poll_once([&](const auto& f, auto path) {
+                if (path == relay && f.payload == bytes_of("after-expiry")) got_request = true;
+            }, 10);
+            ctrl_t.poll_once([&](const auto& f, auto path) {
+                if (path == relay && f.payload == bytes_of("after-expiry-reply")) got_reply = true;
+            }, 10);
+        }
+        CHECK(got_request && got_reply);
     }
 
     // Cases 2, 4, 5: UDP Relay fallback (80ms delay) -> encrypted PATH_CHALLENGE hot upgrade to P2P (2ms) -> spoof defense -> mid-session P2P cut failover.
@@ -548,11 +585,22 @@ int main() {
         }
         CHECK(received_seq.load() >= baseline_seq + 5);
 
-        // Case 2b: cut P2P mid-session -> liveness timeout seamlessly falls back to UDP Relay.
+        ctrl_relay_proxy.set_drop(true);
+        ctrl_t.clear_p2p_peer();
         host_t.clear_p2p_peer();
-        std::this_thread::sleep_for(std::chrono::milliseconds(420));
-        ctrl_t.poll_once(nullptr, 20);
+        const auto blocked = std::chrono::steady_clock::now() + std::chrono::milliseconds(600);
+        while (std::chrono::steady_clock::now() < blocked) ctrl_t.poll_once(nullptr, 10);
+        CHECK(ctrl_t.active_path() != transport::PathKind::UdpRelay);
+        ctrl_relay_proxy.set_drop(false);
+        const auto recovery = std::chrono::steady_clock::now() + std::chrono::seconds(4);
+        while (ctrl_t.active_path() != transport::PathKind::UdpRelay && std::chrono::steady_clock::now() < recovery) {
+            ctrl_t.poll_once(nullptr, 10);
+        }
         CHECK(ctrl_t.active_path() == transport::PathKind::UdpRelay);
+        const auto before = received_seq.load();
+        CHECK(ctrl_t.send_app_data(e2ee::kInnerAppData, bytes_of("mig-back")) == LH_OK);
+        for (int i = 0; i < 100 && received_seq.load() == before; ++i) ctrl_t.poll_once(nullptr, 10);
+        CHECK(received_seq.load() > before);
     }
 
     // Case 3: all UDP blocked -> automatic WSS Relay E2EE fallback.

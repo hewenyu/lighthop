@@ -17,6 +17,8 @@ Status: implemented
 
 ## Alternatives considered
 
+- **在收发线程同步等待网络，或每个请求独占线程。** 前者会让一次慢登录阻塞其他连接的状态查询，后者会打乱账号与设备状态更新顺序。控制操作交给单个工作线程和有界队列，收发线程按连接编号投递结果，避免套接字复用时把迟到回复交给新连接。
+
 - **裸 TCP `net` 自定义长度前缀协议。** Rejected: NSH `capabilities.network.http` 可精确限制 `ws://127.0.0.1/ipc`，避免在 TSX 侧重复实现分帧与关闭握手。
 - **通过 URL Query（`/ipc?token=...`）传鉴权令牌。** Rejected: 查询串易在日志与错误栈泄露。
 - **无鉴权本地回环端口或允许 `Origin` 白名单。** Rejected: 暴露同机浏览器 CSWSH / DNS Rebinding 攻击面。
