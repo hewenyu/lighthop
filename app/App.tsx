@@ -1,7 +1,8 @@
-import { cleanup, host, mount, platform, signal, Storage, View } from "nsh";
+import { cleanup, effect, host, lifecycle, mount, platform, signal, Storage, View } from "nsh";
 import { BackHandler } from "nsh/mobile";
 import { Devices, TrustPrompt } from "./Devices";
 import { Diagnostics } from "./Diagnostics";
+import { missingPermissionsSummary } from "./HostPermissionGuide";
 import { Login } from "./Login";
 import { MobileSessionView } from "./MobileSessionView";
 import { Settings } from "./Settings";
@@ -11,6 +12,9 @@ import {
   readEndpointFromEnv,
   SessionBridge,
   type DeviceEntry,
+  type EngineStatusResult,
+  type HostPermissionStatus,
+  type HostPermissionTarget,
   type QualityProfile,
   type RelayPolicy,
   type SessionEvent,
@@ -48,22 +52,52 @@ function messageFor(error: unknown, fallback: string) {
   }
 }
 
+const noHostPermissions: HostPermissionStatus = {
+  hostSupported: false,
+  canShareDesktop: false,
+  screenCaptureOk: false,
+  accessibilityOk: false,
+  screenCaptureRestartRequired: false,
+};
+
+function normalizePermissions(
+  snapshot: Partial<HostPermissionStatus> | EngineStatusResult,
+): HostPermissionStatus {
+  const canShareDesktop = !!snapshot.canShareDesktop;
+  const hostSupported = snapshot.hostSupported ?? canShareDesktop;
+  const screenCaptureOk = snapshot.screenCaptureOk ?? canShareDesktop;
+  const accessibilityOk = snapshot.accessibilityOk ?? canShareDesktop;
+  const screenCaptureRestartRequired = snapshot.screenCaptureRestartRequired ?? false;
+  return {
+    hostSupported,
+    canShareDesktop,
+    screenCaptureOk,
+    accessibilityOk,
+    screenCaptureRestartRequired,
+  };
+}
+
 function App() {
   const mobile = !!host.params.controllerOnly || platform.os === "android" || platform.os === "ios";
   const explicitDesktop = !mobile;
   const endpoint = readEffectiveEndpoint();
+  const windowsStandalone = platform.os === "windows" && !endpoint;
+  const missingCoreMessage = windowsStandalone
+    ? "请关闭此窗口，打开 Lighthop.exe 启动应用"
+    : "请先连接本机核心";
   const core = signal<SessionBridge | null>(null);
   const status = signal("核心离线");
   const busy = signal(false);
   const settings = signal(false);
-  const notice = signal("");
+  const notice = signal(windowsStandalone ? missingCoreMessage : "");
   const server = signal("https://lighthop.local");
   const httpBlocked = () => platform.os === "android" && server().trim().startsWith("http://") &&
     !androidDebugAddress.test(server().trim());
   const saved = signal(server());
   const insecure = signal(false);
   const sharing = signal(!mobile && !explicitDesktop);
-  const canShare = signal(!mobile && !explicitDesktop);
+  const hostPermissions = signal<HostPermissionStatus>(noHostPermissions);
+  const canShare = () => hostPermissions().canShareDesktop;
   const username = signal("");
   const account = signal<string | null>(null);
   const devices = signal<DeviceEntry[] | null>(null);
@@ -80,6 +114,8 @@ function App() {
   let editedQuality = false;
   let latestRefresh = 0;
   let changingSharing = false;
+  let refreshingPermissions = false;
+  let lastLifecycle = lifecycle();
   void Storage.getItem("lighthop.server").then((address) => {
     if (!disposed && !editedServer && address && serverAddress.test(address)) {
       server.set(address);
@@ -105,6 +141,64 @@ function App() {
     if (!settings()) return false;
     settings.set(false);
     return true;
+  });
+
+  function applyPermissionSnapshot(next: HostPermissionStatus) {
+    if (!explicitDesktop) {
+      hostPermissions.set(noHostPermissions);
+      return;
+    }
+    hostPermissions.set(next);
+    if (!next.canShareDesktop && sharing()) {
+      sharing.set(false);
+      if (account()) {
+        void core()?.setHostEnabled(false).then(() => refresh()).catch(() => {});
+      }
+    }
+  }
+
+  async function queryLatestPermissions(client: SessionBridge): Promise<HostPermissionStatus> {
+    try {
+      return normalizePermissions(await client.permissionsStatus());
+    } catch {
+      return normalizePermissions(await client.engineStatus());
+    }
+  }
+
+  async function refreshPermissions(silent: boolean): Promise<HostPermissionStatus | null> {
+    const client = core();
+    if (!explicitDesktop || !client || client.isClosed || refreshingPermissions) return null;
+    refreshingPermissions = true;
+    try {
+      const latest = await queryLatestPermissions(client);
+      if (disposed || client !== core()) return null;
+      applyPermissionSnapshot(latest);
+      if (!silent) {
+        if (latest.canShareDesktop) {
+          notice.set("系统权限已就绪，请手动开启远控");
+        } else if (latest.hostSupported) {
+          const base = missingPermissionsSummary(latest);
+          notice.set(!latest.screenCaptureOk
+            ? base + "；如已在系统设置中开启屏幕录制，请退出并重新打开 Lighthop"
+            : base);
+        }
+      }
+      return latest;
+    } catch {
+      if (!silent) notice.set("检测系统权限失败，请稍后重试");
+      return null;
+    } finally {
+      refreshingPermissions = false;
+    }
+  }
+
+  effect(() => {
+    const state = lifecycle();
+    const prev = lastLifecycle;
+    lastLifecycle = state;
+    if (state === "active" && prev !== "active" && explicitDesktop && core()) {
+      void refreshPermissions(true);
+    }
   });
 
   function signOut() {
@@ -151,7 +245,6 @@ function App() {
         alert.set(event);
         return;
       case "session.metrics":
-        // Changing sharing already refreshes on success and reports local revocation on failure.
         if (!event.active && metrics().active && !changingSharing) void refresh();
         if (event.active && !metrics().active) settings.set(false);
         metrics.set(event);
@@ -164,7 +257,7 @@ function App() {
   async function connectCore() {
     if (busy() || core()) return;
     if (!endpoint) {
-      notice.set("请先连接本机核心");
+      notice.set(missingCoreMessage);
       return;
     }
     busy.set(true);
@@ -180,12 +273,13 @@ function App() {
         return;
       }
       core.set(client);
-      if (explicitDesktop) canShare.set(!!version.canShareDesktop);
+      if (explicitDesktop) applyPermissionSnapshot(normalizePermissions(version));
       status.set("核心已连接 v" + version.coreVersion);
       client.onEvent(onEvent);
       client.onClosed(() => {
         if (disposed || client !== core()) return;
         core.set(null);
+        hostPermissions.set(noHostPermissions);
         status.set("核心离线");
         signOut();
         notice.set("与本机核心的连接已断开，请重试");
@@ -215,7 +309,7 @@ function App() {
     if (busy()) return;
     const client = core();
     if (!client || client.isClosed) {
-      notice.set("请先连接本机核心");
+      notice.set(missingCoreMessage);
       return;
     }
     busy.set(true);
@@ -319,14 +413,54 @@ function App() {
     }, "断开远控失败");
   }
 
+  function openPermission(target: HostPermissionTarget) {
+    void run(async (client) => {
+      await client.openPermissionSettings(target);
+    }, "无法打开系统设置，请在系统设置 > 隐私与安全性中手动开启");
+  }
+
+  function toggleLoginSharing() {
+    if (sharing()) {
+      sharing.set(false);
+      return;
+    }
+    if (canShare()) {
+      sharing.set(true);
+      return;
+    }
+    void refreshPermissions(false).then((latest) => {
+      if (latest?.canShareDesktop) {
+        sharing.set(true);
+        notice.set("");
+      }
+    });
+  }
+
   function toggleHost() {
     const enable = !sharing();
     void run(async (client) => {
+      if (enable && !canShare()) {
+        const latest = await queryLatestPermissions(client);
+        applyPermissionSnapshot(latest);
+        if (!latest.canShareDesktop) {
+          const base = missingPermissionsSummary(latest);
+          notice.set(!latest.screenCaptureOk
+            ? base + "；如已在系统设置中开启屏幕录制，请退出并重新打开 Lighthop"
+            : base);
+          return;
+        }
+      }
       changingSharing = true;
       try {
         sharing.set((await client.setHostEnabled(enable)).enabled);
       } catch (error) {
+        const latest = await queryLatestPermissions(client).catch(() => null);
+        if (latest) applyPermissionSnapshot(latest);
         sharing.set((await client.authStatus()).canHost);
+        if (error instanceof IpcRpcError && error.code === -16 && !canShare()) {
+          notice.set(missingPermissionsSummary(hostPermissions()));
+          return;
+        }
         if (account() && error instanceof IpcRpcError && (error.code === -9 || error.code === -18)) {
           syncError.set(!enable && !sharing()
             ? "本机已关闭远控。服务恢复后，请刷新设备列表以同步更改。"
@@ -356,10 +490,11 @@ function App() {
 
   if (endpoint) void connectCore();
   const inSession = () => mobile && metrics().active;
+  const retryCore = endpoint ? connectCore : undefined;
   return (
     <View class="flex-1 bg-background pl-[env(safe-area-inset-left)] pr-[env(safe-area-inset-right)]">
       <If when={!account() && !settings()}>
-        <Login server={server()} saved={saved()} online={!!core()} status={status()} retry={connectCore}
+        <Login server={server()} saved={saved()} online={!!core()} status={status()} retry={retryCore}
           updateServer={(s) => {
             if (s === server()) return;
             editedServer = true;
@@ -370,7 +505,10 @@ function App() {
           save={() => run(async (client) => {
             if (await configure(client) && !notice()) notice.set("已保存服务器地址");
           }, "服务器配置失败")}
-          sharing={sharing()} toggleSharing={canShare() ? () => sharing.set(!sharing()) : undefined}
+          sharing={sharing()} hostPermissions={hostPermissions()}
+          toggleSharing={explicitDesktop && hostPermissions().hostSupported ? toggleLoginSharing : undefined}
+          openPermissionSettings={openPermission}
+          recheckPermissions={() => { void refreshPermissions(false); }}
           insecure={insecure()} httpBlocked={httpBlocked()}
           toggleHttp={() => { insecure.set(!insecure()); notice.set(""); }}
           username={username()} updateUser={username.set} submit={submit}
@@ -382,7 +520,7 @@ function App() {
             <If when={settings()}>
               <Settings back={() => settings.set(false)} username={account()} server={saved()}
                 deviceName={devices()?.find(d => d.isSelf)?.name} rename={renameDevice}
-                status={status()} online={!!core()} retry={connectCore} busy={busy()} notice={notice()}
+                status={status()} online={!!core()} retry={retryCore} busy={busy()} notice={notice()}
                 logout={() => run(async (client) => {
                   await client.authLogout();
                   signOut();
@@ -402,7 +540,10 @@ function App() {
             </If>
             <If when={!alert() && !settings() && !inSession()}>
               <Devices username={account() ?? ""} devices={devices()} busy={busy()} metrics={metrics()}
-                sharing={sharing()} toggleHost={canShare() && explicitDesktop ? toggleHost : undefined}
+                sharing={sharing()} hostPermissions={hostPermissions()}
+                toggleHost={explicitDesktop && hostPermissions().hostSupported ? toggleHost : undefined}
+                openPermissionSettings={openPermission}
+                recheckPermissions={() => { void refreshPermissions(false); }}
                 connecting={connecting()} notice={notice()} syncError={syncError()} refresh={() => run(refresh, "刷新失败")}
                 connect={connect} disconnect={disconnect} openSettings={() => settings.set(true)}
                 profile={cycleProfile} mouse={() => controls({ relativeMouse: !metrics().relativeMouse })}

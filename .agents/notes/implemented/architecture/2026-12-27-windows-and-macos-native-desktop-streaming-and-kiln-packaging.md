@@ -23,6 +23,6 @@ Lighthop 最初仅在 Linux X11 上接入了 `DesktopStream` 编解码与独立�
 
 ## Consequences
 
-- Linux、Windows 与 macOS 三端共享同一套桌面主控/被控授权流程（`canShareDesktop`、`devices.set_host_enabled`、`desktop: true`）与启动器 `--until-stdin-closes` 生命周期契约。
+- 三端共享桌面主控/被控授权（`hostSupported`、`canShareDesktop`、`permissions.status`/`open_settings`、`devices.set_host_enabled`、`desktop: true`）与 `--until-stdin-closes` 契约；Windows 包顶层仅露 `Lighthop.exe`，内部程序收拢至 `runtime/`，误开界面明确指引至主启动器。
 - `release.yml` 与 `merge.yml` 覆盖 `server-relay`（4 平台）、`Lighthop-linux-amd64.tar.gz`、`lighthop-android-arm64.apk`、`Lighthop-windows-amd64.zip` 与经公证的 `Lighthop-macos-arm64.dmg`，PR 隔离签名凭据，合入 `main` 自动打标后统一发布。
 - macOS `.app` 与 `.dmg` 均携带装订后的 Apple 公证票据、Hardened Runtime 与 `14.0` 最低版本一致性校验，脱离开发环境可直接通过 Gatekeeper。

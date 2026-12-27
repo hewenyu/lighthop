@@ -28,6 +28,7 @@ public:
     explicit Value(Array value) : data_(std::move(value)) {}
     explicit Value(Object value) : data_(std::move(value)) {}
 
+    bool is_bool() const { return std::holds_alternative<bool>(data_); }
     bool is_string() const { return std::holds_alternative<std::string>(data_); }
     bool is_number() const { return std::holds_alternative<double>(data_); }
     bool is_object() const { return std::holds_alternative<Object>(data_); }

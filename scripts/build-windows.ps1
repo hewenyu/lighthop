@@ -44,26 +44,48 @@ if (-not $env:NSH_RUNTIME -and (Test-Path (Join-Path $nshRuntimeDir 'windows\nsh
   $env:NSH_RUNTIME = $nshRuntimeDir
 }
 
+$nshStage = Join-Path $out 'nsh-stage'
+if (Test-Path $nshStage) {
+  Remove-Item -Recurse -Force $nshStage
+}
 if (Test-Path $app) {
   Remove-Item -Recurse -Force $app
 }
-New-Item -ItemType Directory -Force -Path $out | Out-Null
+New-Item -ItemType Directory -Force -Path $nshStage, $app | Out-Null
 
-& $nshCmd.Source package --target windows app --out $out
+& $nshCmd.Source package --target windows app --out $nshStage
 if ($LASTEXITCODE -ne 0) { throw "nsh package failed with exit code $LASTEXITCODE" }
 
-$packagedUi = Join-Path $app 'Lighthop.exe'
-$renamedUi = Join-Path $app 'lighthop-ui.exe'
-if (-not (Test-Path $packagedUi)) {
-  throw "Expected packaged NSH UI binary at $packagedUi"
+$stagedApp = Join-Path $nshStage 'Lighthop'
+$stagedUi = Join-Path $stagedApp 'Lighthop.exe'
+if (-not (Test-Path $stagedUi)) {
+  throw "Expected packaged NSH UI binary at $stagedUi"
 }
-Move-Item -Force $packagedUi $renamedUi
+
+$runtimeDir = Join-Path $app 'runtime'
+New-Item -ItemType Directory -Force -Path $runtimeDir | Out-Null
+Get-ChildItem -Path $stagedApp -Force | ForEach-Object {
+  Move-Item -Force $_.FullName (Join-Path $runtimeDir $_.Name)
+}
+Move-Item -Force (Join-Path $runtimeDir 'Lighthop.exe') (Join-Path $runtimeDir 'lighthop-ui.exe')
+Remove-Item -Recurse -Force $nshStage
 
 & cmake --install $buildDir --config Release --component desktop --prefix $app
 if ($LASTEXITCODE -ne 0) { throw "cmake install desktop failed with exit code $LASTEXITCODE" }
 
+$installedDaemon = Join-Path $app 'lighthop_ipc_daemon.exe'
+if (-not (Test-Path $installedDaemon)) {
+  throw "Expected desktop install daemon at $installedDaemon"
+}
+Move-Item -Force $installedDaemon (Join-Path $runtimeDir 'lighthop_ipc_daemon.exe')
+
 & cmake --install $buildDir --config Release --component client_notices --prefix $app
 if ($LASTEXITCODE -ne 0) { throw "cmake install client_notices failed with exit code $LASTEXITCODE" }
+
+$topLevelExes = @(Get-ChildItem -Path $app -Filter '*.exe' -File | ForEach-Object { $_.Name })
+if ($topLevelExes.Count -ne 1 -or $topLevelExes[0] -ne 'Lighthop.exe') {
+  throw "Expected Lighthop.exe as sole top-level executable, found: $($topLevelExes -join ', ')"
+}
 
 $zipPath = Join-Path $out 'Lighthop.zip'
 if (Test-Path $zipPath) {

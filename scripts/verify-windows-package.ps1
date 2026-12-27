@@ -19,10 +19,14 @@ try {
   [System.IO.Compression.ZipFile]::ExtractToDirectory($archivePath, $sandbox)
 
   $appDir = Join-Path $sandbox 'Lighthop'
+  $topExes = @(Get-ChildItem -Path $appDir -Filter '*.exe' -File | ForEach-Object { $_.Name })
+  if ($topExes.Count -ne 1 -or $topExes[0] -ne 'Lighthop.exe') {
+    throw "Expected Lighthop.exe as sole top-level executable, found: $($topExes -join ', ')"
+  }
   $required = @(
     'Lighthop.exe',
-    'lighthop-ui.exe',
-    'lighthop_ipc_daemon.exe',
+    'runtime\lighthop-ui.exe',
+    'runtime\lighthop_ipc_daemon.exe',
     'LICENSE',
     'licenses\libsodium.txt',
     'licenses\opus.txt',
@@ -32,6 +36,31 @@ try {
     $full = Join-Path $appDir $rel
     if (-not (Test-Path $full) -or (Get-Item $full).Length -le 0) {
       throw "Missing or empty package file: $rel"
+    }
+  }
+
+  $standaloneUi = $null
+  $prevEndpoint = $env:LH_ENDPOINT
+  $env:LH_ENDPOINT = $null
+  try {
+    $runtimeDir = Join-Path $appDir 'runtime'
+    $standaloneUi = Start-Process -FilePath (Join-Path $runtimeDir 'lighthop-ui.exe') -WorkingDirectory $runtimeDir -PassThru
+    Start-Sleep -Seconds 2
+    $standaloneUi.Refresh()
+    if ($standaloneUi.HasExited) {
+      throw "Standalone runtime\\lighthop-ui.exe exited unexpectedly with code $($standaloneUi.ExitCode)"
+    }
+  } finally {
+    $env:LH_ENDPOINT = $prevEndpoint
+    if ($standaloneUi -and -not $standaloneUi.HasExited) {
+      if ($standaloneUi.MainWindowHandle -ne [IntPtr]::Zero) {
+        [void]$standaloneUi.CloseMainWindow()
+        [void]$standaloneUi.WaitForExit(3000)
+      }
+      if (-not $standaloneUi.HasExited) {
+        Stop-Process -Id $standaloneUi.Id -Force -ErrorAction SilentlyContinue
+        [void]$standaloneUi.WaitForExit(3000)
+      }
     }
   }
 
@@ -110,7 +139,7 @@ req.on('upgrade', (_res, sock) => {
     if (len === 126) { if (rx.length < 4) return; len = rx.readUInt16BE(2); off = 4; }
     if (rx.length < off + len) return;
     const msg = JSON.parse(rx.subarray(off, off + len).toString('utf8'));
-    if (!msg.result || msg.result.abiVersion !== 1 || msg.result.coreVersion !== '0.1.0') {
+    if (!msg.result || msg.result.abiVersion !== 1 || msg.result.coreVersion !== '0.1.0' || typeof msg.result.hostSupported !== 'boolean') {
       console.error('Unexpected engine.status:', msg);
       process.exit(1);
     }

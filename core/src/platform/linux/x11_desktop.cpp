@@ -188,4 +188,9 @@ private:
 std::unique_ptr<IScreenCapturer> create_platform_screen_capturer() { return std::make_unique<Screen>(); }
 std::unique_ptr<IInputInjector> create_platform_input_injector() { return std::make_unique<Injector>(); }
 
+lh_error_t open_host_permission_settings(std::string_view target) {
+    if (target != "screen_capture" && target != "accessibility") return LH_ERR_INVALID_ARG;
+    return LH_ERR_UNSUPPORTED_ROLE;
+}
+
 }

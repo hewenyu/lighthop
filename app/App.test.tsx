@@ -88,3 +88,136 @@ test("Android only offers the HTTP override for the three local development host
     expect(app.shows("id:allow-insecure-http")).toBe(true);
   }
 });
+
+test("Windows standalone UI without LH_ENDPOINT guides users to Lighthop.exe and hides retry", async () => {
+  const app = await open("./App.tsx", { platform: "windows", width: 960, height: 680 });
+  expect(app.texts()).toContain("核心离线");
+  expect(app.texts()).toContain("请关闭此窗口，打开 Lighthop.exe 启动应用");
+  expect(app.texts()).not.toContain("重试");
+  await app.press("id:open-settings");
+  expect(app.texts()).toContain("核心离线");
+  expect(app.texts()).not.toContain("重试");
+  await app.press("id:close-settings");
+  await app.clear("id:server-address");
+  await app.type("id:server-address", "https://studio.example.com");
+  await app.press("id:save-server");
+  expect(app.texts()).toContain("请关闭此窗口，打开 Lighthop.exe 启动应用");
+});
+
+test("macOS host permission guide covers all 3 missing permission combinations and 3 device host states", async () => {
+  const cases = [
+    {
+      screenCaptureOk: false,
+      accessibilityOk: true,
+      summary: "缺少「屏幕与系统音频录制」权限，暂无法被远控",
+      screenBtn: true,
+      axBtn: false,
+      restartHint: true,
+    },
+    {
+      screenCaptureOk: true,
+      accessibilityOk: false,
+      summary: "缺少「辅助功能」权限，暂无法被远控",
+      screenBtn: false,
+      axBtn: true,
+      restartHint: false,
+    },
+    {
+      screenCaptureOk: false,
+      accessibilityOk: false,
+      summary: "缺少「屏幕与系统音频录制」和「辅助功能」权限，暂无法被远控",
+      screenBtn: true,
+      axBtn: true,
+      restartHint: true,
+    },
+  ];
+
+  for (const c of cases) {
+    const loginApp = await open("./e2e/host-permissions.fixture.tsx", {
+      platform: "macos",
+      width: 1000,
+      height: 760,
+      host: {
+        params: {
+          screen: "login",
+          hostSupported: true,
+          screenCaptureOk: c.screenCaptureOk,
+          accessibilityOk: c.accessibilityOk,
+        },
+      },
+    });
+    expect(loginApp.shows("id:allow-host")).toBe(true);
+    expect(loginApp.shows("id:host-permission-guide")).toBe(true);
+    expect(loginApp.texts()).toContain(c.summary);
+    expect(loginApp.shows("id:open-screen-capture-settings")).toBe(c.screenBtn);
+    expect(loginApp.shows("id:open-accessibility-settings")).toBe(c.axBtn);
+    expect(loginApp.texts().some((t) => t.includes("退出并重新打开 Lighthop"))).toBe(c.restartHint);
+    if (c.screenBtn) {
+      await loginApp.press("id:open-screen-capture-settings");
+      expect(loginApp.texts()).toContain("opened:screen_capture");
+    }
+    if (c.axBtn) {
+      await loginApp.press("id:open-accessibility-settings");
+      expect(loginApp.texts()).toContain("opened:accessibility");
+    }
+    await loginApp.press("id:recheck-permissions");
+    expect(loginApp.texts()).toContain("rechecks:1");
+
+    const devicesApp = await open("./e2e/host-permissions.fixture.tsx", {
+      platform: "macos",
+      width: 1000,
+      height: 760,
+      host: {
+        params: {
+          screen: "devices",
+          hostSupported: true,
+          screenCaptureOk: c.screenCaptureOk,
+          accessibilityOk: c.accessibilityOk,
+        },
+      },
+    });
+    expect(devicesApp.shows("id:toggle-host")).toBe(true);
+    expect(devicesApp.texts()).toContain("未开启远控 · 缺少系统权限");
+    expect(devicesApp.texts()).not.toContain("仅作为主控端");
+    expect(devicesApp.texts()).toContain(c.summary);
+  }
+
+  const readyApp = await open("./e2e/host-permissions.fixture.tsx", {
+    platform: "macos",
+    width: 1000,
+    height: 760,
+    host: {
+      params: {
+        screen: "devices",
+        hostSupported: true,
+        screenCaptureOk: true,
+        accessibilityOk: true,
+      },
+    },
+  });
+  expect(readyApp.shows("id:toggle-host")).toBe(true);
+  expect(readyApp.shows("id:host-permission-guide")).toBe(false);
+  expect(readyApp.texts()).toContain("已关闭远控");
+  expect(readyApp.texts()).not.toContain("仅作为主控端");
+  await readyApp.press("id:toggle-host");
+  expect(readyApp.texts()).toContain("已开启远控");
+  await readyApp.press("id:toggle-host");
+  expect(readyApp.texts()).toContain("已关闭远控");
+
+  const ctrlOnlyApp = await open("./e2e/host-permissions.fixture.tsx", {
+    platform: "linux",
+    width: 1000,
+    height: 760,
+    host: {
+      params: {
+        screen: "devices",
+        hostSupported: false,
+        screenCaptureOk: false,
+        accessibilityOk: false,
+      },
+    },
+  });
+  expect(ctrlOnlyApp.shows("id:toggle-host")).toBe(false);
+  expect(ctrlOnlyApp.shows("id:host-permission-guide")).toBe(false);
+  expect(ctrlOnlyApp.texts()).toContain("仅作为主控端");
+});

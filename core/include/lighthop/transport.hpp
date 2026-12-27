@@ -47,7 +47,8 @@ struct RelayBindConfig {
 
 struct TransportConfig {
     e2ee::Role role = e2ee::Role::Controller;
-    std::chrono::milliseconds direct_first_window{200};
+    bool allow_p2p = true;
+    std::chrono::milliseconds direct_first_window{300};
     std::chrono::milliseconds grace_window{2000};
     std::chrono::milliseconds ping_interval{250};
     std::chrono::milliseconds path_timeout{1000};
@@ -119,6 +120,7 @@ public:
     lh_error_t open_udp(std::uint16_t port = 0);
     std::uint16_t local_udp_port() const noexcept { return udp_.local_port(); }
     void set_p2p_peer(std::string ip, std::uint16_t port);
+    void add_p2p_candidates(std::vector<stun::Endpoint> peers);
     void clear_p2p_peer();
 
     lh_error_t prewarm_udp_relay(int timeout_ms = 800);
@@ -164,10 +166,12 @@ private:
         PathKind path = PathKind::None;
         std::array<std::uint8_t, 8> nonce{};
         std::uint64_t sent_ts_us = 0;
-        std::string source_ip;
-        std::uint16_t source_port = 0;
+        stun::Endpoint peer;
     };
 
+    bool send_direct(const stun::Endpoint& peer, std::span<const std::uint8_t> frame);
+    lh_error_t challenge_peer(PathKind kind, const stun::Endpoint& peer);
+    void record_validated_p2p_endpoint_locked(const std::string& ip, std::uint16_t port);
     void handle_incoming_frame(
         std::span<const std::uint8_t> raw,
         PathKind from_kind,
@@ -186,8 +190,10 @@ private:
     UdpSocket udp_;
 
     mutable std::mutex mu_;
-    std::string p2p_candidate_ip_;
-    std::uint16_t p2p_candidate_port_ = 0;
+    std::vector<stun::Endpoint> p2p_candidates_;
+    std::size_t local_count_ = 0;
+    std::size_t next_candidate_ = 0;
+    std::chrono::steady_clock::time_point next_direct_probe_{};
     std::string p2p_active_ip_;
     std::uint16_t p2p_active_port_ = 0;
     std::string relay_resolved_ip_;
@@ -205,7 +211,8 @@ private:
     std::future<RelayTicket> ticket_renewal_;
     std::future<lh_error_t> wss_rebind_;
 
-    PendingChallenge pending_challenge_{};
+    std::vector<PendingChallenge> direct_challenges_;
+    PendingChallenge relay_challenge_{};
     std::uint64_t rtt_us_ = 0;
     std::uint64_t tx_p2p_ = 0;
     std::uint64_t tx_udp_relay_ = 0;

@@ -149,6 +149,8 @@ function attachStderrCapture(proc) {
 
 function createUdpRelayProxy(targetPort) {
   const sock = createSocket('udp4')
+  const unreachableMapping = createSocket('udp4')
+  const mappedClients = new Set()
   const captured = []
   let drop = false
   const clients = new Map()
@@ -156,8 +158,13 @@ function createUdpRelayProxy(targetPort) {
   return {
     captured,
     clientPorts,
+    mappedClients,
     setDrop(v) { drop = v },
     async start() {
+      const local = Object.values(networkInterfaces()).flat().find(addr => addr.family === 'IPv4' && !addr.internal)
+      unreachableMapping.bind(0, local?.address ?? '127.0.0.1')
+      await once(unreachableMapping, 'listening')
+      const mappedIp = Buffer.from((local?.address ?? '192.0.2.1').split('.').map(Number))
       await new Promise((res) => sock.bind(0, '127.0.0.1', res))
       sock.on('message', (msg, rinfo) => {
         clientPorts.add(rinfo.port)
@@ -169,6 +176,12 @@ function createUdpRelayProxy(targetPort) {
           upstream = createSocket('udp4')
           upstream.on('message', (reply) => {
             if (drop) return
+            if (reply.length === 32 && reply.readUInt16BE(0) === 0x0101 && reply.readUInt32BE(4) === 0x2112a442
+                && reply.readUInt16BE(20) === 0x0020 && reply[25] === 1) {
+              reply.writeUInt16BE(unreachableMapping.address().port ^ reply.readUInt16BE(4), 26)
+              for (let i = 0; i < 4; i++) reply[28 + i] = mappedIp[i] ^ reply[4 + i]
+              mappedClients.add(key)
+            }
             captured.push(Buffer.from(reply))
             sock.send(reply, rinfo.port, rinfo.address)
           })
@@ -184,6 +197,7 @@ function createUdpRelayProxy(targetPort) {
         try { u.close() } catch { /* ignore */ }
       }
       clients.clear()
+      try { unreachableMapping.close() } catch { /* ignore */ }
       try { sock.close() } catch { /* ignore */ }
     },
   }
@@ -659,6 +673,9 @@ async function runDriverSuite(driver, pgBins, daemonPath, serverBin, relayBin, p
     }
 
     const p2pMetrics = await ctrl.request('devices.connect', { targetDeviceId: hostAuth.deviceId, profile: 'office' })
+    if (relayProxy.mappedClients.size !== 2) {
+      throw new Error(`[${driver}] expected unreachable STUN mappings for both peers`)
+    }
     if (p2pMetrics.path !== 'P2P 直连') {
       throw new Error(`[${driver}] expected P2P 直连, got ${p2pMetrics.path}`)
     }
@@ -672,6 +689,25 @@ async function runDriverSuite(driver, pgBins, daemonPath, serverBin, relayBin, p
     }
     await ctrl.request('session.disconnect')
     if (verifyDesktop) checkViewerClosed()
+
+    await ctrl.request('relays.set_policy', { policy: 'p2p_only' })
+    let p2pOnlyRejected = false
+    try {
+      await ctrl.request('devices.connect', {
+        targetDeviceId: hostAuth.deviceId,
+        profile: 'office',
+        disableP2p: true,
+      })
+    } catch {
+      p2pOnlyRejected = true
+    }
+    if (!p2pOnlyRejected) {
+      throw new Error(`[${driver}] p2p_only must not fall back to relay when P2P is disabled`)
+    }
+    await ctrl.request('relays.set_policy', { policy: 'public_fallback' })
+    if ((await ctrl.request('relays.get_policy')).policy !== 'public_fallback') {
+      throw new Error(`[${driver}] failed to restore public_fallback policy`)
+    }
 
     relayProxy.captured.length = 0
     const udpMetrics = await ctrl.request('devices.connect', {

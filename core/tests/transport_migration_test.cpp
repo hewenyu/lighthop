@@ -19,6 +19,9 @@
 #include <vector>
 
 #ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -236,6 +239,58 @@ private:
     std::uint16_t last_client_port_ = 0;
     mutable std::mutex cap_mu_;
     std::vector<std::vector<std::uint8_t>> captured_;
+    std::thread th_;
+};
+
+class StatefulFirewallUdpProxy {
+public:
+    explicit StatefulFirewallUdpProxy(std::uint16_t protected_port)
+        : protected_port_(protected_port) {}
+
+    ~StatefulFirewallUdpProxy() { stop(); }
+
+    bool start() {
+        if (sock_.bind_any(0) != LH_OK) return false;
+        running_.store(true);
+        th_ = std::thread([this]() { run(); });
+        return true;
+    }
+
+    std::uint16_t port() const noexcept { return sock_.local_port(); }
+    bool pinhole_opened() const noexcept { return opened_.load(); }
+
+    void stop() {
+        running_.store(false);
+        if (th_.joinable()) th_.join();
+        sock_.close();
+    }
+
+private:
+    void run() {
+        std::uint8_t buf[2048];
+        while (running_.load()) {
+            std::string sip;
+            std::uint16_t sport = 0;
+            const int n = sock_.recv_from(buf, sizeof(buf), sip, sport, 20);
+            if (n <= 0) continue;
+            const std::span<const std::uint8_t> pkt(buf, static_cast<std::size_t>(n));
+            if (sport == protected_port_) {
+                opened_.store(true);
+                const std::uint16_t peer = peer_port_.load();
+                if (peer > 0u) (void)sock_.send_to("127.0.0.1", peer, pkt);
+            } else {
+                peer_port_.store(sport);
+                if (!opened_.load()) continue;
+                (void)sock_.send_to("127.0.0.1", protected_port_, pkt);
+            }
+        }
+    }
+
+    std::uint16_t protected_port_;
+    transport::UdpSocket sock_;
+    std::atomic<bool> running_{false};
+    std::atomic<bool> opened_{false};
+    std::atomic<std::uint16_t> peer_port_{0};
     std::thread th_;
 };
 
@@ -685,6 +740,204 @@ int main() {
             }, 30);
         }
         CHECK(got_wss);
+    }
+
+    {
+        std::vector<stun::Endpoint> ranked = {
+            {"198.51.100.20", 40001u, false},
+            {"127.0.0.1", 40002u, false},
+            {"169.254.10.20", 40003u, false},
+            {"10.240.99.5", 40004u, false},
+            {"198.51.100.20", 40001u, false},
+        };
+        const auto locals = stun::enumerate_local_candidates(40005u);
+        std::string lan_ip;
+        for (const auto& ep : locals) {
+            if (ep.ip.rfind("127.", 0) != 0 && ep.ip.rfind("169.254.", 0) != 0) {
+                lan_ip = ep.ip;
+                ranked.push_back(ep);
+                break;
+            }
+        }
+        const std::size_t local_count = stun::prioritize_local_candidates(ranked);
+        const std::size_t expected_locals = lan_ip.empty() ? 1u : 2u;
+        CHECK(local_count == expected_locals);
+        CHECK(ranked.size() == expected_locals + 3u);
+        if (!lan_ip.empty()) CHECK(ranked[0].ip == lan_ip);
+        CHECK(ranked[expected_locals - 1u].ip == "10.240.99.5");
+        CHECK(ranked[expected_locals].ip == "198.51.100.20");
+        CHECK(ranked[expected_locals + 1u].ip == "169.254.10.20");
+        CHECK(ranked[expected_locals + 2u].ip == "127.0.0.1");
+    }
+
+    {
+        using namespace std::chrono_literals;
+        const auto sid = rand_session_id();
+        e2ee::SessionContext sctx{sid, ctrl_client.current_user_id(), "ctrl-dev", "host-dev", server_url};
+        e2ee::HostSessionAuthorizer auth;
+        auth.preauthorize(sctx, ctrl_id.pk);
+
+        const std::string wss_url = "ws://127.0.0.1:" + std::to_string(relay_http_port) + "/relay/v1/ws";
+        net::TlsOptions wtls{};
+        wtls.allow_insecure_http = true;
+        transport::TransportConfig ccfg{};
+        ccfg.role = e2ee::Role::Controller;
+        ccfg.direct_first_window = 350ms;
+        ccfg.ping_interval = 100ms;
+        ccfg.path_timeout = 350ms;
+        ccfg.relay = {true, false, "127.0.0.1", relay_udp_port, wss_url, wtls, {}, {}};
+        transport::TransportConfig hcfg = ccfg;
+        hcfg.role = e2ee::Role::Host;
+
+        transport::TransportSession ctrl_t(ccfg, std::make_unique<e2ee::E2eeSession>(e2ee::Role::Controller, sctx, ctrl_id));
+        transport::TransportSession host_t(hcfg, std::make_unique<e2ee::E2eeSession>(e2ee::Role::Host, sctx, host_id));
+        CHECK(ctrl_t.open_udp() == LH_OK && host_t.open_udp() == LH_OK);
+        CHECK(ctrl_t.prewarm_udp_relay() == LH_OK && host_t.prewarm_udp_relay() == LH_OK);
+
+        transport::UdpSocket dead_hole;
+        CHECK(dead_hole.bind_any(0) == LH_OK);
+        StatefulFirewallUdpProxy fw(host_t.local_udp_port());
+        CHECK(fw.start());
+        ctrl_t.add_p2p_candidates({{"198.51.100.1", dead_hole.local_port(), false}, {"127.0.0.1", fw.port(), false}});
+        host_t.add_p2p_candidates({{"198.51.100.2", dead_hole.local_port(), false}, {"127.0.0.1", fw.port(), false}});
+
+        const auto before_health = relay_forwarded_business_bytes(relay_http_port);
+        lh_error_t h_rc = LH_ERR_INTERNAL;
+        std::thread ht([&]() { h_rc = host_t.perform_handshake_host(auth, 3000); });
+        crypto::TofuResult tofu{};
+        const lh_error_t c_rc = ctrl_t.perform_handshake_controller(ctrl_ks, tofu, 3000);
+        ht.join();
+        CHECK(c_rc == LH_OK && h_rc == LH_OK);
+        CHECK(fw.pinhole_opened());
+        CHECK(ctrl_t.active_path() == transport::PathKind::P2P);
+        CHECK(host_t.active_path() == transport::PathKind::P2P);
+        CHECK(ctrl_t.stats().ignored_unvalidated_spoofs == 0u);
+        CHECK(relay_forwarded_business_bytes(relay_http_port).find("\"forwarded_business_bytes\":") != std::string::npos);
+        const auto pos1 = before_health.find("\"forwarded_business_bytes\":");
+        const auto after_health = relay_forwarded_business_bytes(relay_http_port);
+        const auto pos2 = after_health.find("\"forwarded_business_bytes\":");
+        CHECK(pos1 != std::string::npos && pos2 != std::string::npos);
+        CHECK(std::stoull(after_health.substr(pos2 + 27u)) == std::stoull(before_health.substr(pos1 + 27u)));
+    }
+
+    {
+        using namespace std::chrono_literals;
+        using Clock = std::chrono::steady_clock;
+        FaultUdpProxy ctrl_udp_relay_proxy(relay_udp_port, false);
+        FaultUdpProxy host_udp_relay_proxy(relay_udp_port, false);
+        CHECK(ctrl_udp_relay_proxy.start() && host_udp_relay_proxy.start());
+
+        const auto sid = rand_session_id();
+        e2ee::SessionContext sctx{sid, ctrl_client.current_user_id(), "ctrl-dev", "host-dev", server_url};
+        e2ee::HostSessionAuthorizer auth;
+        auth.preauthorize(sctx, ctrl_id.pk);
+
+        const std::string wss_url = "ws://127.0.0.1:" + std::to_string(relay_http_port) + "/relay/v1/ws";
+        net::TlsOptions wtls{};
+        wtls.allow_insecure_http = true;
+        transport::TransportConfig ccfg{};
+        ccfg.role = e2ee::Role::Controller;
+        ccfg.direct_first_window = 150ms;
+        ccfg.ping_interval = 100ms;
+        ccfg.path_timeout = 350ms;
+        ccfg.relay = {true, false, "127.0.0.1", ctrl_udp_relay_proxy.port(), wss_url, wtls, {}, {}};
+        transport::TransportConfig hcfg = ccfg;
+        hcfg.role = e2ee::Role::Host;
+        hcfg.relay.udp_port = host_udp_relay_proxy.port();
+
+        transport::TransportSession ctrl_t(ccfg, std::make_unique<e2ee::E2eeSession>(e2ee::Role::Controller, sctx, ctrl_id));
+        transport::TransportSession host_t(hcfg, std::make_unique<e2ee::E2eeSession>(e2ee::Role::Host, sctx, host_id));
+        CHECK(ctrl_t.open_udp() == LH_OK && host_t.open_udp() == LH_OK);
+        CHECK(ctrl_t.prewarm_udp_relay() == LH_OK && host_t.prewarm_udp_relay() == LH_OK);
+
+        transport::UdpSocket dead_hole;
+        CHECK(dead_hole.bind_any(0) == LH_OK);
+        FaultUdpProxy direct_proxy(host_t.local_udp_port(), false);
+        direct_proxy.set_drop(true);
+        CHECK(direct_proxy.start());
+        ctrl_t.add_p2p_candidates({{"198.51.100.3", dead_hole.local_port(), false}, {"127.0.0.1", direct_proxy.port(), false}});
+        host_t.add_p2p_candidates({{"198.51.100.4", dead_hole.local_port(), false}, {"127.0.0.1", direct_proxy.port(), false}});
+
+        lh_error_t h_rc = LH_ERR_INTERNAL;
+        std::thread ht([&]() { h_rc = host_t.perform_handshake_host(auth, 3000); });
+        crypto::TofuResult tofu{};
+        const lh_error_t c_rc = ctrl_t.perform_handshake_controller(ctrl_ks, tofu, 3000);
+        ht.join();
+        CHECK(c_rc == LH_OK && h_rc == LH_OK);
+        CHECK(ctrl_t.active_path() == transport::PathKind::UdpRelay);
+
+        direct_proxy.set_drop(false);
+        const auto p2p_recover_deadline = Clock::now() + 5s;
+        while ((ctrl_t.active_path() != transport::PathKind::P2P || host_t.active_path() != transport::PathKind::P2P)
+               && Clock::now() < p2p_recover_deadline) {
+            ctrl_t.poll_once(nullptr, 15);
+            host_t.poll_once(nullptr, 15);
+        }
+        CHECK(ctrl_t.active_path() == transport::PathKind::P2P && host_t.active_path() == transport::PathKind::P2P);
+
+        direct_proxy.set_drop(true);
+        const auto udp_failover_deadline = Clock::now() + 5s;
+        while ((ctrl_t.active_path() != transport::PathKind::UdpRelay || host_t.active_path() != transport::PathKind::UdpRelay)
+               && Clock::now() < udp_failover_deadline) {
+            ctrl_t.poll_once(nullptr, 15);
+            host_t.poll_once(nullptr, 15);
+        }
+        CHECK(ctrl_t.active_path() == transport::PathKind::UdpRelay && host_t.active_path() == transport::PathKind::UdpRelay);
+
+        ctrl_udp_relay_proxy.set_drop(true);
+        host_udp_relay_proxy.set_drop(true);
+        const auto wss_failover_deadline = Clock::now() + 6s;
+        while ((ctrl_t.active_path() != transport::PathKind::WssRelay || host_t.active_path() != transport::PathKind::WssRelay)
+               && Clock::now() < wss_failover_deadline) {
+            ctrl_t.poll_once(nullptr, 15);
+            host_t.poll_once(nullptr, 15);
+        }
+        CHECK(ctrl_t.active_path() == transport::PathKind::WssRelay && host_t.active_path() == transport::PathKind::WssRelay);
+        CHECK(ctrl_t.send_app_data(e2ee::kInnerAppData, bytes_of("mid-wss-ok")) == LH_OK);
+        bool got_mid_wss = false;
+        const auto wss_rx_deadline = Clock::now() + 2s;
+        while (!got_mid_wss && Clock::now() < wss_rx_deadline) {
+            host_t.poll_once([&](const e2ee::DecryptedFrame& f, transport::PathKind pk) {
+                if (pk == transport::PathKind::WssRelay && f.payload == bytes_of("mid-wss-ok")) got_mid_wss = true;
+            }, 15);
+            ctrl_t.poll_once(nullptr, 10);
+        }
+        CHECK(got_mid_wss);
+
+        direct_proxy.set_drop(false);
+        const auto back_to_p2p_deadline = Clock::now() + 6s;
+        while ((ctrl_t.active_path() != transport::PathKind::P2P || host_t.active_path() != transport::PathKind::P2P)
+               && Clock::now() < back_to_p2p_deadline) {
+            ctrl_t.poll_once(nullptr, 15);
+            host_t.poll_once(nullptr, 15);
+        }
+        CHECK(ctrl_t.active_path() == transport::PathKind::P2P && host_t.active_path() == transport::PathKind::P2P);
+    }
+
+    {
+        using namespace std::chrono_literals;
+        const auto sid = rand_session_id();
+        e2ee::SessionContext sctx{sid, ctrl_client.current_user_id(), "ctrl-dev", "host-dev", server_url};
+        e2ee::HostSessionAuthorizer auth;
+        auth.preauthorize(sctx, ctrl_id.pk);
+        transport::TransportConfig ccfg{};
+        ccfg.role = e2ee::Role::Controller;
+        ccfg.direct_first_window = 150ms;
+        ccfg.relay.enabled = false;
+        transport::TransportConfig hcfg = ccfg;
+        hcfg.role = e2ee::Role::Host;
+        transport::TransportSession ctrl_t(ccfg, std::make_unique<e2ee::E2eeSession>(e2ee::Role::Controller, sctx, ctrl_id));
+        transport::TransportSession host_t(hcfg, std::make_unique<e2ee::E2eeSession>(e2ee::Role::Host, sctx, host_id));
+        CHECK(ctrl_t.open_udp() == LH_OK && host_t.open_udp() == LH_OK);
+        transport::UdpSocket dead_hole;
+        CHECK(dead_hole.bind_any(0) == LH_OK);
+        ctrl_t.set_p2p_peer("127.0.0.1", dead_hole.local_port());
+        lh_error_t h_rc = LH_ERR_INTERNAL;
+        std::thread ht([&]() { h_rc = host_t.perform_handshake_host(auth, 300); });
+        crypto::TofuResult tofu{};
+        const lh_error_t c_rc = ctrl_t.perform_handshake_controller(ctrl_ks, tofu, 300);
+        ht.join();
+        CHECK(c_rc == LH_ERR_TIMEOUT && h_rc == LH_ERR_TIMEOUT);
     }
 
     ctrl_client.stop_presence_ws();

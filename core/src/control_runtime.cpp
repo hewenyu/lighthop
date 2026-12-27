@@ -89,27 +89,26 @@ void send_session_bye(control::ControlClient& client, std::string_view session_i
     (void)client.send_signal_json(bye);
 }
 
-struct NetCandidate {
-    std::string ip;
-    std::uint16_t port = 0;
-};
-
 bool is_loopback_ip(std::string_view ip) noexcept {
     return ip == "127.0.0.1" || ip == "::1" || ip.rfind("127.", 0) == 0;
 }
 
-std::vector<NetCandidate> gather_p2p_candidates(
+bool is_link_local_ip(std::string_view ip) noexcept {
+    return ip.rfind("169.254.", 0) == 0;
+}
+
+std::vector<stun::Endpoint> gather_p2p_candidates(
     transport::TransportSession& session,
     bool relay_udp_configured,
     bool disable_p2p,
     std::uint16_t override_port
 ) {
-    std::vector<NetCandidate> out;
+    std::vector<stun::Endpoint> out;
     if (disable_p2p) return out;
     const std::uint16_t effective_port = (override_port > 0u) ? override_port : session.local_udp_port();
     if (effective_port == 0u) return out;
     if (override_port > 0u) {
-        out.push_back({"127.0.0.1", override_port});
+        out.push_back({"127.0.0.1", override_port, false});
         return out;
     }
 
@@ -117,31 +116,29 @@ std::vector<NetCandidate> gather_p2p_candidates(
     auto push_unique = [&](const std::string& ip, std::uint16_t port) {
         if (ip.empty() || port == 0u) return;
         if (seen.emplace(ip, port).second) {
-            out.push_back({ip, port});
+            out.push_back({ip, port, false});
         }
     };
 
-    std::vector<NetCandidate> non_loopback;
+    const auto locals = stun::enumerate_local_candidates(effective_port);
+    for (const auto& ep : locals) {
+        if (!ep.ip.empty() && ep.port > 0u && !is_loopback_ip(ep.ip) && !is_link_local_ip(ep.ip)) {
+            push_unique(ep.ip, ep.port);
+        }
+    }
     if (relay_udp_configured) {
         stun::Endpoint mapped{};
         if (session.discover_stun_endpoint(mapped, 250) == LH_OK && !mapped.ip.empty() && mapped.port > 0u) {
-            if (!is_loopback_ip(mapped.ip)) non_loopback.push_back({mapped.ip, mapped.port});
+            if (!is_loopback_ip(mapped.ip) && !is_link_local_ip(mapped.ip)) {
+                push_unique(mapped.ip, mapped.port);
+            }
         }
     }
-    const auto locals = stun::enumerate_local_candidates(effective_port);
-    for (const auto& ep : locals) {
-        if (!ep.ip.empty() && ep.port > 0u && !is_loopback_ip(ep.ip)) {
-            non_loopback.push_back({ep.ip, ep.port});
-        }
-    }
-    for (const auto& c : non_loopback) {
-        push_unique(c.ip, c.port);
-    }
-    push_unique("127.0.0.1", effective_port);
+    if (out.empty()) push_unique("127.0.0.1", effective_port);
     return out;
 }
 
-std::string candidates_to_json_array(const std::vector<NetCandidate>& cands) {
+std::string candidates_to_json_array(const std::vector<stun::Endpoint>& cands) {
     std::string arr = "[";
     for (std::size_t i = 0; i < cands.size(); ++i) {
         if (i > 0u) arr.push_back(',');
@@ -152,12 +149,13 @@ std::string candidates_to_json_array(const std::vector<NetCandidate>& cands) {
     return arr;
 }
 
-bool pick_peer_candidate(const ipc_json::Value& doc, std::string& out_ip, std::uint16_t& out_port) {
-    out_ip = extract_str(&doc, "udp_ip");
+std::vector<stun::Endpoint> peer_candidates(const ipc_json::Value& doc) {
+    std::vector<stun::Endpoint> peers;
+    auto out_ip = extract_str(&doc, "udp_ip");
     if (out_ip.empty()) out_ip = extract_str(&doc, "ip");
-    out_port = extract_u16(&doc, "udp_port");
+    auto out_port = extract_u16(&doc, "udp_port");
     if (out_port == 0u) out_port = extract_u16(&doc, "port");
-    if (!out_ip.empty() && out_port > 0u) return true;
+    if (!out_ip.empty() && out_port > 0u) peers.push_back({out_ip, out_port, false});
 
     const auto* arr = doc.find("candidates");
     if (arr != nullptr && arr->is_array()) {
@@ -165,14 +163,10 @@ bool pick_peer_candidate(const ipc_json::Value& doc, std::string& out_ip, std::u
             if (!item.is_object()) continue;
             const std::string ip = extract_str(&item, "ip");
             const std::uint16_t port = extract_u16(&item, "port");
-            if (!ip.empty() && port > 0u) {
-                out_ip = ip;
-                out_port = port;
-                return true;
-            }
+            if (!ip.empty() && port > 0u) peers.push_back({ip, port, false});
         }
     }
-    return false;
+    return peers;
 }
 
 }
@@ -612,9 +606,8 @@ void ControlRuntime::handle_signal_event(const control::SignalEvent& ev) {
     if (ev.type == "signal.candidate") {
         const auto doc = ipc_json::parse(ev.payload);
         if (!doc.has_value() || !doc->is_object()) return;
-        std::string cand_ip;
-        std::uint16_t cand_port = 0;
-        if (!pick_peer_candidate(*doc, cand_ip, cand_port)) return;
+        auto peers = peer_candidates(*doc);
+        if (peers.empty()) return;
         std::shared_ptr<transport::TransportSession> t;
         {
             std::lock_guard<std::mutex> lock(session_mu_);
@@ -623,7 +616,7 @@ void ControlRuntime::handle_signal_event(const control::SignalEvent& ev) {
             }
         }
         if (t && t->active_path() != transport::PathKind::P2P) {
-            t->set_p2p_peer(cand_ip, cand_port);
+            t->add_p2p_candidates(std::move(peers));
             (void)t->send_path_challenge(transport::PathKind::P2P);
         }
         return;
@@ -711,9 +704,7 @@ void ControlRuntime::handle_incoming_offer(const control::SignalEvent& ev) {
 
     const auto offer_doc = ipc_json::parse(ev.payload);
     if (!offer_doc.has_value() || !offer_doc->is_object()) return;
-    std::string ctrl_ip;
-    std::uint16_t ctrl_port = 0;
-    (void)pick_peer_candidate(*offer_doc, ctrl_ip, ctrl_port);
+    const auto ctrl_cands = peer_candidates(*offer_doc);
     const std::string profile = extract_str(&(*offer_doc), "profile");
     const std::string relay_udp_addr = extract_str(&(*offer_doc), "relay_udp_addr");
     const std::string relay_wss_url = extract_str(&(*offer_doc), "relay_wss_url");
@@ -760,8 +751,8 @@ void ControlRuntime::handle_incoming_offer(const control::SignalEvent& ev) {
     if (tcfg.relay.enabled && !udp_relay_ok && !tcfg.relay.wss_url.empty()) {
         (void)host_t->prewarm_wss_relay();
     }
-    if (!ctrl_ip.empty() && ctrl_port > 0u) {
-        host_t->set_p2p_peer(ctrl_ip, ctrl_port);
+    if (!ctrl_cands.empty()) {
+        host_t->add_p2p_candidates(ctrl_cands);
     }
 
     const auto cands = gather_p2p_candidates(*host_t, relay_udp_cfg, false, 0u);
@@ -1081,7 +1072,8 @@ lh_error_t ControlRuntime::connect_device(
 
     transport::TransportConfig tcfg{};
     tcfg.role = e2ee::Role::Controller;
-    tcfg.direct_first_window = std::chrono::milliseconds(200);
+    tcfg.allow_p2p = !disable_p2p;
+    tcfg.direct_first_window = std::chrono::milliseconds(350);
     tcfg.ping_interval = std::chrono::milliseconds(100);
     tcfg.path_timeout = std::chrono::milliseconds(400);
 
@@ -1194,14 +1186,12 @@ lh_error_t ControlRuntime::connect_device(
         const auto* tap = ans_doc->find("key_tap");
         peer_key_tap = tap && tap->is_bool() && tap->as_bool();
         if (!disable_p2p) {
-            std::string hip;
-            std::uint16_t hport = 0;
-            if (pick_peer_candidate(*ans_doc, hip, hport)) {
-                const std::uint16_t target_port = (p2p_override_port > 0u) ? p2p_override_port : hport;
-                if (!hip.empty() && target_port > 0u) {
-                    ctrl_t->set_p2p_peer(hip, target_port);
-                }
+            auto peers = peer_candidates(*ans_doc);
+            if (p2p_override_port > 0u && !peers.empty()) {
+                peers.resize(1);
+                peers.front().port = p2p_override_port;
             }
+            ctrl_t->add_p2p_candidates(std::move(peers));
         }
     }
 

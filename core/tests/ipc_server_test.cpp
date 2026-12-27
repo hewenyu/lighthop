@@ -322,6 +322,27 @@ void test_ipc_positive_and_security_matrix() {
         const auto status_json = json_lite::parse(status_frame.payload);
         CHECK(static_cast<int>(status_json.at("result").at("abiVersion").as_number()) == 1);
         CHECK(static_cast<int>(status_json.at("result").at("activeSessions").as_number()) == 0);
+        CHECK(status_json.at("result").at("hostSupported").is_bool());
+        CHECK(status_json.at("result").at("canShareDesktop").is_bool());
+        CHECK(status_json.at("result").at("screenCaptureOk").is_bool());
+        CHECK(status_json.at("result").at("accessibilityOk").is_bool());
+        CHECK(status_json.at("result").at("screenCaptureRestartRequired").is_bool());
+
+        CHECK(send_all(ws, make_client_ws_frame(0x1u, R"({"v":1,"id":101,"method":"permissions.status"})")));
+        const auto perm_frame = read_server_ws_frame(ws, carry);
+        CHECK(perm_frame.ok && perm_frame.opcode == 0x1u);
+        const auto perm_json = json_lite::parse(perm_frame.payload);
+        CHECK(perm_json.at("result").at("hostSupported").is_bool());
+        CHECK(perm_json.at("result").at("canShareDesktop").is_bool());
+        CHECK(perm_json.at("result").at("screenCaptureOk").is_bool());
+        CHECK(perm_json.at("result").at("accessibilityOk").is_bool());
+        CHECK(perm_json.at("result").at("screenCaptureRestartRequired").is_bool());
+
+        CHECK(send_all(ws, make_client_ws_frame(0x1u, R"({"v":1,"id":102,"method":"permissions.open_settings","params":{"target":"invalid"}})")));
+        const auto open_err_frame = read_server_ws_frame(ws, carry);
+        CHECK(open_err_frame.ok && open_err_frame.opcode == 0x1u);
+        const auto open_err_json = json_lite::parse(open_err_frame.payload);
+        CHECK(open_err_json.find("error") != nullptr);
 
         CHECK(send_all(ws, make_client_ws_frame(0x1u, R"({"v":1,"id":2,"method":"session.create"})")));
         const auto create_frame = read_server_ws_frame(ws, carry);

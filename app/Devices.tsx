@@ -1,6 +1,13 @@
 import { Image, platform, Scroll, signal, Text, View, windowSize, type JSX } from "nsh";
 import { Action, Icon, IconButton, Notice, Panel, Status, Wordmark } from "./Design";
-import type { DeviceEntry, SessionMetricsSnapshot, TofuMismatchEvent } from "./SessionBridge";
+import { HostPermissionGuide } from "./HostPermissionGuide";
+import type {
+  DeviceEntry,
+  HostPermissionStatus,
+  HostPermissionTarget,
+  SessionMetricsSnapshot,
+  TofuMismatchEvent,
+} from "./SessionBridge";
 import beacon from "./assets/beacon.svg";
 
 function platformLabel(id: string) {
@@ -68,10 +75,15 @@ function LocalDevice(props: {
   device: DeviceEntry;
   stale: boolean;
   enabled: boolean;
+  hostPermissions: HostPermissionStatus;
   toggle?: () => void;
   disabled: boolean;
   compact: boolean;
 }) {
+  const hostStateLabel = () => {
+    if (!props.hostPermissions.canShareDesktop) return "未开启远控 · 缺少系统权限";
+    return props.enabled ? "已开启远控" : "已关闭远控";
+  };
   return (
     <DeviceBanner>
       <View class={props.compact ? "px-5 py-3 gap-1" : "px-5 py-5 gap-2"} style={{ width: "75%" }}>
@@ -92,6 +104,9 @@ function LocalDevice(props: {
             </View>
             <Text class="flex-1 text-sm text-white">允许同一账号远控</Text>
           </View>
+          <If when={!props.compact}>
+            <Text class="text-xs text-[#d5e7ff]">{hostStateLabel()}</Text>
+          </If>
         </If>
         <If when={!props.toggle && !props.compact}>
           <Text class="text-sm text-[#d5e7ff]">{props.device.canHost ? "允许远程控制" : "仅作为主控端"}</Text>
@@ -139,7 +154,10 @@ export function TrustPrompt(props: {
 export function Devices(props: {
   username: string;
   sharing: boolean;
+  hostPermissions: HostPermissionStatus;
   toggleHost?: () => void;
+  openPermissionSettings: (target: HostPermissionTarget) => void;
+  recheckPermissions: () => void;
   devices: DeviceEntry[] | null;
   syncError: string;
   metrics: SessionMetricsSnapshot;
@@ -217,8 +235,20 @@ export function Devices(props: {
             </DeviceBanner>
           </If>
           {devices().filter((d) => d.isSelf).map((d) => (
-            <LocalDevice device={d} stale={!!props.syncError} enabled={props.sharing} toggle={props.toggleHost} compact={short()}
-              disabled={props.busy || (props.metrics.active && !sharing())} />
+            <View class="gap-2.5">
+              <LocalDevice device={d} stale={!!props.syncError} enabled={props.sharing}
+                hostPermissions={props.hostPermissions} toggle={props.toggleHost} compact={short()}
+                disabled={props.busy || (props.metrics.active && !sharing())} />
+              <If when={!!props.toggleHost && props.hostPermissions.hostSupported && !props.hostPermissions.canShareDesktop}>
+                <HostPermissionGuide
+                  permissions={props.hostPermissions}
+                  disabled={props.busy}
+                  surface="devices"
+                  openSettings={props.openPermissionSettings}
+                  recheck={props.recheckPermissions}
+                />
+              </If>
+            </View>
           ))}
           <If when={!loading()}>
             <View class="flex-row items-center justify-between gap-3" style={{ marginTop: short() ? 0 : 12 }}>

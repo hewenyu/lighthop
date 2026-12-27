@@ -49,6 +49,22 @@ std::wstring executable_dir() {
     return slash == std::wstring::npos ? L"." : buf.substr(0u, slash);
 }
 
+bool file_exists(const std::wstring& path) {
+    const DWORD attrs = ::GetFileAttributesW(path.c_str());
+    return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0u;
+}
+
+std::wstring resolve_bundled_exe(const std::wstring& dir, const std::wstring& name, std::wstring& out_dir) {
+    const std::wstring runtime_dir = dir + L"\\runtime";
+    const std::wstring in_runtime = runtime_dir + L"\\" + name;
+    if (file_exists(in_runtime)) {
+        out_dir = runtime_dir;
+        return in_runtime;
+    }
+    out_dir = dir;
+    return dir + L"\\" + name;
+}
+
 bool create_private_runtime_dir(std::wstring& out_dir) {
     wchar_t temp_root[MAX_PATH + 1]{};
     const DWORD n = ::GetTempPathW(MAX_PATH, temp_root);
@@ -154,8 +170,10 @@ bool wait_for_ready_line(HANDLE stdout_read, HANDLE proc_handle, const std::wstr
 
 int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR cmd_line, int) {
     const std::wstring dir = executable_dir();
-    const std::wstring daemon_exe = dir + L"\\lighthop_ipc_daemon.exe";
-    const std::wstring ui_exe = dir + L"\\lighthop-ui.exe";
+    std::wstring daemon_dir;
+    std::wstring ui_dir;
+    const std::wstring daemon_exe = resolve_bundled_exe(dir, L"lighthop_ipc_daemon.exe", daemon_dir);
+    const std::wstring ui_exe = resolve_bundled_exe(dir, L"lighthop-ui.exe", ui_dir);
 
     std::wstring runtime_dir;
     if (!create_private_runtime_dir(runtime_dir)) return 1;
@@ -206,7 +224,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR cmd_line, int) {
         TRUE,
         CREATE_NO_WINDOW,
         nullptr,
-        dir.c_str(),
+        daemon_dir.c_str(),
         &dsi,
         &dpi);
     ::CloseHandle(stdin_read);
@@ -253,7 +271,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR cmd_line, int) {
         FALSE,
         0u,
         nullptr,
-        dir.c_str(),
+        ui_dir.c_str(),
         &usi,
         &upi);
     if (!u_ok) {

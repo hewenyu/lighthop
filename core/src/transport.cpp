@@ -6,6 +6,9 @@
 #include <cstring>
 
 #ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -300,14 +303,35 @@ lh_error_t TransportSession::open_udp(std::uint16_t port) {
 
 void TransportSession::set_p2p_peer(std::string ip, std::uint16_t port) {
     std::lock_guard<std::mutex> lock(mu_);
-    p2p_candidate_ip_ = std::move(ip);
-    p2p_candidate_port_ = port;
+    p2p_candidates_.clear();
+    if (!ip.empty() && port > 0u) {
+        p2p_candidates_.push_back({std::move(ip), port, false});
+    }
+    local_count_ = 0;
+    next_candidate_ = 0;
+    next_direct_probe_ = {};
+    direct_challenges_.clear();
+}
+
+void TransportSession::add_p2p_candidates(std::vector<stun::Endpoint> peers) {
+    if (peers.empty()) return;
+    std::lock_guard<std::mutex> lock(mu_);
+    peers.insert(peers.end(), p2p_candidates_.begin(), p2p_candidates_.end());
+    const std::size_t local = stun::prioritize_local_candidates(peers);
+    constexpr std::size_t kMaxCandidates = 16;
+    if (peers.size() > kMaxCandidates) peers.resize(kMaxCandidates);
+    p2p_candidates_ = std::move(peers);
+    local_count_ = std::min(local, p2p_candidates_.size());
+    next_candidate_ = 0;
+    next_direct_probe_ = {};
 }
 
 void TransportSession::clear_p2p_peer() {
     std::lock_guard<std::mutex> lock(mu_);
-    p2p_candidate_ip_.clear();
-    p2p_candidate_port_ = 0;
+    p2p_candidates_.clear();
+    local_count_ = 0;
+    next_candidate_ = 0;
+    direct_challenges_.clear();
     p2p_active_ip_.clear();
     p2p_active_port_ = 0;
 }
@@ -468,6 +492,37 @@ lh_error_t TransportSession::prewarm_wss_relay(int timeout_ms) {
     return LH_ERR_TIMEOUT;
 }
 
+bool TransportSession::send_direct(const stun::Endpoint& peer, std::span<const std::uint8_t> frame) {
+    if (udp_.send_to(peer.ip, peer.port, frame) != LH_OK) return false;
+    std::lock_guard<std::mutex> lock(mu_);
+    ++tx_p2p_;
+    return true;
+}
+
+void TransportSession::record_validated_p2p_endpoint_locked(const std::string& ip, std::uint16_t port) {
+    p2p_active_ip_ = ip;
+    p2p_active_port_ = port;
+    if (!cfg_.allow_p2p || ip.empty() || port == 0u) return;
+    const stun::Endpoint ep{ip, port, false};
+    auto it = std::find(p2p_candidates_.begin(), p2p_candidates_.end(), ep);
+    if (it != p2p_candidates_.end()) {
+        const auto idx = static_cast<std::size_t>(std::distance(p2p_candidates_.begin(), it));
+        p2p_candidates_.erase(it);
+        p2p_candidates_.insert(p2p_candidates_.begin(), ep);
+        if (idx >= local_count_ && local_count_ < p2p_candidates_.size()) {
+            ++local_count_;
+        }
+        return;
+    }
+    p2p_candidates_.insert(p2p_candidates_.begin(), ep);
+    if (local_count_ < p2p_candidates_.size()) ++local_count_;
+    constexpr std::size_t kMaxCandidates = 16;
+    if (p2p_candidates_.size() > kMaxCandidates) {
+        p2p_candidates_.resize(kMaxCandidates);
+        local_count_ = std::min(local_count_, p2p_candidates_.size());
+    }
+}
+
 bool TransportSession::send_raw_on_path(PathKind kind, std::span<const std::uint8_t> frame) {
     std::string dst_ip;
     std::uint16_t dst_port = 0;
@@ -477,9 +532,9 @@ bool TransportSession::send_raw_on_path(PathKind kind, std::span<const std::uint
             if (!p2p_active_ip_.empty() && p2p_active_port_ > 0u) {
                 dst_ip = p2p_active_ip_;
                 dst_port = p2p_active_port_;
-            } else {
-                dst_ip = p2p_candidate_ip_;
-                dst_port = p2p_candidate_port_;
+            } else if (!p2p_candidates_.empty()) {
+                dst_ip = p2p_candidates_.front().ip;
+                dst_port = p2p_candidates_.front().port;
             }
         } else if (kind == PathKind::UdpRelay) {
             if (!udp_relay_bound_) return false;
@@ -526,6 +581,8 @@ std::function<void(PathKind)> TransportSession::promote_path_locked(PathKind new
             grace_until_ = now + cfg_.grace_window;
         }
         active_path_ = new_path;
+        next_candidate_ = 0;
+        next_direct_probe_ = now + std::chrono::milliseconds(500);
         ++path_switches_;
     }
     rtt_us_ = rtt_us;
@@ -549,23 +606,38 @@ lh_error_t TransportSession::perform_handshake_controller(
     const auto direct_deadline = start + cfg_.direct_first_window;
     const auto overall_deadline = start + std::chrono::milliseconds(timeout_ms);
 
-    bool has_p2p = false;
-    {
+    std::vector<stun::Endpoint> peers;
+    std::size_t local_count = 0;
+    if (cfg_.allow_p2p) {
         std::lock_guard<std::mutex> lock(mu_);
-        has_p2p = !p2p_candidate_ip_.empty() && p2p_candidate_port_ > 0u;
+        peers = p2p_candidates_;
+        local_count = std::min(local_count_, peers.size());
     }
-
+    const bool has_p2p = !peers.empty();
+    const std::size_t initial_count = local_count > 0u ? local_count : peers.size();
+    const auto local_deadline = start + std::min(cfg_.direct_first_window / 4, std::chrono::milliseconds(70));
+    const auto candidates = std::span<const stun::Endpoint>(peers);
     if (has_p2p) {
-        (void)send_raw_on_path(PathKind::P2P, msg1);
+        for (const auto& peer : candidates.first(initial_count)) {
+            (void)send_direct(peer, msg1);
+        }
     }
+    bool remaining_sent = (initial_count >= peers.size());
 
     bool fell_back_udp = false;
     bool fell_back_wss = false;
+    bool wss_lazy_tried = false;
     auto last_retry = start;
 
     std::uint8_t buf[2048];
     while (std::chrono::steady_clock::now() < overall_deadline) {
         const auto now = std::chrono::steady_clock::now();
+        if (has_p2p && !remaining_sent && now >= local_deadline) {
+            for (const auto& peer : candidates.subspan(initial_count)) {
+                (void)send_direct(peer, msg1);
+            }
+            remaining_sent = true;
+        }
         if (!has_p2p || now >= direct_deadline) {
             if (!fell_back_udp) {
                 bool bound = false;
@@ -576,9 +648,16 @@ lh_error_t TransportSession::perform_handshake_controller(
                     last_retry = now;
                 }
             }
-            if (!fell_back_wss && (!fell_back_udp || now >= direct_deadline + std::chrono::milliseconds(250))) {
+            const bool wss_due = !fell_back_udp || now >= direct_deadline + std::chrono::milliseconds(300);
+            if (!fell_back_wss && wss_due) {
                 bool wbound = false;
                 { std::lock_guard<std::mutex> lock(mu_); wbound = wss_relay_bound_; }
+                if (!wbound && !wss_lazy_tried && cfg_.relay.enabled && !cfg_.relay.wss_url.empty()) {
+                    wss_lazy_tried = true;
+                    (void)prewarm_wss_relay(800);
+                    std::lock_guard<std::mutex> lock(mu_);
+                    wbound = wss_relay_bound_;
+                }
                 if (wbound) {
                     (void)send_raw_on_path(PathKind::WssRelay, msg1);
                     fell_back_wss = true;
@@ -586,13 +665,18 @@ lh_error_t TransportSession::perform_handshake_controller(
                 }
             }
         }
-        if (now - last_retry >= std::chrono::milliseconds(150)) {
-            if (has_p2p && !fell_back_udp && !fell_back_wss) {
-                (void)send_raw_on_path(PathKind::P2P, msg1);
-            } else if (fell_back_wss) {
-                (void)send_raw_on_path(PathKind::WssRelay, msg1);
-            } else if (fell_back_udp) {
+        if (now - last_retry >= std::chrono::milliseconds(140)) {
+            if (has_p2p) {
+                const auto active_cands = remaining_sent ? candidates : candidates.first(initial_count);
+                for (const auto& peer : active_cands) {
+                    (void)send_direct(peer, msg1);
+                }
+            }
+            if (fell_back_udp) {
                 (void)send_raw_on_path(PathKind::UdpRelay, msg1);
+            }
+            if (fell_back_wss) {
+                (void)send_raw_on_path(PathKind::WssRelay, msg1);
             }
             last_retry = now;
         }
@@ -608,8 +692,7 @@ lh_error_t TransportSession::perform_handshake_controller(
             {
                 std::lock_guard<std::mutex> lock(mu_);
                 if (pk == PathKind::P2P) {
-                    p2p_active_ip_ = sip;
-                    p2p_active_port_ = sport;
+                    record_validated_p2p_endpoint_locked(sip, sport);
                 }
                 cb = promote_path_locked(pk, 0u, std::chrono::steady_clock::now());
             }
@@ -645,12 +728,58 @@ lh_error_t TransportSession::perform_handshake_controller(
 
 lh_error_t TransportSession::perform_handshake_host(e2ee::HostSessionAuthorizer& authorizer, int phase_timeout_ms) {
     const auto phase_timeout = std::chrono::milliseconds(phase_timeout_ms);
-    auto deadline = std::chrono::steady_clock::now() + phase_timeout;
+    const auto start = std::chrono::steady_clock::now();
+    auto deadline = start + phase_timeout;
     std::uint8_t buf[2048];
     bool msg2_sent = false;
     std::vector<std::uint8_t> msg2;
 
+    std::vector<stun::Endpoint> peers;
+    std::size_t local_count = 0;
+    if (cfg_.allow_p2p) {
+        std::lock_guard<std::mutex> lock(mu_);
+        peers = p2p_candidates_;
+        local_count = std::min(local_count_, peers.size());
+    }
+    std::array<std::uint8_t, 12> punch_tx{};
+    (void)crypto::random_bytes(punch_tx.data(), punch_tx.size());
+    const auto punch_frame = stun::build_binding_request(punch_tx);
+    const std::size_t initial_count = local_count > 0u ? local_count : peers.size();
+    const auto punch_span = std::span<const stun::Endpoint>(peers);
+    auto send_punch = [&](std::span<const stun::Endpoint> targets) {
+        if (!udp_.is_open()) return;
+        for (const auto& peer : targets) {
+            (void)udp_.send_to(peer.ip, peer.port, punch_frame);
+        }
+    };
+    if (!peers.empty()) {
+        send_punch(punch_span.first(initial_count));
+    }
+    bool punched_remaining = (initial_count >= peers.size());
+    auto last_punch = start;
+    bool wss_lazy_tried = false;
+
     while (std::chrono::steady_clock::now() < deadline) {
+        const auto now = std::chrono::steady_clock::now();
+        if (!msg2_sent && !peers.empty()) {
+            if (!punched_remaining && now - start >= std::chrono::milliseconds(60)) {
+                send_punch(punch_span.subspan(initial_count));
+                punched_remaining = true;
+            }
+            if (now - last_punch >= std::chrono::milliseconds(150)) {
+                send_punch(punched_remaining ? punch_span : punch_span.first(initial_count));
+                last_punch = now;
+            }
+        }
+        if (!msg2_sent && !wss_lazy_tried && now - start >= std::chrono::milliseconds(650)) {
+            bool wbound = false;
+            { std::lock_guard<std::mutex> lock(mu_); wbound = wss_relay_bound_; }
+            if (!wbound && cfg_.relay.enabled && !cfg_.relay.wss_url.empty()) {
+                wss_lazy_tried = true;
+                (void)prewarm_wss_relay(800);
+            }
+        }
+
         auto process_raw = [&](std::span<const std::uint8_t> raw, PathKind pk, const std::string& sip, std::uint16_t sport) -> std::optional<lh_error_t> {
             wire::Header hdr{};
             if (wire::validate_frame(raw, &hdr) != wire::WireError::Ok) return std::nullopt;
@@ -663,13 +792,10 @@ lh_error_t TransportSession::perform_handshake_host(e2ee::HostSessionAuthorizer&
                     deadline = std::chrono::steady_clock::now() + phase_timeout;
                 }
                 if (pk == PathKind::P2P) {
-                    std::lock_guard<std::mutex> lock(mu_);
-                    p2p_active_ip_ = sip;
-                    p2p_active_port_ = sport;
-                    p2p_candidate_ip_ = sip;
-                    p2p_candidate_port_ = sport;
+                    (void)send_direct({sip, sport, false}, msg2);
+                } else {
+                    (void)send_raw_on_path(pk, msg2);
                 }
-                (void)send_raw_on_path(pk, msg2);
                 return std::nullopt;
             }
             if (hdr.type == wire::MessageType::E2eeData && e2ee_->handshake_complete()) {
@@ -680,8 +806,7 @@ lh_error_t TransportSession::perform_handshake_host(e2ee::HostSessionAuthorizer&
                     {
                         std::lock_guard<std::mutex> lock(mu_);
                         if (pk == PathKind::P2P) {
-                            p2p_active_ip_ = sip;
-                            p2p_active_port_ = sport;
+                            record_validated_p2p_endpoint_locked(sip, sport);
                         }
                         cb = promote_path_locked(pk, 0u, std::chrono::steady_clock::now());
                     }
@@ -730,6 +855,27 @@ lh_error_t TransportSession::send_app_data(std::uint8_t inner_type, std::span<co
 }
 
 lh_error_t TransportSession::send_path_challenge(PathKind candidate_kind) {
+    if (candidate_kind == PathKind::P2P) {
+        std::vector<stun::Endpoint> targets;
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            if (p2p_candidates_.empty()) return LH_ERR_IO;
+            const std::size_t count = std::min<std::size_t>(4u, p2p_candidates_.size());
+            targets.assign(p2p_candidates_.begin(), p2p_candidates_.begin() + static_cast<std::ptrdiff_t>(count));
+        }
+        bool any_ok = false;
+        lh_error_t last_err = LH_ERR_IO;
+        for (const auto& peer : targets) {
+            const lh_error_t rc = challenge_peer(PathKind::P2P, peer);
+            if (rc == LH_OK) any_ok = true;
+            else last_err = rc;
+        }
+        return any_ok ? LH_OK : last_err;
+    }
+    return challenge_peer(candidate_kind, {});
+}
+
+lh_error_t TransportSession::challenge_peer(PathKind candidate_kind, const stun::Endpoint& peer) {
     if (!e2ee_ || !e2ee_->handshake_complete()) return LH_ERR_INVALID_STATE;
     std::array<std::uint8_t, 8> nonce{};
     (void)crypto::random_bytes(nonce.data(), nonce.size());
@@ -744,17 +890,24 @@ lh_error_t TransportSession::send_path_challenge(PathKind candidate_kind) {
     if (rc != LH_OK) return rc;
     {
         std::lock_guard<std::mutex> lock(mu_);
-        pending_challenge_.active = true;
-        pending_challenge_.path = candidate_kind;
-        pending_challenge_.nonce = nonce;
-        pending_challenge_.sent_ts_us = ts;
         if (candidate_kind == PathKind::P2P) {
-            pending_challenge_.source_ip = p2p_candidate_ip_;
-            pending_challenge_.source_port = p2p_candidate_port_;
+            constexpr std::uint64_t kExpiryUs = 2500000u;
+            direct_challenges_.erase(
+                std::remove_if(direct_challenges_.begin(), direct_challenges_.end(), [&](const PendingChallenge& c) {
+                    return !c.active || c.peer == peer || (ts >= c.sent_ts_us && ts - c.sent_ts_us > kExpiryUs);
+                }),
+                direct_challenges_.end());
+            constexpr std::size_t kMaxPending = 16u;
+            if (direct_challenges_.size() >= kMaxPending) {
+                direct_challenges_.erase(direct_challenges_.begin());
+            }
+            direct_challenges_.push_back({true, PathKind::P2P, nonce, ts, peer});
         } else {
-            pending_challenge_.source_ip.clear();
-            pending_challenge_.source_port = 0;
+            relay_challenge_ = {true, candidate_kind, nonce, ts, {}};
         }
+    }
+    if (candidate_kind == PathKind::P2P) {
+        return send_direct(peer, frame) ? LH_OK : LH_ERR_IO;
     }
     return send_raw_on_path(candidate_kind, frame) ? LH_OK : LH_ERR_IO;
 }
@@ -766,6 +919,11 @@ void TransportSession::handle_incoming_frame(
     std::uint16_t src_port,
     const std::function<void(const e2ee::DecryptedFrame&, PathKind)>& on_app_frame
 ) {
+    wire::DatagramKind dkind{};
+    if (wire::classify_datagram(raw, dkind) == wire::WireError::Ok && dkind == wire::DatagramKind::Stun) {
+        return;
+    }
+
     e2ee::DecryptedFrame dec{};
     const auto now = std::chrono::steady_clock::now();
     const lh_error_t rc = e2ee_->decrypt_frame(raw, dec, now);
@@ -791,7 +949,24 @@ void TransportSession::handle_incoming_frame(
         std::vector<std::uint8_t> resp;
         if (e2ee_->encrypt_inner(e2ee::kInnerPathResponse, dec.payload, resp) == LH_OK) {
             if (from_kind == PathKind::P2P) {
-                (void)udp_.send_to(src_ip, src_port, resp);
+                const stun::Endpoint source{src_ip, src_port, false};
+                (void)send_direct(source, resp);
+                bool verify_peer = false;
+                const std::uint64_t now_us = steady_now_us();
+                {
+                    std::lock_guard<std::mutex> lock(mu_);
+                    if (cfg_.allow_p2p && active_path_ != PathKind::P2P) {
+                        bool recent = false;
+                        for (const auto& c : direct_challenges_) {
+                            if (c.active && c.peer == source && now_us >= c.sent_ts_us && now_us - c.sent_ts_us < 500000u) {
+                                recent = true;
+                                break;
+                            }
+                        }
+                        verify_peer = !recent;
+                    }
+                }
+                if (verify_peer) (void)challenge_peer(PathKind::P2P, source);
             } else {
                 (void)send_raw_on_path(from_kind, resp);
             }
@@ -805,17 +980,32 @@ void TransportSession::handle_incoming_frame(
         std::function<void(PathKind)> cb;
         {
             std::lock_guard<std::mutex> lock(mu_);
-            if (pending_challenge_.active &&
-                pending_challenge_.path == from_kind &&
-                std::memcmp(dec.payload.data(), pending_challenge_.nonce.data(), 8u) == 0) {
-                const std::uint64_t echoed_ts = read_u64_be(dec.payload.data() + 8);
-                const std::uint64_t now_us = steady_now_us();
-                rtt = (now_us >= echoed_ts) ? (now_us - echoed_ts) : 0u;
-                pending_challenge_.active = false;
-                if (from_kind == PathKind::P2P) {
-                    p2p_active_ip_ = src_ip;
-                    p2p_active_port_ = src_port;
+            const std::uint64_t now_us = steady_now_us();
+            if (from_kind == PathKind::P2P) {
+                constexpr std::uint64_t kExpiryUs = 2500000u;
+                direct_challenges_.erase(
+                    std::remove_if(direct_challenges_.begin(), direct_challenges_.end(), [&](const PendingChallenge& c) {
+                        return !c.active || (now_us >= c.sent_ts_us && now_us - c.sent_ts_us > kExpiryUs);
+                    }),
+                    direct_challenges_.end());
+                auto it = std::find_if(direct_challenges_.begin(), direct_challenges_.end(), [&](const PendingChallenge& c) {
+                    return c.active && c.path == PathKind::P2P && c.peer.ip == src_ip && c.peer.port == src_port
+                        && std::memcmp(dec.payload.data(), c.nonce.data(), 8u) == 0;
+                });
+                if (it != direct_challenges_.end()) {
+                    const std::uint64_t echoed_ts = read_u64_be(dec.payload.data() + 8);
+                    rtt = (now_us >= echoed_ts) ? (now_us - echoed_ts) : 0u;
+                    direct_challenges_.erase(it);
+                    record_validated_p2p_endpoint_locked(src_ip, src_port);
+                    if (path_priority(from_kind) >= path_priority(active_path_) || now - last_rx_active_ >= cfg_.path_timeout) {
+                        promote = true;
+                    }
                 }
+            } else if (relay_challenge_.active && relay_challenge_.path == from_kind
+                       && std::memcmp(dec.payload.data(), relay_challenge_.nonce.data(), 8u) == 0) {
+                const std::uint64_t echoed_ts = read_u64_be(dec.payload.data() + 8);
+                rtt = (now_us >= echoed_ts) ? (now_us - echoed_ts) : 0u;
+                relay_challenge_.active = false;
                 if (path_priority(from_kind) >= path_priority(active_path_) || now - last_rx_active_ >= cfg_.path_timeout) {
                     promote = true;
                 }
@@ -896,11 +1086,22 @@ void TransportSession::check_liveness_and_fallback(std::chrono::steady_clock::ti
     bool need_ping = false;
     PathKind fallback = PathKind::None;
     bool rebind = false;
+    std::vector<stun::Endpoint> direct_probes;
     {
         std::lock_guard lock(mu_);
         active = active_path_;
         if (grace_path_ != PathKind::None && now >= grace_until_) grace_path_ = PathKind::None;
         if (active == PathKind::None) return;
+        if (active != PathKind::P2P && cfg_.allow_p2p && !p2p_candidates_.empty() && now >= next_direct_probe_) {
+            const std::size_t step_count = std::min<std::size_t>(2u, p2p_candidates_.size());
+            bool wrapped = false;
+            for (std::size_t i = 0; i < step_count; ++i) {
+                direct_probes.push_back(p2p_candidates_[next_candidate_]);
+                next_candidate_ = (next_candidate_ + 1u) % p2p_candidates_.size();
+                if (next_candidate_ == 0u) wrapped = true;
+            }
+            next_direct_probe_ = now + (wrapped ? std::chrono::milliseconds(1500) : std::chrono::milliseconds(250));
+        }
         if (now - last_rx_active_ < cfg_.path_timeout) {
             next_relay_probe_ = {};
             next_rebind_ = {};
@@ -909,9 +1110,10 @@ void TransportSession::check_liveness_and_fallback(std::chrono::steady_clock::ti
             if (active == PathKind::P2P && udp_relay_bound_) {
                 fallback = PathKind::UdpRelay;
                 rebind = now >= next_rebind_;
-            } else if (active != PathKind::WssRelay && wss_relay_bound_ && !wss_rebind_.valid()) {
+            } else if (active != PathKind::WssRelay && cfg_.relay.enabled && !cfg_.relay.wss_url.empty() && !wss_rebind_.valid()) {
                 fallback = PathKind::WssRelay;
-                rebind = cfg_.relay.private_mode && !wss_->is_open() && now >= next_rebind_;
+                rebind = (!wss_relay_bound_ || !wss_ || !wss_->is_open()
+                    || (cfg_.relay.private_mode && ticket_needs_renewal(cfg_.relay.ticket))) && now >= next_rebind_;
             }
             if (rebind) next_rebind_ = now + kRebindInterval;
             next_relay_probe_ = now + cfg_.path_timeout;
@@ -920,6 +1122,9 @@ void TransportSession::check_liveness_and_fallback(std::chrono::steady_clock::ti
             need_ping = true;
             last_ping_sent_ = now;
         }
+    }
+    for (const auto& probe : direct_probes) {
+        (void)challenge_peer(PathKind::P2P, probe);
     }
     if (rebind) {
         rebind_relay(fallback);

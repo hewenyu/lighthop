@@ -2,6 +2,8 @@ import { Image, Scroll, signal, Text, View, windowSize } from "nsh";
 import { Input } from "nsh/base";
 import beacon from "./assets/beacon.svg";
 import { Action, Icon, IconButton, Notice, Status, Wordmark, type SymbolName } from "./Design";
+import { HostPermissionGuide } from "./HostPermissionGuide";
+import type { HostPermissionStatus, HostPermissionTarget } from "./SessionBridge";
 
 function Field(props: {
   id: string;
@@ -76,9 +78,12 @@ export function Login(props: {
   clearNotice: () => void;
   online: boolean;
   status: string;
-  retry: () => void;
+  retry?: () => void;
   sharing: boolean;
+  hostPermissions: HostPermissionStatus;
   toggleSharing?: () => void;
+  openPermissionSettings: (target: HostPermissionTarget) => void;
+  recheckPermissions: () => void;
 }) {
   const register = signal(false);
   const password = signal("");
@@ -151,14 +156,25 @@ export function Login(props: {
               placeholder={register() ? "至少 8 个字节" : "请输入密码"} disabled={props.busy}
               update={password.set} submit={submit} />
             <If when={!!props.toggleSharing}>
-              <View testID="allow-host" role="button" class="flex-row gap-2 items-center min-h-9"
-                disabled={props.busy} onPress={() => props.toggleSharing?.()}>
-                <View class={props.sharing
-                  ? "size-5 bg-primary rounded-md justify-center items-center"
-                  : "size-5 border border-input rounded-md"}>
-                  <If when={props.sharing}><Icon name="check" size={16} color="#ffffff" /></If>
+              <View class="gap-2.5">
+                <View testID="allow-host" role="button" class="flex-row gap-2 items-center min-h-9"
+                  disabled={props.busy} onPress={() => props.toggleSharing?.()}>
+                  <View class={props.sharing
+                    ? "size-5 bg-primary rounded-md justify-center items-center"
+                    : "size-5 border border-input rounded-md"}>
+                    <If when={props.sharing}><Icon name="check" size={16} color="#ffffff" /></If>
+                  </View>
+                  <Text class="flex-1 text-sm text-foreground">允许同一账号的设备远程控制本机</Text>
                 </View>
-                <Text class="flex-1 text-sm text-foreground">允许同一账号的设备远程控制本机</Text>
+                <If when={props.hostPermissions.hostSupported && !props.hostPermissions.canShareDesktop}>
+                  <HostPermissionGuide
+                    permissions={props.hostPermissions}
+                    disabled={props.busy}
+                    surface="login"
+                    openSettings={props.openPermissionSettings}
+                    recheck={props.recheckPermissions}
+                  />
+                </If>
               </View>
             </If>
           </View>
@@ -179,13 +195,20 @@ export function Login(props: {
           </View>
         </View>
         <If when={!props.online || wide()}>
-          <View testID="connect-core" class="min-h-11 flex-row justify-center items-center gap-2"
-            role="button" disabled={props.online || props.busy} onPress={props.retry}>
-            <Status live={props.online} text={props.online ? "核心已连接" : props.status} />
-            <If when={!props.online && !props.busy}>
-              <Text class="text-sm text-ring">重试</Text>
-            </If>
-          </View>
+          <If when={!!props.retry}>
+            <View testID="connect-core" class="min-h-11 flex-row justify-center items-center gap-2"
+              role="button" disabled={props.online || props.busy} onPress={props.retry}>
+              <Status live={props.online} text={props.online ? "核心已连接" : props.status} />
+              <If when={!props.online && !props.busy}>
+                <Text class="text-sm text-ring">重试</Text>
+              </If>
+            </View>
+          </If>
+          <If when={!props.retry}>
+            <View testID="connect-core" class="min-h-11 flex-row justify-center items-center gap-2">
+              <Status live={props.online} text={props.online ? "核心已连接" : props.status} />
+            </View>
+          </If>
         </If>
       </View>
     </Scroll>
