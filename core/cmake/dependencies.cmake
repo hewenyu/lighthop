@@ -82,17 +82,24 @@ else()
 
     find_program(_lighthop_make_program NAMES gmake make REQUIRED)
 
+    set(_sodium_env "CC=${CMAKE_C_COMPILER}")
+    if(APPLE AND CMAKE_OSX_DEPLOYMENT_TARGET)
+        list(APPEND _sodium_env "MACOSX_DEPLOYMENT_TARGET=${CMAKE_OSX_DEPLOYMENT_TARGET}")
+    endif()
+
     add_custom_command(
         OUTPUT "${_sodium_lib}"
         COMMAND "${CMAKE_COMMAND}" -E env
-            "CC=${CMAKE_C_COMPILER}"
+            ${_sodium_env}
             "${libsodium_SOURCE_DIR}/configure"
             --enable-static
             --disable-shared
             --disable-dependency-tracking
             --with-pic
             "--prefix=${_sodium_prefix}"
-        COMMAND "${_lighthop_make_program}" "-j${_sodium_jobs}"
+        COMMAND "${CMAKE_COMMAND}" -E env
+            ${_sodium_env}
+            "${_lighthop_make_program}" "-j${_sodium_jobs}"
         COMMAND "${_lighthop_make_program}" install
         WORKING_DIRECTORY "${_sodium_build_dir}"
         COMMENT "Configuring and building static libsodium"
