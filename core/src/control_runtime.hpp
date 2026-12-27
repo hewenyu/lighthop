@@ -72,7 +72,7 @@ public:
     lh_error_t auth_status(RuntimeStatus& out_status);
     lh_error_t auth_logout();
     lh_error_t rename_device(std::string name);
-#ifdef LH_X11
+#if LH_HAS_DESKTOP_HOST
     lh_error_t set_host_enabled(bool enabled);
 #endif
 

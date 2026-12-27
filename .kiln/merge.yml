@@ -1,0 +1,13 @@
+method: squash
+required:
+  - governance/governance
+  - ci/linux
+  - ci/windows
+  - ci/macos
+  - release/server-relay
+  - release/package-linux
+  - release/package-windows
+auto: true
+tag:
+  prefix: v
+  initial: 0.1.0

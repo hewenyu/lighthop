@@ -1,6 +1,7 @@
 #pragma once
 
 #include "lighthop/av_pipeline.hpp"
+#include "lighthop/platform.hpp"
 #include "lighthop/transport.hpp"
 
 #include <atomic>
@@ -48,9 +49,11 @@ private:
     std::uint64_t last_measure_ = 0;
     std::atomic<std::uint32_t> frames_{0};
     std::atomic<std::uint64_t> bytes_{0};
-#ifdef LH_X11
+#if LH_HAS_DESKTOP_HOST
     struct Sender;
     std::unique_ptr<Sender> sender_;
+#endif
+#if LH_HAS_DESKTOP_VIEWER
     struct Viewer;
     std::unique_ptr<Viewer> viewer_;
 #endif

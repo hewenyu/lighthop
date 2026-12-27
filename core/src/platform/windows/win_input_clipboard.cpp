@@ -34,7 +34,13 @@ std::string wide_to_utf8(const wchar_t* s) {
 class WinInputInjector final : public IInputInjector {
 public:
     PermissionDiagnostic check_permissions() const override {
-        return {true, true, false, "windows sendinput"};
+        HWINSTA winsta = ::GetProcessWindowStation();
+        USEROBJECTFLAGS flags{};
+        DWORD needed = 0u;
+        const bool interactive = winsta != nullptr
+            && ::GetUserObjectInformationW(winsta, UOI_FLAGS, &flags, sizeof(flags), &needed) != FALSE
+            && (flags.dwFlags & WSF_VISIBLE) != 0u;
+        return {true, interactive, false, interactive ? "windows sendinput" : "Interactive Windows desktop session is required for input injection"};
     }
 
     lh_error_t inject_key(std::uint16_t hid_usage, bool pressed) override {

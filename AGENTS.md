@@ -13,7 +13,7 @@ core/                 C++20 核心与纯 C ABI v1
 app/                  纯 TSX NSH 桌面控制面
 mobile/               iOS/Android 主控专用薄宿主
 internal/ cmd/        Go 控制服务端与中继源码及入口
-.github/workflows/    治理与三端 CI 门禁
+.kiln/                Kiln 治理、三端 CI、发版与自动合并配置
 ```
 
 ## Commands

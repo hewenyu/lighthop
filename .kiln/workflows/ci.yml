@@ -1,0 +1,220 @@
+name: ci
+on:
+  push:
+    branches: [main]
+  pull_request: {}
+  workflow_dispatch: {}
+jobs:
+  linux:
+    runs-on: linux/amd64
+    container: docker.io/library/ubuntu@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09
+    runtimes: [go, node, cmake, ninja, sccache]
+    inputs: ["**"]
+    network: true
+    resources: { cpu: 3, memory: 5Gi }
+    timeout-minutes: 45
+    services:
+      postgres:
+        image: docker.io/library/postgres@sha256:266d3c257594e195b309ae9d1805e54c788f1d7b375f56bf6c367aac6c917e7b
+        env:
+          POSTGRES_PASSWORD: lighthop
+        command: ["postgres", "-c", "fsync=off", "-c", "synchronous_commit=off", "-c", "full_page_writes=off", "-c", "max_connections=200"]
+    toolcache:
+      - { name: gomod, env: GOMODCACHE }
+      - { name: gocache, env: GOCACHE }
+      - { name: sccache, env: SCCACHE_DIR }
+      - { name: nsh-linux, env: NSH_CACHE_DIR }
+      - { name: android-sdk, env: ANDROID_HOME }
+    env:
+      DEBIAN_FRONTEND: noninteractive
+      GOTOOLCHAIN: local
+      LIGHTHOP_TEST_PG_DSN: postgres://postgres:lighthop@postgres/postgres?sslmode=disable
+      CMAKE_BUILD_PARALLEL_LEVEL: "3"
+    steps:
+      - name: Install system packages, NSH v0.6.1, and Android SDK
+        run: |
+          apt-get update -qq
+          apt-get install -y -qq --no-install-recommends \
+            build-essential ca-certificates curl git pkg-config \
+            libssl-dev libx11-dev libxtst-dev libxfixes-dev libopenh264-dev libyuv-dev \
+            libgtk-4-1 libwebkitgtk-6.0-4 xvfb xauth xdotool x11-utils x11-xserver-utils \
+            imagemagick postgresql openjdk-17-jdk-headless zip unzip
+          if [ ! -x "$NSH_CACHE_DIR/nsh/bin/nsh" ]; then
+            NSH_INSTALL_DIR="$NSH_CACHE_DIR/nsh" NSH_VERSION=v0.6.1 sh -c 'curl -fsSL https://nsh.dev/install.sh | sh'
+          fi
+          "$NSH_CACHE_DIR/nsh/bin/nsh" --version
+          if [ ! -d "$ANDROID_HOME/ndk/27.2.12479018" ] || [ ! -d "$ANDROID_HOME/platforms/android-35" ] || [ ! -d "$ANDROID_HOME/build-tools/35.0.0" ]; then
+            mkdir -p "$ANDROID_HOME/cmdline-tools"
+            if [ ! -x "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" ]; then
+              curl -fsSL -o /tmp/cmdline-tools.zip https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip
+              rm -rf /tmp/cmdline-tools-extract "$ANDROID_HOME/cmdline-tools/latest"
+              unzip -q /tmp/cmdline-tools.zip -d /tmp/cmdline-tools-extract
+              mv /tmp/cmdline-tools-extract/cmdline-tools "$ANDROID_HOME/cmdline-tools/latest"
+              rm -rf /tmp/cmdline-tools.zip /tmp/cmdline-tools-extract
+            fi
+            yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$ANDROID_HOME" --licenses >/dev/null 2>&1 || true
+            "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$ANDROID_HOME" \
+              "ndk;27.2.12479018" "platforms;android-35" "build-tools;35.0.0"
+          fi
+      - name: Go build and dual-driver test
+        run: |
+          CGO_ENABLED=0 go build ./...
+          go test -count=1 -v ./...
+      - name: C++20 core, controller-only, NSH, desktop E2E, package, and Android APK
+        run: |
+          export PATH="$NSH_CACHE_DIR/nsh/bin:$PATH"
+          cmake -S core -B build/core -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DLIGHTHOP_ENABLE_X11=ON \
+            -DCMAKE_C_COMPILER_LAUNCHER=sccache -DCMAKE_CXX_COMPILER_LAUNCHER=sccache
+          cmake --build build/core --parallel 3
+          ctest --test-dir build/core -C Release --output-on-failure --no-tests=error --timeout 120
+          (cd app && nsh --version && nsh check && nsh test && nsh build)
+          node scripts/verify-desktop-ipc-e2e.mjs
+          cmake -S core -B build/core-ctrl -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DLIGHTHOP_CONTROLLER_ONLY=ON \
+            -DCMAKE_C_COMPILER_LAUNCHER=sccache -DCMAKE_CXX_COMPILER_LAUNCHER=sccache
+          cmake --build build/core-ctrl --parallel 3
+          ctest --test-dir build/core-ctrl -C Release --output-on-failure --no-tests=error --timeout 120
+          node scripts/verify-desktop-full-e2e.mjs --self-test-canary
+          PG_BIN="$(ls -d /usr/lib/postgresql/*/bin | sort -V | tail -n 1)"
+          d="$PWD"; while [ "$d" != "/" ]; do chmod a+rx "$d"; d="$(dirname "$d")"; done
+          chmod -R a+rX scripts protocol app build
+          su -s /bin/bash postgres -c "export TMPDIR=/tmp PATH='$PG_BIN:$PATH'; cd '$PWD'; bash scripts/verify-linux-desktop.sh --require-postgres"
+          bash scripts/build-linux.sh
+          bash scripts/verify-linux-package.sh
+          bash scripts/verify-android-network.sh
+          bash scripts/build-mobile-android.sh
+          ANDROID_ABI=x86_64 bash scripts/build-mobile-android.sh
+          node scripts/verify-mobile-isolation.mjs \
+            --self-test build/core/liblighthop_core.a \
+            --lib build/mobile-android/cmake-arm64-v8a/core/liblighthop_core.a \
+            --lib build/mobile-android/cmake-arm64-v8a/liblighthop_jni.so \
+            --lib build/mobile-android/x86_64/cmake-x86_64/core/liblighthop_core.a \
+            --lib build/mobile-android/x86_64/cmake-x86_64/liblighthop_jni.so
+
+  windows:
+    runs-on: windows/amd64
+    msvc: x64
+    runtimes: [go, node, cmake, ninja, sccache]
+    inputs: ["**"]
+    network: true
+    resources: { cpu: 4, memory: 8Gi }
+    timeout-minutes: 45
+    toolcache:
+      - { name: gomod, env: GOMODCACHE }
+      - { name: gocache, env: GOCACHE }
+      - { name: sccache, env: SCCACHE_DIR }
+      - { name: nsh-win, env: NSH_CACHE_DIR }
+      - { name: pg-win, env: PG_CACHE_DIR }
+    env:
+      GOTOOLCHAIN: local
+      CMAKE_BUILD_PARALLEL_LEVEL: "4"
+    steps:
+      - name: Windows Go, C++20, NSH, E2E, and desktop package verification
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $nshDir = Join-Path $env:NSH_CACHE_DIR 'nsh'
+          $nshExe = Join-Path $nshDir 'bin\nsh.exe'
+          if (-not (Test-Path $nshExe)) {
+            $env:NSH_VERSION = 'v0.6.1'
+            $env:NSH_INSTALL_DIR = $nshDir
+            irm https://nsh.dev/install.ps1 | iex
+          }
+          $env:Path = "$(Join-Path $nshDir 'bin');$env:Path"
+          $pgBin = $null
+          $candidates = @((Join-Path $env:PG_CACHE_DIR 'pgsql\bin')) + (Get-ChildItem -Path 'C:\Program Files\PostgreSQL\*\bin' -Directory -ErrorAction SilentlyContinue | Sort-Object FullName -Descending | ForEach-Object { $_.FullName })
+          foreach ($dir in $candidates) {
+            if ((Test-Path (Join-Path $dir 'initdb.exe')) -and (Test-Path (Join-Path $dir 'pg_ctl.exe'))) {
+              $pgBin = $dir
+              break
+            }
+          }
+          if (-not $pgBin) {
+            $pgZip = Join-Path $env:PG_CACHE_DIR 'postgresql-16.8-1-windows-x64-binaries.zip'
+            if (-not (Test-Path $pgZip)) {
+              Invoke-WebRequest -UseBasicParsing -Uri 'https://get.enterprisedb.com/postgresql/postgresql-16.8-1-windows-x64-binaries.zip' -OutFile $pgZip
+            }
+            Add-Type -AssemblyName System.IO.Compression.FileSystem
+            [System.IO.Compression.ZipFile]::ExtractToDirectory($pgZip, $env:PG_CACHE_DIR, $true)
+            $pgBin = Join-Path $env:PG_CACHE_DIR 'pgsql\bin'
+          }
+          $env:PGBIN = $pgBin
+          $env:Path = "$pgBin;$env:Path"
+          & initdb.exe --version
+          $env:CGO_ENABLED = '0'
+          go build ./...
+          go test -count=1 -v ./...
+          cmake -S core -B build/core -G Ninja -DCMAKE_BUILD_TYPE=Release `
+            -DCMAKE_C_COMPILER_LAUNCHER=sccache -DCMAKE_CXX_COMPILER_LAUNCHER=sccache
+          cmake --build build/core --parallel 4
+          ctest --test-dir build/core -C Release --output-on-failure --no-tests=error --timeout 120
+          Push-Location app
+          nsh --version
+          nsh check
+          nsh test
+          nsh build
+          Pop-Location
+          node scripts/verify-desktop-ipc-e2e.mjs
+          cmake -S core -B build/core-ctrl -G Ninja -DCMAKE_BUILD_TYPE=Release `
+            -DLIGHTHOP_CONTROLLER_ONLY=ON `
+            -DCMAKE_C_COMPILER_LAUNCHER=sccache -DCMAKE_CXX_COMPILER_LAUNCHER=sccache
+          cmake --build build/core-ctrl --parallel 4
+          ctest --test-dir build/core-ctrl -C Release --output-on-failure --no-tests=error --timeout 120
+          node scripts/verify-desktop-full-e2e.mjs --self-test-canary
+          node scripts/verify-desktop-full-e2e.mjs --require-postgres
+          pwsh -NoProfile -File scripts/build-windows.ps1
+          pwsh -NoProfile -File scripts/verify-windows-package.ps1
+
+  macos:
+    runs-on: darwin/arm64
+    runtimes: [go, node, cmake, ninja, sccache]
+    inputs: ["**"]
+    network: true
+    resources: { cpu: 4, memory: 8Gi }
+    timeout-minutes: 45
+    toolcache:
+      - { name: gomod, env: GOMODCACHE }
+      - { name: gocache, env: GOCACHE }
+      - { name: sccache, env: SCCACHE_DIR }
+      - { name: nsh-mac, env: NSH_CACHE_DIR }
+    env:
+      GOTOOLCHAIN: local
+      DEVELOPER_DIR: /Applications/Xcode.app/Contents/Developer
+      CMAKE_BUILD_PARALLEL_LEVEL: "4"
+    steps:
+      - name: macOS Go, C++20, NSH, E2E, and iOS isolation verification
+        run: |
+          if ! command -v initdb >/dev/null 2>&1; then
+            PG_BIN="$(ls -d /opt/homebrew/opt/postgresql@*/bin /usr/local/opt/postgresql@*/bin 2>/dev/null | sort -V | tail -n 1 || true)"
+            if [ -z "$PG_BIN" ] || [ ! -x "$PG_BIN/initdb" ]; then
+              brew install postgresql@16
+              PG_BIN="$(brew --prefix postgresql@16)/bin"
+            fi
+            export PATH="$PG_BIN:$PATH"
+          fi
+          initdb --version
+          if [ ! -x "$NSH_CACHE_DIR/nsh/bin/nsh" ]; then
+            NSH_INSTALL_DIR="$NSH_CACHE_DIR/nsh" NSH_VERSION=v0.6.1 sh -c 'curl -fsSL https://nsh.dev/install.sh | sh'
+          fi
+          export PATH="$NSH_CACHE_DIR/nsh/bin:$PATH"
+          CGO_ENABLED=0 go build ./...
+          go test -count=1 -v ./...
+          cmake -S core -B build/core -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER_LAUNCHER=sccache -DCMAKE_CXX_COMPILER_LAUNCHER=sccache
+          cmake --build build/core --parallel 4
+          ctest --test-dir build/core -C Release --output-on-failure --no-tests=error --timeout 120
+          (cd app && nsh --version && nsh check && nsh test && nsh build)
+          node scripts/verify-desktop-ipc-e2e.mjs
+          cmake -S core -B build/core-ctrl -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DLIGHTHOP_CONTROLLER_ONLY=ON \
+            -DCMAKE_C_COMPILER_LAUNCHER=sccache -DCMAKE_CXX_COMPILER_LAUNCHER=sccache
+          cmake --build build/core-ctrl --parallel 4
+          ctest --test-dir build/core-ctrl -C Release --output-on-failure --no-tests=error --timeout 120
+          node scripts/verify-desktop-full-e2e.mjs --self-test-canary
+          node scripts/verify-desktop-full-e2e.mjs --require-postgres
+          bash scripts/build-mobile-ios.sh
+          node scripts/verify-mobile-isolation.mjs \
+            --self-test build/core/liblighthop_core.a \
+            --lib build/mobile-ios/core/liblighthop_core.a \
+            --lib build/mobile-ios/LighthopMobile.app/LighthopMobile

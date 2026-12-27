@@ -493,17 +493,17 @@ void test_ipc_positive_and_security_matrix() {
         TestSocket ws = kInvalidSock;
         std::string carry;
         CHECK(open_authenticated_ws(port, token, ws, carry));
-        CHECK(send_all(ws, make_client_ws_frame(0x1u, R"({"v":1,"id":"\uD83D\uDE00","method":"engine.status"})")));
+        CHECK(send_all(ws, make_client_ws_frame(0x1u, "{\"v\":1,\"id\":\"\\uD83D\\uDE00\",\"method\":\"engine.status\"}")));
         const auto ok_resp = read_server_ws_frame(ws, carry);
         CHECK(ok_resp.ok && ok_resp.opcode == 0x1u);
         CHECK(ok_resp.payload.find("\xF0\x9F\x98\x80") != std::string::npos);
 
-        CHECK(send_all(ws, make_client_ws_frame(0x1u, R"({"v":1,"id":"\uD83D","method":"engine.status"})")));
+        CHECK(send_all(ws, make_client_ws_frame(0x1u, "{\"v\":1,\"id\":\"\\uD83D\",\"method\":\"engine.status\"}")));
         const auto bad_hi = read_server_ws_frame(ws, carry);
         CHECK(bad_hi.ok && bad_hi.opcode == 0x1u);
         CHECK(static_cast<int>(json_lite::parse(bad_hi.payload).at("error").at("code").as_number()) == LH_ERR_INVALID_ARG);
 
-        CHECK(send_all(ws, make_client_ws_frame(0x1u, R"({"v":1,"id":"\uDE00","method":"engine.status"})")));
+        CHECK(send_all(ws, make_client_ws_frame(0x1u, "{\"v\":1,\"id\":\"\\uDE00\",\"method\":\"engine.status\"}")));
         const auto bad_lo = read_server_ws_frame(ws, carry);
         CHECK(bad_lo.ok && bad_lo.opcode == 0x1u);
         CHECK(static_cast<int>(json_lite::parse(bad_lo.payload).at("error").at("code").as_number()) == LH_ERR_INVALID_ARG);

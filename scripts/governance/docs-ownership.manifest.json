@@ -78,7 +78,7 @@
     },
     {
       "id": "governance-and-ci",
-      "paths": ["scripts/**", ".github/**", "AGENTS.md", "CLAUDE.md", "docs/**"],
+      "paths": ["scripts/**", ".kiln/**", "AGENTS.md", "CLAUDE.md", "docs/**"],
       "docs": ["AGENTS.md", "docs/AGENTS.md", "docs/development.md", "README.md"],
       "read": [
         ".agents/notes/implemented/process/2026-12-23-mechanical-boundary-license-gates-and-multi-os-ci.md"

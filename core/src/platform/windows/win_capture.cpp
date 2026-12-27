@@ -3,6 +3,9 @@
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <windows.h>
 #include <audioclient.h>
 #include <d3d11.h>
@@ -25,12 +28,175 @@ std::uint64_t steady_now_us() noexcept {
         std::chrono::steady_clock::now().time_since_epoch()).count());
 }
 
+bool is_interactive_window_station() noexcept {
+    HWINSTA winsta = ::GetProcessWindowStation();
+    if (!winsta) return false;
+    USEROBJECTFLAGS flags{};
+    DWORD needed = 0u;
+    if (!::GetUserObjectInformationW(winsta, UOI_FLAGS, &flags, sizeof(flags), &needed)) {
+        return false;
+    }
+    return (flags.dwFlags & WSF_VISIBLE) != 0u;
+}
+
+bool probe_gdi_screen_readable() noexcept {
+    HDC sdc = ::GetDC(nullptr);
+    if (!sdc) return false;
+    HDC mdc = ::CreateCompatibleDC(sdc);
+    if (!mdc) {
+        (void)::ReleaseDC(nullptr, sdc);
+        return false;
+    }
+    BITMAPINFO bmi{};
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = 1;
+    bmi.bmiHeader.biHeight = -1;
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+    void* bits = nullptr;
+    HBITMAP dib = ::CreateDIBSection(sdc, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0u);
+    bool ok = false;
+    if (dib) {
+        HGDIOBJ old = ::SelectObject(mdc, dib);
+        ok = ::BitBlt(mdc, 0, 0, 1, 1, sdc, 0, 0, SRCCOPY) != FALSE;
+        (void)::SelectObject(mdc, old);
+        (void)::DeleteObject(dib);
+    }
+    (void)::DeleteDC(mdc);
+    (void)::ReleaseDC(nullptr, sdc);
+    return ok;
+}
+
+void compute_target_size(std::uint32_t src_w, std::uint32_t src_h, std::uint32_t& out_w, std::uint32_t& out_h) noexcept {
+    const double scale = std::min({1.0, 1600.0 / static_cast<double>(src_w), 900.0 / static_cast<double>(src_h)});
+    out_w = static_cast<std::uint32_t>(static_cast<double>(src_w) * scale) & ~1u;
+    out_h = static_cast<std::uint32_t>(static_cast<double>(src_h) * scale) & ~1u;
+}
+
+void scale_bgra_bilinear(
+    const std::uint8_t* src,
+    std::uint32_t src_w,
+    std::uint32_t src_h,
+    std::uint32_t src_stride,
+    std::uint8_t* dst,
+    std::uint32_t dst_w,
+    std::uint32_t dst_h
+) noexcept {
+    if (src_w == dst_w && src_h == dst_h) {
+        const std::size_t row_bytes = static_cast<std::size_t>(dst_w) * 4u;
+        for (std::uint32_t y = 0u; y < dst_h; ++y) {
+            std::memcpy(dst + static_cast<std::size_t>(y) * row_bytes, src + static_cast<std::size_t>(y) * src_stride, row_bytes);
+        }
+        return;
+    }
+    for (std::uint32_t y = 0u; y < dst_h; ++y) {
+        const double fy = (static_cast<double>(y) + 0.5) * static_cast<double>(src_h) / static_cast<double>(dst_h) - 0.5;
+        const std::uint32_t y0 = fy <= 0.0 ? 0u : std::min(src_h - 1u, static_cast<std::uint32_t>(fy));
+        const std::uint32_t y1 = std::min(src_h - 1u, y0 + 1u);
+        const std::uint32_t wy = fy <= 0.0 ? 0u : static_cast<std::uint32_t>((fy - static_cast<double>(y0)) * 256.0);
+        const std::uint32_t iwy = 256u - wy;
+        const std::uint8_t* row0 = src + static_cast<std::size_t>(y0) * src_stride;
+        const std::uint8_t* row1 = src + static_cast<std::size_t>(y1) * src_stride;
+        std::uint8_t* out = dst + static_cast<std::size_t>(y) * dst_w * 4u;
+        for (std::uint32_t x = 0u; x < dst_w; ++x) {
+            const double fx = (static_cast<double>(x) + 0.5) * static_cast<double>(src_w) / static_cast<double>(dst_w) - 0.5;
+            const std::uint32_t x0 = fx <= 0.0 ? 0u : std::min(src_w - 1u, static_cast<std::uint32_t>(fx));
+            const std::uint32_t x1 = std::min(src_w - 1u, x0 + 1u);
+            const std::uint32_t wx = fx <= 0.0 ? 0u : static_cast<std::uint32_t>((fx - static_cast<double>(x0)) * 256.0);
+            const std::uint32_t iwx = 256u - wx;
+            const std::uint8_t* p00 = row0 + static_cast<std::size_t>(x0) * 4u;
+            const std::uint8_t* p10 = row0 + static_cast<std::size_t>(x1) * 4u;
+            const std::uint8_t* p01 = row1 + static_cast<std::size_t>(x0) * 4u;
+            const std::uint8_t* p11 = row1 + static_cast<std::size_t>(x1) * 4u;
+            for (int c = 0; c < 4; ++c) {
+                const std::uint32_t top = p00[c] * iwx + p10[c] * wx;
+                const std::uint32_t bot = p01[c] * iwx + p11[c] * wx;
+                out[x * 4u + c] = static_cast<std::uint8_t>((top * iwy + bot * wy + 32768u) >> 16);
+            }
+        }
+    }
+}
+
+void draw_cursor_on_dc(HDC dc, int origin_x, int origin_y) noexcept {
+    CURSORINFO ci{};
+    ci.cbSize = sizeof(ci);
+    if (!::GetCursorInfo(&ci) || (ci.flags & CURSOR_SHOWING) == 0u || !ci.hCursor) return;
+    ICONINFO ii{};
+    int x = ci.ptScreenPos.x - origin_x;
+    int y = ci.ptScreenPos.y - origin_y;
+    if (::GetIconInfo(ci.hCursor, &ii)) {
+        x -= static_cast<int>(ii.xHotspot);
+        y -= static_cast<int>(ii.yHotspot);
+        if (ii.hbmMask) (void)::DeleteObject(ii.hbmMask);
+        if (ii.hbmColor) (void)::DeleteObject(ii.hbmColor);
+    }
+    (void)::DrawIconEx(dc, x, y, ci.hCursor, 0, 0, 0, nullptr, DI_NORMAL);
+}
+
+bool capture_gdi_frame(VideoFrameRaw& out) {
+    const int sw = ::GetSystemMetrics(SM_CXSCREEN);
+    const int sh = ::GetSystemMetrics(SM_CYSCREEN);
+    if (sw < 16 || sh < 16) return false;
+    HDC sdc = ::GetDC(nullptr);
+    if (!sdc) return false;
+    HDC mdc = ::CreateCompatibleDC(sdc);
+    if (!mdc) {
+        (void)::ReleaseDC(nullptr, sdc);
+        return false;
+    }
+    BITMAPINFO bmi{};
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = sw;
+    bmi.bmiHeader.biHeight = -sh;
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+    void* bits = nullptr;
+    HBITMAP dib = ::CreateDIBSection(sdc, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0u);
+    bool ok = false;
+    if (dib && bits) {
+        HGDIOBJ old = ::SelectObject(mdc, dib);
+        if (::BitBlt(mdc, 0, 0, sw, sh, sdc, 0, 0, SRCCOPY | CAPTUREBLT) != FALSE) {
+            draw_cursor_on_dc(mdc, 0, 0);
+            std::uint32_t dst_w = 0u;
+            std::uint32_t dst_h = 0u;
+            compute_target_size(static_cast<std::uint32_t>(sw), static_cast<std::uint32_t>(sh), dst_w, dst_h);
+            if (dst_w >= 64u && dst_h >= 64u) {
+                out.width = dst_w;
+                out.height = dst_h;
+                out.pts_us = steady_now_us();
+                out.bgra.resize(static_cast<std::size_t>(dst_w) * dst_h * 4u);
+                scale_bgra_bilinear(
+                    static_cast<const std::uint8_t*>(bits),
+                    static_cast<std::uint32_t>(sw),
+                    static_cast<std::uint32_t>(sh),
+                    static_cast<std::uint32_t>(sw) * 4u,
+                    out.bgra.data(),
+                    dst_w,
+                    dst_h);
+                ok = true;
+            }
+        }
+        (void)::SelectObject(mdc, old);
+        (void)::DeleteObject(dib);
+    }
+    (void)::DeleteDC(mdc);
+    (void)::ReleaseDC(nullptr, sdc);
+    return ok;
+}
+
 class WinScreenCapturer final : public IScreenCapturer {
 public:
     ~WinScreenCapturer() override { stop(); }
 
     PermissionDiagnostic check_permissions() const override {
-        return {true, true, false, "windows dxgi desktop duplication"};
+        const bool interactive = is_interactive_window_station();
+        const bool has_output = interactive && (!list_displays().empty() || probe_gdi_screen_readable());
+        if (!has_output) {
+            return {false, interactive, false, "Interactive Windows desktop session is required for screen capture"};
+        }
+        return {true, true, false, "windows desktop capture"};
     }
 
     std::vector<DisplayInfo> list_displays() const override {
@@ -62,28 +228,29 @@ public:
     }
 
     lh_error_t start(const std::string&, std::uint32_t fps, std::function<void(const VideoFrameRaw&)> on_frame) override {
+        if (!on_frame || fps == 0u || fps > 60u) return LH_ERR_INVALID_ARG;
+        if (!check_permissions().screen_capture_ok) return LH_ERR_PERMISSION_DENIED;
         stop();
         running_.store(true);
         worker_ = std::thread([this, fps, cb = std::move(on_frame)]() {
-            const auto frame_interval = std::chrono::milliseconds(fps > 0 ? (1000u / fps) : 16u);
+            const auto frame_interval = std::chrono::milliseconds(1000u / fps);
             ID3D11Device* device = nullptr;
             ID3D11DeviceContext* ctx = nullptr;
             D3D_FEATURE_LEVEL fl{};
-            if (FAILED(::D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, nullptr, 0,
-                    D3D11_SDK_VERSION, &device, &fl, &ctx))) {
-                running_.store(false);
-                return;
-            }
+            const bool have_d3d = SUCCEEDED(::D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, nullptr, 0,
+                D3D11_SDK_VERSION, &device, &fl, &ctx)) && device != nullptr && ctx != nullptr;
+
             IDXGIOutputDuplication* dup = nullptr;
             ID3D11Texture2D* staging = nullptr;
-            UINT staging_w = 0;
-            UINT staging_h = 0;
+            UINT staging_w = 0u;
+            UINT staging_h = 0u;
             auto release_staging = [&]() {
                 if (staging != nullptr) { staging->Release(); staging = nullptr; }
-                staging_w = 0;
-                staging_h = 0;
+                staging_w = 0u;
+                staging_h = 0u;
             };
             auto rebuild = [&]() -> bool {
+                if (!have_d3d) return false;
                 release_staging();
                 if (dup != nullptr) { dup->Release(); dup = nullptr; }
                 IDXGIDevice* dxgi_dev = nullptr;
@@ -107,11 +274,14 @@ public:
 
             (void)rebuild();
             while (running_.load()) {
-                if (!dup) {
-                    if (!rebuild()) {
-                        std::this_thread::sleep_for(std::chrono::milliseconds(50));
-                        continue;
+                if (!dup && !rebuild()) {
+                    const auto start_t = std::chrono::steady_clock::now();
+                    VideoFrameRaw vf{};
+                    if (capture_gdi_frame(vf)) {
+                        cb(vf);
                     }
+                    std::this_thread::sleep_until(start_t + frame_interval);
+                    continue;
                 }
                 DXGI_OUTDUPL_FRAME_INFO info{};
                 IDXGIResource* res = nullptr;
@@ -129,16 +299,16 @@ public:
                     if (SUCCEEDED(res->QueryInterface(__uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&tex))) && tex) {
                         D3D11_TEXTURE2D_DESC td{};
                         tex->GetDesc(&td);
-                        if (cb && td.Width > 0 && td.Height > 0) {
+                        if (td.Width >= 64u && td.Height >= 64u) {
                             if (staging == nullptr || staging_w != td.Width || staging_h != td.Height) {
                                 release_staging();
                                 D3D11_TEXTURE2D_DESC sd{};
                                 sd.Width = td.Width;
                                 sd.Height = td.Height;
-                                sd.MipLevels = 1;
-                                sd.ArraySize = 1;
+                                sd.MipLevels = 1u;
+                                sd.ArraySize = 1u;
                                 sd.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
-                                sd.SampleDesc.Count = 1;
+                                sd.SampleDesc.Count = 1u;
                                 sd.Usage = D3D11_USAGE_STAGING;
                                 sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
                                 if (SUCCEEDED(device->CreateTexture2D(&sd, nullptr, &staging)) && staging != nullptr) {
@@ -149,22 +319,29 @@ public:
                             if (staging != nullptr && td.Format == DXGI_FORMAT_B8G8R8A8_UNORM) {
                                 ctx->CopyResource(staging, tex);
                                 D3D11_MAPPED_SUBRESOURCE mapped{};
-                                if (SUCCEEDED(ctx->Map(staging, 0, D3D11_MAP_READ, 0, &mapped))) {
-                                    VideoFrameRaw vf{};
-                                    vf.width = td.Width;
-                                    vf.height = td.Height;
-                                    vf.pts_us = steady_now_us();
-                                    const std::size_t row_bytes = static_cast<std::size_t>(td.Width) * 4u;
-                                    vf.bgra.resize(row_bytes * static_cast<std::size_t>(td.Height));
-                                    const auto* src = static_cast<const std::uint8_t*>(mapped.pData);
-                                    for (UINT y = 0; y < td.Height; ++y) {
-                                        std::memcpy(
-                                            vf.bgra.data() + static_cast<std::size_t>(y) * row_bytes,
-                                            src + static_cast<std::size_t>(y) * static_cast<std::size_t>(mapped.RowPitch),
-                                            row_bytes);
+                                if (SUCCEEDED(ctx->Map(staging, 0u, D3D11_MAP_READ, 0u, &mapped))) {
+                                    std::uint32_t dst_w = 0u;
+                                    std::uint32_t dst_h = 0u;
+                                    compute_target_size(td.Width, td.Height, dst_w, dst_h);
+                                    if (dst_w >= 64u && dst_h >= 64u) {
+                                        VideoFrameRaw vf{};
+                                        vf.width = dst_w;
+                                        vf.height = dst_h;
+                                        vf.pts_us = steady_now_us();
+                                        vf.bgra.resize(static_cast<std::size_t>(dst_w) * dst_h * 4u);
+                                        scale_bgra_bilinear(
+                                            static_cast<const std::uint8_t*>(mapped.pData),
+                                            td.Width,
+                                            td.Height,
+                                            mapped.RowPitch,
+                                            vf.bgra.data(),
+                                            dst_w,
+                                            dst_h);
+                                        ctx->Unmap(staging, 0u);
+                                        cb(vf);
+                                    } else {
+                                        ctx->Unmap(staging, 0u);
                                     }
-                                    ctx->Unmap(staging, 0);
-                                    cb(vf);
                                 }
                             }
                         }
@@ -264,8 +441,8 @@ public:
                         if (FAILED(capture_client->GetBuffer(&data, &num_frames, &flags, nullptr, nullptr))) break;
                         if (cb && num_frames > 0u && channels > 0u) {
                             AudioChunkPcm chunk{};
-                            chunk.sample_rate = sample_rate;
-                            chunk.channels = channels;
+                            chunk.sample_rate = static_cast<int>(sample_rate);
+                            chunk.channels = static_cast<int>(channels);
                             chunk.pts_us = steady_now_us();
                             const std::size_t sample_count = static_cast<std::size_t>(num_frames) * channels;
                             chunk.samples.resize(sample_count, 0);

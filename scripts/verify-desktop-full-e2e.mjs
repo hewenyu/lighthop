@@ -515,7 +515,7 @@ async function runDriverSuite(driver, pgBins, daemonPath, serverBin, relayBin) {
     const ctrlState = join(tempDir, 'ctrl-state')
     const hostState = join(tempDir, 'host-state')
     const desktop = Boolean(process.env.LH_TEST_HOST_DISPLAY)
-    const hostEnv = { ...process.env, LIGHTHOP_STATE_DIR: hostState }
+    const hostEnv = { ...process.env, LIGHTHOP_STATE_DIR: hostState, LIGHTHOP_DISABLE_OS_KEYCHAIN: '1' }
     if (desktop) {
       hostEnv.DISPLAY = process.env.LH_TEST_HOST_DISPLAY
       hostEnv.XAUTHORITY = process.env.LH_TEST_HOST_AUTHORITY
@@ -523,7 +523,7 @@ async function runDriverSuite(driver, pgBins, daemonPath, serverBin, relayBin) {
     const verifyDesktop = desktop ? startDesktopCheck(hostEnv, children, tempDir) : null
     const ctrlProc = attachStderrCapture(spawn(daemonPath, ['--endpoint-file', ctrlEpFile, '--max-lifetime-ms', '90000'], {
       stdio: ['pipe', 'ignore', 'pipe'],
-      env: { ...process.env, LIGHTHOP_STATE_DIR: ctrlState },
+      env: { ...process.env, LIGHTHOP_STATE_DIR: ctrlState, LIGHTHOP_DISABLE_OS_KEYCHAIN: '1' },
     }))
     const hostProc = attachStderrCapture(spawn(daemonPath, ['--endpoint-file', hostEpFile, '--max-lifetime-ms', '90000'], {
       stdio: ['pipe', 'ignore', 'pipe'],

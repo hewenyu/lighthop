@@ -138,6 +138,17 @@ add_executable(lighthop_ipc_daemon src/ipc_daemon.cpp)
 target_link_libraries(lighthop_ipc_daemon PRIVATE lighthop_core Threads::Threads)
 install(TARGETS lighthop_ipc_daemon RUNTIME DESTINATION . COMPONENT desktop)
 
+if(WIN32 AND NOT LIGHTHOP_CONTROLLER_ONLY)
+    add_executable(lighthop_win_launcher WIN32 src/platform/windows/win_launcher.cpp)
+    set_target_properties(lighthop_win_launcher PROPERTIES
+        OUTPUT_NAME Lighthop
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/launcher"
+    )
+    target_link_libraries(lighthop_win_launcher PRIVATE advapi32 bcrypt)
+    target_compile_options(lighthop_win_launcher PRIVATE $<$<BOOL:${MSVC}>:/W4>)
+    install(TARGETS lighthop_win_launcher RUNTIME DESTINATION . COMPONENT desktop)
+endif()
+
 if(MSVC)
     target_compile_options(lighthop_ipc_daemon PRIVATE /W4)
 else()
@@ -244,7 +255,8 @@ if(APPLE AND NOT IOS AND NOT LIGHTHOP_CONTROLLER_ONLY)
 endif()
 if(WIN32 AND NOT LIGHTHOP_CONTROLLER_ONLY)
     add_executable(windows_platform_test tests/windows_platform_test.cpp)
-    target_link_libraries(windows_platform_test PRIVATE lighthop_core advapi32)
+    target_include_directories(windows_platform_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_link_libraries(windows_platform_test PRIVATE lighthop_core advapi32 user32 gdi32 ws2_32)
     add_test(NAME windows_platform_test COMMAND windows_platform_test)
     list(APPEND _lighthop_test_targets windows_platform_test)
 endif()

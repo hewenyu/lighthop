@@ -138,6 +138,15 @@ std::optional<std::uint16_t> hid_to_win_scancode(std::uint16_t hid_usage, bool& 
     return std::nullopt;
 }
 
+std::optional<std::uint16_t> win_scancode_to_hid(std::uint16_t scancode, bool extended) noexcept {
+    for (const auto& p : kWinKeyMap) {
+        if (p.scancode == scancode && p.extended == extended) {
+            return p.hid;
+        }
+    }
+    return std::nullopt;
+}
+
 bool is_concealed_clipboard_type(std::string_view uti_or_format) noexcept {
     const std::string lower = to_lower_ascii(uti_or_format);
     return lower == "org.nspasteboard.concealedtype"
@@ -182,8 +191,10 @@ bool verify_unattended_auth_frame(
 }
 
 lh_error_t check_role_supported(std::uint32_t role) noexcept {
-    if (kControllerOnlyBuild && role == LH_ROLE_HOST) {
-        return LH_ERR_UNSUPPORTED_ROLE;
+    if constexpr (kControllerOnlyBuild) {
+        if (role == LH_ROLE_HOST) {
+            return LH_ERR_UNSUPPORTED_ROLE;
+        }
     }
     if (role != LH_ROLE_CONTROLLER && role != LH_ROLE_HOST) {
         return LH_ERR_INVALID_ARG;
@@ -231,12 +242,13 @@ public:
 #endif
 
 #ifndef LH_X11
-class NullSessionWindow final : public ISessionWindow {
+class NullSessionWindow final : public ViewerWindow {
 public:
     lh_error_t open(const std::string&, std::uint32_t, std::uint32_t) override { return LH_OK; }
     lh_error_t present(const VideoFrameRaw&) override { return LH_OK; }
     lh_error_t set_relative_mouse_lock(bool) override { return LH_OK; }
     void set_on_input_reset(std::function<void()> cb) override { on_reset_ = std::move(cb); }
+    bool process_events(const ViewerInput&) override { return true; }
     void close() noexcept override { if (on_reset_) on_reset_(); }
 private:
     std::function<void()> on_reset_;
@@ -309,7 +321,8 @@ std::unique_ptr<IVideoEncoder> create_platform_video_encoder() { return std::mak
 std::unique_ptr<IVideoDecoder> create_platform_video_decoder() { return std::make_unique<SyntheticDecoder>(); }
 #endif
 #ifndef LH_X11
-std::unique_ptr<ISessionWindow> create_platform_session_window() { return std::make_unique<NullSessionWindow>(); }
+std::unique_ptr<ViewerWindow> create_viewer_window() { return std::make_unique<NullSessionWindow>(); }
+std::unique_ptr<ISessionWindow> create_platform_session_window() { return create_viewer_window(); }
 #endif
 std::unique_ptr<IClipboardProvider> create_platform_clipboard_provider() { return std::make_unique<InMemoryClipboard>(); }
 #endif
