@@ -1,4 +1,8 @@
 cmake_minimum_required(VERSION 3.22)
+if(APPLE AND NOT CMAKE_SYSTEM_NAME STREQUAL "iOS")
+    set(CMAKE_OSX_DEPLOYMENT_TARGET "14.0" CACHE STRING "Minimum macOS deployment version")
+    set(CMAKE_SKIP_RPATH ON)
+endif()
 project(lighthop_core LANGUAGES C CXX)
 
 set(CMAKE_C_STANDARD 11)

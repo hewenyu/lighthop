@@ -12,7 +12,7 @@ Lighthop 最初仅在 Linux X11 上接入了 `DesktopStream` 编解码与独立�
 
 1. **统一 `ViewerWindow` 与 `DesktopStream` 边界**：将 `ViewerInput`、`ViewerWindow` 与 Windows/macOS 反查键码表上移至 `core/include/lighthop/platform.hpp`，通过 `LH_HAS_DESKTOP_VIEWER` 与 `LH_HAS_DESKTOP_HOST` 统一启用 Linux X11、Windows 与 macOS 桌面主控/被控路径，同时在 `LIGHTHOP_CONTROLLER_ONLY=ON` 时保持被控端物理裁剪。
 2. **Windows 原生实现与打包**：`win_codec.cpp` 接入系统 MediaFoundation `CMSH264EncoderMFT` / `CMSH264DecoderMFT` 低延迟 Annex-B 编解码（零第三方依赖）；`win_capture.cpp` 补充 1600×900 偶数缩放、GDI 回退与窗口站权限探测；`win_session_window.cpp` 实现 `ViewerWindow`；`keystore.cpp` 在 Session 0 下支持 `CRYPTPROTECT_LOCAL_MACHINE` 搭配受保护用户专属 DACL 回退；新增 Win32 GUI 启动器 `win_launcher.cpp` 与 `scripts/build-windows.ps1`、`scripts/verify-windows-package.ps1`。
-3. **macOS 原生实现与打包**：`macos_capture.mm` 将 ScreenCaptureKit 输出按比例限制在 1600×900 偶数分辨率；`macos_codec.mm` 缓存 SPS/PPS/VPS 避免关键帧重建 `VTDecompressionSession`；`macos_session_window.mm` 实现 `ViewerWindow`（Metal 渲染、键鼠/滚轮/Esc 解锁与失焦重置），并在 `ipc_daemon.cpp` 主线程泵送 `NSApplication`/`CFRunLoop` 消除 `dispatch_sync(dispatch_get_main_queue(), ...)` 死锁；`keystore.cpp` 检查默认 Keychain 解锁状态并禁用交互弹窗，避免无头 Runner 挂起；新增 Mach-O 启动器 `macos_launcher.cpp` 与 `scripts/build-macos.sh`、`scripts/verify-macos-package.sh`（ad-hoc 签名 + `ditto` 打包）。
+3. **macOS 原生实现与正式签名 DMG 打包**：`macos_capture.mm` 将 ScreenCaptureKit 输出按比例限制在 1600×900 偶数分辨率；`macos_codec.mm` 缓存 SPS/PPS/VPS 避免关键帧重建 `VTDecompressionSession`；`macos_session_window.mm` 实现 `ViewerWindow`（Metal 渲染、键鼠/滚轮/Esc 解锁与失焦重置），并在 `ipc_daemon.cpp` 主线程泵送 `NSApplication`/`CFRunLoop` 消除 `dispatch_sync(dispatch_get_main_queue(), ...)` 死锁；`keystore.cpp` 检查默认 Keychain 解锁状态并禁用交互弹窗，避免无头 Runner 挂起；CMake 固定 `14.0` 部署目标并禁绝对 RPATH；新增 Mach-O 启动器 `macos_launcher.cpp` 与 `scripts/build-macos.sh`、`scripts/verify-macos-package.sh`，PR 阶段执行无证书 Hardened Runtime DMG 校验，`v*` tag 阶段经 Kiln `macos-release` 临时 `$KILN_KEYCHAIN` 对 `.app` 与带 `/Applications` 快捷方式的 `.dmg` 依次完成 Developer ID 签名、Apple 公证与 `stapler` 装订。
 4. **全平台迁移至 Kiln CI、合并队列与自动发布**：以 `.kiln/workflows/{governance,ci,release}.yml`、`.kiln/merge.yml` 与 `.kiln/runtimes.lock` 替代 `.github/workflows/`，在自有 `linux/amd64`、`windows/amd64`（声明式 `msvc: x64`）与 `darwin/arm64` Runner 上执行全量测试、打包校验、自动合并队列与 `v*` tag 自动发版。
 
 ## Alternatives considered
@@ -24,5 +24,5 @@ Lighthop 最初仅在 Linux X11 上接入了 `DesktopStream` 编解码与独立�
 ## Consequences
 
 - Linux、Windows 与 macOS 三端共享同一套桌面主控/被控授权流程（`canShareDesktop`、`devices.set_host_enabled`、`desktop: true`）与启动器 `--until-stdin-closes` 生命周期契约。
-- `release.yml` 与 `merge.yml` 覆盖 `server-relay`（4 平台）、`Lighthop-linux-amd64.tar.gz`、`lighthop-android-arm64.apk`、`Lighthop-windows-amd64.zip` 与 `Lighthop-macos-arm64.zip` 并在合入 `main` 后自动打标发布。
-- macOS 分发包当前使用 ad-hoc 签名；正式公证上架前需在发布流程接入 Apple Developer ID 与 notarization。
+- `release.yml` 与 `merge.yml` 覆盖 `server-relay`（4 平台）、`Lighthop-linux-amd64.tar.gz`、`lighthop-android-arm64.apk`、`Lighthop-windows-amd64.zip` 与经公证的 `Lighthop-macos-arm64.dmg`，PR 隔离签名凭据，合入 `main` 自动打标后统一发布。
+- macOS `.app` 与 `.dmg` 均携带装订后的 Apple 公证票据、Hardened Runtime 与 `14.0` 最低版本一致性校验，脱离开发环境可直接通过 Gatekeeper。
