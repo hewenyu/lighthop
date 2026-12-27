@@ -2,6 +2,7 @@
 #include "lighthop/crypto.hpp"
 #include "lighthop/wire.hpp"
 
+#include <algorithm>
 #include <cstring>
 
 #ifdef _WIN32
@@ -359,52 +360,52 @@ lh_error_t TransportSession::discover_stun_endpoint(stun::Endpoint& out_mapped, 
     return LH_ERR_TIMEOUT;
 }
 
-lh_error_t TransportSession::prewarm_udp_relay(int timeout_ms) {
-    if (!cfg_.relay.enabled || relay_resolved_ip_.empty() || cfg_.relay.udp_port == 0u) {
+lh_error_t TransportSession::start_udp_bind(UdpBind& bind) {
+    if (!cfg_.relay.enabled || relay_resolved_ip_.empty() || cfg_.relay.udp_port == 0u || !udp_.is_open()) {
         return LH_ERR_INVALID_STATE;
     }
-    if (!udp_.is_open()) return LH_ERR_INVALID_STATE;
+    (void)crypto::random_bytes(bind.nonce.data(), bind.nonce.size());
+    const auto init = build_bind_init_frame(e2ee_->context().session_id, cfg_.relay.private_mode, cfg_.role, bind.nonce);
+    return udp_.send_to(relay_resolved_ip_, cfg_.relay.udp_port, init);
+}
 
-    std::array<std::uint8_t, 16> nonce{};
-    (void)crypto::random_bytes(nonce.data(), nonce.size());
-    const auto init_frame = build_bind_init_frame(e2ee_->context().session_id, cfg_.relay.private_mode, cfg_.role, nonce);
-    if (udp_.send_to(relay_resolved_ip_, cfg_.relay.udp_port, init_frame) != LH_OK) return LH_ERR_IO;
+std::optional<lh_error_t> TransportSession::handle_udp_bind_reply(UdpBind& bind, std::span<const std::uint8_t> raw) {
+    wire::Frame frame{};
+    if (wire::decode_frame(raw, frame) != wire::WireError::Ok || frame.header.session_tag != e2ee_->context().session_id
+        || frame.payload.size() < 2u || frame.payload[1] != static_cast<std::uint8_t>(cfg_.role)) return std::nullopt;
+    if (frame.header.type == wire::MessageType::BindCookie && frame.payload.size() == 54u && !bind.proof_sent
+        && std::equal(bind.nonce.begin(), bind.nonce.end(), frame.payload.begin() + 2)) {
+        const auto proof = build_bind_proof_frame(
+            e2ee_->context().session_id, cfg_.relay.private_mode, cfg_.role, bind.nonce,
+            read_u32_be(frame.payload.data() + 18), std::span<const std::uint8_t, 32>(frame.payload.data() + 22, 32u),
+            cfg_.relay.slot_secret, cfg_.relay.ticket);
+        if (udp_.send_to(relay_resolved_ip_, cfg_.relay.udp_port, proof) != LH_OK) return LH_ERR_IO;
+        bind.proof_sent = true;
+    } else if (frame.header.type == wire::MessageType::BindAck) {
+        if (frame.payload[0] != 0u) return LH_ERR_AUTH_FAILED;
+        if (bind.proof_sent) return LH_OK;
+    }
+    return std::nullopt;
+}
 
+lh_error_t TransportSession::prewarm_udp_relay(int timeout_ms) {
+    UdpBind bind;
+    const auto rc = start_udp_bind(bind);
+    if (rc != LH_OK) return rc;
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
     std::uint8_t buf[2048];
-    bool sent_proof = false;
     while (std::chrono::steady_clock::now() < deadline) {
         std::string sip;
         std::uint16_t sport = 0;
         const int n = udp_.recv_from(buf, sizeof(buf), sip, sport, 50);
-        if (n <= 0) continue;
-        wire::Frame frame{};
-        if (wire::decode_frame(std::span<const std::uint8_t>(buf, static_cast<std::size_t>(n)), frame) != wire::WireError::Ok) {
-            continue;
+        if (n <= 0 || !is_known_relay_source(sip, sport)) continue;
+        const auto result = handle_udp_bind_reply(bind, {buf, static_cast<std::size_t>(n)});
+        if (!result) continue;
+        if (*result == LH_OK) {
+            std::lock_guard lock(mu_);
+            udp_relay_bound_ = true;
         }
-        if (frame.header.session_tag != e2ee_->context().session_id) continue;
-        if (frame.header.type == wire::MessageType::BindCookie && frame.payload.size() == 54u && !sent_proof) {
-            const std::uint32_t ts_sec = read_u32_be(frame.payload.data() + 18);
-            std::span<const std::uint8_t, 32> cookie(frame.payload.data() + 22, 32u);
-            const auto proof = build_bind_proof_frame(
-                e2ee_->context().session_id,
-                cfg_.relay.private_mode,
-                cfg_.role,
-                nonce,
-                ts_sec,
-                cookie,
-                cfg_.relay.slot_secret,
-                cfg_.relay.ticket);
-            if (udp_.send_to(relay_resolved_ip_, cfg_.relay.udp_port, proof) != LH_OK) return LH_ERR_IO;
-            sent_proof = true;
-        } else if (frame.header.type == wire::MessageType::BindAck && frame.payload.size() >= 2u) {
-            if (frame.payload[0] == 0u) {
-                std::lock_guard<std::mutex> lock(mu_);
-                udp_relay_bound_ = true;
-                return LH_OK;
-            }
-            return LH_ERR_AUTH_FAILED;
-        }
+        return *result;
     }
     return LH_ERR_TIMEOUT;
 }
@@ -801,7 +802,7 @@ void TransportSession::handle_incoming_frame(
                     p2p_active_ip_ = src_ip;
                     p2p_active_port_ = src_port;
                 }
-                if (path_priority(from_kind) >= path_priority(active_path_) || active_path_ == PathKind::None) {
+                if (path_priority(from_kind) >= path_priority(active_path_) || now - last_rx_active_ >= cfg_.path_timeout) {
                     promote = true;
                 }
             }
@@ -848,34 +849,39 @@ void TransportSession::handle_incoming_frame(
 void TransportSession::check_liveness_and_fallback(std::chrono::steady_clock::time_point now) {
     PathKind active = PathKind::None;
     bool need_ping = false;
-    bool timed_out = false;
     PathKind fallback = PathKind::None;
-    std::function<void(PathKind)> cb;
+    bool rebind = false;
     {
-        std::lock_guard<std::mutex> lock(mu_);
+        std::lock_guard lock(mu_);
         active = active_path_;
-        if (grace_path_ != PathKind::None && now >= grace_until_) {
-            grace_path_ = PathKind::None;
-        }
+        if (grace_path_ != PathKind::None && now >= grace_until_) grace_path_ = PathKind::None;
         if (active == PathKind::None) return;
-        if (last_rx_active_ == std::chrono::steady_clock::time_point{}) {
-            last_rx_active_ = now;
+        if (now - last_rx_active_ < cfg_.path_timeout) {
+            next_relay_probe_ = {};
+            next_rebind_ = {};
+            rebind_.reset();
+        } else if (now >= next_relay_probe_) {
+            if (active == PathKind::P2P && udp_relay_bound_) {
+                fallback = PathKind::UdpRelay;
+                if (now >= next_rebind_) {
+                    rebind = true;
+                    next_rebind_ = now + std::chrono::seconds(2);
+                }
+            } else if (active != PathKind::WssRelay && wss_relay_bound_) {
+                fallback = PathKind::WssRelay;
+            }
+            next_relay_probe_ = now + cfg_.path_timeout;
         }
         if (now - last_ping_sent_ >= cfg_.ping_interval) {
             need_ping = true;
             last_ping_sent_ = now;
         }
-        if (now - last_rx_active_ >= cfg_.path_timeout) {
-            timed_out = true;
-            if (active == PathKind::P2P && udp_relay_bound_) fallback = PathKind::UdpRelay;
-            else if (active == PathKind::P2P && wss_relay_bound_) fallback = PathKind::WssRelay;
-            else if (active == PathKind::UdpRelay && wss_relay_bound_) fallback = PathKind::WssRelay;
-        }
-        if (timed_out && fallback != PathKind::None) {
-            cb = promote_path_locked(fallback, rtt_us_, now);
-        }
     }
-    if (cb) cb(fallback);
+    if (rebind) {
+        if (start_udp_bind(rebind_.emplace()) != LH_OK) rebind_.reset();
+    } else if (fallback != PathKind::None) {
+        (void)send_path_challenge(fallback);
+    }
 
     if (need_ping && e2ee_ && e2ee_->handshake_complete()) {
         std::uint8_t ts_buf[8];
@@ -908,7 +914,15 @@ lh_error_t TransportSession::poll_once(
             const int n = udp_.recv_from(buf, sizeof(buf), sip, sport, i == 0 && !wss_active ? timeout_ms : 0);
             if (n <= 0) break;
             const PathKind pk = is_known_relay_source(sip, sport) ? PathKind::UdpRelay : PathKind::P2P;
-            handle_incoming_frame(std::span<const std::uint8_t>(buf, static_cast<std::size_t>(n)), pk, sip, sport, on_app_frame);
+            const std::span<const std::uint8_t> raw(buf, static_cast<std::size_t>(n));
+            if (pk == PathKind::UdpRelay && rebind_) {
+                if (const auto result = handle_udp_bind_reply(*rebind_, raw)) {
+                    rebind_.reset();
+                    if (*result == LH_OK) (void)send_path_challenge(pk);
+                    continue;
+                }
+            }
+            handle_incoming_frame(raw, pk, sip, sport, on_app_frame);
         }
     }
 

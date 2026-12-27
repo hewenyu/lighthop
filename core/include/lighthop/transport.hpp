@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <functional>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <string>
 #include <vector>
@@ -142,6 +143,13 @@ public:
     void close() noexcept;
 
 private:
+    struct UdpBind {
+        std::array<std::uint8_t, 16> nonce{};
+        bool proof_sent = false;
+    };
+    lh_error_t start_udp_bind(UdpBind& bind);
+    std::optional<lh_error_t> handle_udp_bind_reply(UdpBind& bind, std::span<const std::uint8_t> raw);
+
     struct PendingChallenge {
         bool active = false;
         PathKind path = PathKind::None;
@@ -182,6 +190,9 @@ private:
     std::chrono::steady_clock::time_point grace_until_{};
     std::chrono::steady_clock::time_point last_rx_active_{};
     std::chrono::steady_clock::time_point last_ping_sent_{};
+    std::chrono::steady_clock::time_point next_relay_probe_{};
+    std::chrono::steady_clock::time_point next_rebind_{};
+    std::optional<UdpBind> rebind_;
 
     PendingChallenge pending_challenge_{};
     std::uint64_t rtt_us_ = 0;
