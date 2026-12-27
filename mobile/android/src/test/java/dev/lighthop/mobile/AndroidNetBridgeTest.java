@@ -111,10 +111,39 @@ public final class AndroidNetBridgeTest {
         }
     }
 
+    private static void checkHeaderInjectionRejected() {
+        String[] badHeaders = new String[]{"X-Test", "ok\r\nEvil: 1"};
+        byte[] http = AndroidNetBridge.httpRequest("GET", "http://127.0.0.1:1/test", badHeaders, null, "", true, 1000);
+        int status = ((http[0] & 0xFF) << 24) | ((http[1] & 0xFF) << 16) | ((http[2] & 0xFF) << 8) | (http[3] & 0xFF);
+        if (status != -1) {
+            throw new AssertionError("expected LH_ERR_INVALID_ARG for HTTP header CRLF, got " + status);
+        }
+        long ws = AndroidNetBridge.wsConnect("ws://127.0.0.1:1/relay", badHeaders, "", true, 1000);
+        if (ws != -1L) {
+            throw new AssertionError("expected LH_ERR_INVALID_ARG for WS header CRLF, got " + ws);
+        }
+    }
+
+    private static void checkFragmentedMessageAndInterleavedPing(Socket peer, long id) throws Exception {
+        var output = peer.getOutputStream();
+        output.write(new byte[]{0x02, 2, 1, 2});
+        output.write(new byte[]{(byte) 0x89, 1, 77});
+        output.write(new byte[]{0x00, 2, 3, 4});
+        output.write(new byte[]{(byte) 0x80, 1, 5});
+        output.flush();
+        byte[] msg = AndroidNetBridge.wsRecv(id, 500);
+        if (!Arrays.equals(msg, new byte[]{2, 1, 2, 3, 4, 5})) {
+            throw new AssertionError("bad fragmented reassembly: " + Arrays.toString(msg));
+        }
+        expectByteFrame(new DataInputStream(peer.getInputStream()), 0xA, 77);
+    }
+
     public static void main(String[] args) throws Exception {
+        checkHeaderInjectionRejected();
         withPeer(AndroidNetBridgeTest::checkBackpressure);
         withPeer(AndroidNetBridgeTest::checkWriteOrder);
         withPeer(AndroidNetBridgeTest::checkReadTimeoutAndPing);
-        System.out.println("Android WebSocket backpressure, write order, close, ping and partial-frame tests passed");
+        withPeer(AndroidNetBridgeTest::checkFragmentedMessageAndInterleavedPing);
+        System.out.println("Android WebSocket header validation, backpressure, write order, close, ping, fragmentation and partial-frame tests passed");
     }
 }

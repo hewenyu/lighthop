@@ -67,7 +67,7 @@ bool probe_gdi_screen_readable() noexcept {
 }
 
 void compute_target_size(std::uint32_t src_w, std::uint32_t src_h, std::uint32_t& out_w, std::uint32_t& out_h) noexcept {
-    const double scale = std::min({1.0, 1600.0 / static_cast<double>(src_w), 900.0 / static_cast<double>(src_h)});
+    const double scale = std::min({1.0, 1920.0 / static_cast<double>(src_w), 1080.0 / static_cast<double>(src_h)});
     out_w = static_cast<std::uint32_t>(static_cast<double>(src_w) * scale) & ~1u;
     out_h = static_cast<std::uint32_t>(static_cast<double>(src_h) * scale) & ~1u;
 }
@@ -88,25 +88,45 @@ void scale_bgra_bilinear(
         }
         return;
     }
+    std::vector<std::uint32_t> x0_lut(dst_w);
+    std::vector<std::uint32_t> x1_lut(dst_w);
+    std::vector<std::uint32_t> wx_lut(dst_w);
+    for (std::uint32_t x = 0u; x < dst_w; ++x) {
+        const std::int64_t num = (static_cast<std::int64_t>(x) * 2 + 1) * src_w - dst_w;
+        const std::int64_t denom = static_cast<std::int64_t>(dst_w) * 2;
+        if (num <= 0) {
+            x0_lut[x] = 0u;
+            x1_lut[x] = 0u;
+            wx_lut[x] = 0u;
+        } else {
+            const std::uint32_t fx256 = static_cast<std::uint32_t>((num * 256) / denom);
+            const std::uint32_t x0 = std::min(src_w - 1u, fx256 >> 8);
+            x0_lut[x] = x0;
+            x1_lut[x] = std::min(src_w - 1u, x0 + 1u);
+            wx_lut[x] = (x0 == src_w - 1u) ? 0u : (fx256 & 0xFFu);
+        }
+    }
+    const std::int64_t y_denom = static_cast<std::int64_t>(dst_h) * 2;
     for (std::uint32_t y = 0u; y < dst_h; ++y) {
-        const double fy = (static_cast<double>(y) + 0.5) * static_cast<double>(src_h) / static_cast<double>(dst_h) - 0.5;
-        const std::uint32_t y0 = fy <= 0.0 ? 0u : std::min(src_h - 1u, static_cast<std::uint32_t>(fy));
-        const std::uint32_t y1 = std::min(src_h - 1u, y0 + 1u);
-        const std::uint32_t wy = fy <= 0.0 ? 0u : static_cast<std::uint32_t>((fy - static_cast<double>(y0)) * 256.0);
+        const std::int64_t y_num = (static_cast<std::int64_t>(y) * 2 + 1) * src_h - dst_h;
+        std::uint32_t y0 = 0u, y1 = 0u, wy = 0u;
+        if (y_num > 0) {
+            const std::uint32_t fy256 = static_cast<std::uint32_t>((y_num * 256) / y_denom);
+            y0 = std::min(src_h - 1u, fy256 >> 8);
+            y1 = std::min(src_h - 1u, y0 + 1u);
+            wy = (y0 == src_h - 1u) ? 0u : (fy256 & 0xFFu);
+        }
         const std::uint32_t iwy = 256u - wy;
         const std::uint8_t* row0 = src + static_cast<std::size_t>(y0) * src_stride;
         const std::uint8_t* row1 = src + static_cast<std::size_t>(y1) * src_stride;
         std::uint8_t* out = dst + static_cast<std::size_t>(y) * dst_w * 4u;
         for (std::uint32_t x = 0u; x < dst_w; ++x) {
-            const double fx = (static_cast<double>(x) + 0.5) * static_cast<double>(src_w) / static_cast<double>(dst_w) - 0.5;
-            const std::uint32_t x0 = fx <= 0.0 ? 0u : std::min(src_w - 1u, static_cast<std::uint32_t>(fx));
-            const std::uint32_t x1 = std::min(src_w - 1u, x0 + 1u);
-            const std::uint32_t wx = fx <= 0.0 ? 0u : static_cast<std::uint32_t>((fx - static_cast<double>(x0)) * 256.0);
+            const std::uint32_t wx = wx_lut[x];
             const std::uint32_t iwx = 256u - wx;
-            const std::uint8_t* p00 = row0 + static_cast<std::size_t>(x0) * 4u;
-            const std::uint8_t* p10 = row0 + static_cast<std::size_t>(x1) * 4u;
-            const std::uint8_t* p01 = row1 + static_cast<std::size_t>(x0) * 4u;
-            const std::uint8_t* p11 = row1 + static_cast<std::size_t>(x1) * 4u;
+            const std::uint8_t* p00 = row0 + static_cast<std::size_t>(x0_lut[x]) * 4u;
+            const std::uint8_t* p10 = row0 + static_cast<std::size_t>(x1_lut[x]) * 4u;
+            const std::uint8_t* p01 = row1 + static_cast<std::size_t>(x0_lut[x]) * 4u;
+            const std::uint8_t* p11 = row1 + static_cast<std::size_t>(x1_lut[x]) * 4u;
             for (int c = 0; c < 4; ++c) {
                 const std::uint32_t top = p00[c] * iwx + p10[c] * wx;
                 const std::uint32_t bot = p01[c] * iwx + p11[c] * wx;
@@ -114,6 +134,70 @@ void scale_bgra_bilinear(
             }
         }
     }
+}
+
+void composite_cursor_bgra(VideoFrameRaw& vf, std::uint32_t src_w, std::uint32_t src_h) noexcept {
+    CURSORINFO ci{};
+    ci.cbSize = sizeof(ci);
+    if (!::GetCursorInfo(&ci) || (ci.flags & CURSOR_SHOWING) == 0u || !ci.hCursor) return;
+    if (src_w == 0u || src_h == 0u || vf.width == 0u || vf.height == 0u) return;
+    ICONINFO ii{};
+    int cx = ci.ptScreenPos.x;
+    int cy = ci.ptScreenPos.y;
+    if (::GetIconInfo(ci.hCursor, &ii)) {
+        cx -= static_cast<int>(ii.xHotspot);
+        cy -= static_cast<int>(ii.yHotspot);
+        if (ii.hbmMask) (void)::DeleteObject(ii.hbmMask);
+        if (ii.hbmColor) (void)::DeleteObject(ii.hbmColor);
+    }
+    const int dst_x = static_cast<int>((static_cast<std::int64_t>(cx) * vf.width) / src_w);
+    const int dst_y = static_cast<int>((static_cast<std::int64_t>(cy) * vf.height) / src_h);
+    constexpr int kSize = 32;
+    HDC sdc = ::GetDC(nullptr);
+    if (!sdc) return;
+    HDC mdc = ::CreateCompatibleDC(sdc);
+    if (!mdc) {
+        (void)::ReleaseDC(nullptr, sdc);
+        return;
+    }
+    BITMAPINFO bmi{};
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = kSize;
+    bmi.bmiHeader.biHeight = -kSize;
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+    void* bits = nullptr;
+    HBITMAP dib = ::CreateDIBSection(sdc, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0u);
+    if (dib && bits) {
+        HGDIOBJ old = ::SelectObject(mdc, dib);
+        auto* cbuf = static_cast<std::uint8_t*>(bits);
+        for (int y = 0; y < kSize; ++y) {
+            const int py = dst_y + y;
+            if (py < 0 || py >= static_cast<int>(vf.height)) continue;
+            for (int x = 0; x < kSize; ++x) {
+                const int px = dst_x + x;
+                if (px < 0 || px >= static_cast<int>(vf.width)) continue;
+                std::memcpy(cbuf + (y * kSize + x) * 4,
+                    vf.bgra.data() + (static_cast<std::size_t>(py) * vf.width + px) * 4u, 4u);
+            }
+        }
+        (void)::DrawIconEx(mdc, 0, 0, ci.hCursor, 0, 0, 0, nullptr, DI_NORMAL);
+        for (int y = 0; y < kSize; ++y) {
+            const int py = dst_y + y;
+            if (py < 0 || py >= static_cast<int>(vf.height)) continue;
+            for (int x = 0; x < kSize; ++x) {
+                const int px = dst_x + x;
+                if (px < 0 || px >= static_cast<int>(vf.width)) continue;
+                std::memcpy(vf.bgra.data() + (static_cast<std::size_t>(py) * vf.width + px) * 4u,
+                    cbuf + (y * kSize + x) * 4, 4u);
+            }
+        }
+        (void)::SelectObject(mdc, old);
+        (void)::DeleteObject(dib);
+    }
+    (void)::DeleteDC(mdc);
+    (void)::ReleaseDC(nullptr, sdc);
 }
 
 void draw_cursor_on_dc(HDC dc, int origin_x, int origin_y) noexcept {
@@ -271,6 +355,7 @@ public:
             };
 
             (void)rebuild();
+            VideoFrameRaw last_dxgi_frame{};
             while (running_.load()) {
                 if (!dup && !rebuild()) {
                     const auto start_t = std::chrono::steady_clock::now();
@@ -290,6 +375,10 @@ public:
                     continue;
                 }
                 if (hr == DXGI_ERROR_WAIT_TIMEOUT) {
+                    if (!last_dxgi_frame.bgra.empty()) {
+                        last_dxgi_frame.pts_us = steady_now_us();
+                        cb(last_dxgi_frame);
+                    }
                     continue;
                 }
                 if (SUCCEEDED(hr) && res != nullptr) {
@@ -336,6 +425,8 @@ public:
                                             dst_w,
                                             dst_h);
                                         ctx->Unmap(staging, 0u);
+                                        composite_cursor_bgra(vf, td.Width, td.Height);
+                                        last_dxgi_frame = vf;
                                         cb(vf);
                                     } else {
                                         ctx->Unmap(staging, 0u);

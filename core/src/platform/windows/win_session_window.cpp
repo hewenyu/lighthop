@@ -39,6 +39,12 @@ public:
         close();
         if (width == 0u || height == 0u) return LH_ERR_INVALID_ARG;
 
+        using SetThreadDpiFn = DPI_AWARENESS_CONTEXT(WINAPI*)(DPI_AWARENESS_CONTEXT);
+        if (HMODULE user32 = ::GetModuleHandleW(L"user32.dll")) {
+            auto fn = reinterpret_cast<SetThreadDpiFn>(::GetProcAddress(user32, "SetThreadDpiAwarenessContext"));
+            if (fn != nullptr) (void)fn(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        }
+
         HINSTANCE inst = ::GetModuleHandleW(nullptr);
         WNDCLASSW wc{};
         wc.lpfnWndProc = &WinSessionWindow::wnd_proc;
@@ -200,36 +206,55 @@ private:
         const int dst_h = rc.bottom - rc.top;
         if (dst_w <= 0 || dst_h <= 0) return;
 
+        HDC target = dc;
+        HDC mem_dc = ::CreateCompatibleDC(dc);
+        HBITMAP mem_bmp = mem_dc ? ::CreateCompatibleBitmap(dc, dst_w, dst_h) : nullptr;
+        HGDIOBJ old_obj = nullptr;
+        if (mem_dc && mem_bmp) {
+            old_obj = ::SelectObject(mem_dc, mem_bmp);
+            target = mem_dc;
+        }
+
         HBRUSH bg = ::CreateSolidBrush(kBackgroundColor);
         if (bg) {
-            (void)::FillRect(dc, &rc, bg);
+            (void)::FillRect(target, &rc, bg);
             (void)::DeleteObject(bg);
         }
 
-        std::lock_guard<std::mutex> lock(frame_mu_);
-        if (frame_w_ == 0u || frame_h_ == 0u || frame_bgra_.empty()) return;
-        const auto fit = compute_aspect_fit_rect(dst_w, dst_h, frame_w_, frame_h_);
-        const int fit_x = static_cast<int>(std::lround(fit.x));
-        const int fit_y = static_cast<int>(std::lround(fit.y));
-        const int fit_w = std::max(1, static_cast<int>(std::lround(fit.width)));
-        const int fit_h = std::max(1, static_cast<int>(std::lround(fit.height)));
+        {
+            std::lock_guard<std::mutex> lock(frame_mu_);
+            if (frame_w_ != 0u && frame_h_ != 0u && !frame_bgra_.empty()) {
+                const auto fit = compute_aspect_fit_rect(dst_w, dst_h, frame_w_, frame_h_);
+                const int fit_x = static_cast<int>(std::lround(fit.x));
+                const int fit_y = static_cast<int>(std::lround(fit.y));
+                const int fit_w = std::max(1, static_cast<int>(std::lround(fit.width)));
+                const int fit_h = std::max(1, static_cast<int>(std::lround(fit.height)));
 
-        BITMAPINFO bmi{};
-        bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-        bmi.bmiHeader.biWidth = static_cast<LONG>(frame_w_);
-        bmi.bmiHeader.biHeight = -static_cast<LONG>(frame_h_);
-        bmi.bmiHeader.biPlanes = 1;
-        bmi.bmiHeader.biBitCount = 32;
-        bmi.bmiHeader.biCompression = BI_RGB;
-        (void)::SetStretchBltMode(dc, HALFTONE);
-        (void)::StretchDIBits(
-            dc,
-            fit_x, fit_y, fit_w, fit_h,
-            0, 0, static_cast<int>(frame_w_), static_cast<int>(frame_h_),
-            frame_bgra_.data(),
-            &bmi,
-            DIB_RGB_COLORS,
-            SRCCOPY);
+                BITMAPINFO bmi{};
+                bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+                bmi.bmiHeader.biWidth = static_cast<LONG>(frame_w_);
+                bmi.bmiHeader.biHeight = -static_cast<LONG>(frame_h_);
+                bmi.bmiHeader.biPlanes = 1;
+                bmi.bmiHeader.biBitCount = 32;
+                bmi.bmiHeader.biCompression = BI_RGB;
+                (void)::SetStretchBltMode(target, HALFTONE);
+                (void)::StretchDIBits(
+                    target,
+                    fit_x, fit_y, fit_w, fit_h,
+                    0, 0, static_cast<int>(frame_w_), static_cast<int>(frame_h_),
+                    frame_bgra_.data(),
+                    &bmi,
+                    DIB_RGB_COLORS,
+                    SRCCOPY);
+            }
+        }
+
+        if (target == mem_dc) {
+            (void)::BitBlt(dc, 0, 0, dst_w, dst_h, mem_dc, 0, 0, SRCCOPY);
+            (void)::SelectObject(mem_dc, old_obj);
+        }
+        if (mem_bmp) (void)::DeleteObject(mem_bmp);
+        if (mem_dc) (void)::DeleteDC(mem_dc);
     }
 
     void trigger_input_reset() noexcept {
@@ -305,6 +330,8 @@ private:
                     self->view_w_ = std::max(1, static_cast<int>(LOWORD(lp)));
                     self->view_h_ = std::max(1, static_cast<int>(HIWORD(lp)));
                     return 0;
+                case WM_ERASEBKGND:
+                    return 1;
                 case WM_PAINT: {
                     PAINTSTRUCT ps{};
                     HDC dc = ::BeginPaint(hwnd, &ps);
@@ -335,20 +362,25 @@ private:
                         self->focused_ = true;
                     }
                     return 0;
-                case WM_MOUSEMOVE:
-                    if (self->active_input_ && self->active_input_->pointer) {
-                        const int x = GET_X_LPARAM(lp);
-                        const int y = GET_Y_LPARAM(lp);
-                        if (self->locked_) {
-                            const int dx = x - self->view_w_ / 2;
-                            const int dy = y - self->view_h_ / 2;
+                case WM_INPUT: {
+                    if (self->locked_ && self->active_input_ && self->active_input_->pointer) {
+                        RAWINPUT raw{};
+                        UINT size = sizeof(raw);
+                        if (::GetRawInputData(reinterpret_cast<HRAWINPUT>(lp), RID_INPUT, &raw, &size, sizeof(RAWINPUTHEADER)) != static_cast<UINT>(-1)
+                            && raw.header.dwType == RIM_TYPEMOUSE
+                            && (raw.data.mouse.usFlags & MOUSE_MOVE_ABSOLUTE) == 0u) {
+                            const int dx = static_cast<int>(raw.data.mouse.lLastX);
+                            const int dy = static_cast<int>(raw.data.mouse.lLastY);
                             if (dx != 0 || dy != 0) {
                                 self->active_input_->pointer({LH_POINTER_RELATIVE, dx, dy});
-                                self->center_cursor();
                             }
-                        } else {
-                            (void)self->emit_absolute_point(x, y);
                         }
+                    }
+                    break;
+                }
+                case WM_MOUSEMOVE:
+                    if (!self->locked_ && self->active_input_ && self->active_input_->pointer) {
+                        (void)self->emit_absolute_point(GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
                     }
                     return 0;
                 case WM_LBUTTONDOWN:
@@ -385,6 +417,7 @@ private:
                     return 0;
                 case WM_KEYDOWN:
                 case WM_SYSKEYDOWN:
+                    if ((static_cast<std::uint64_t>(lp) & (1ull << 30)) != 0u) return 0;
                     self->handle_key(lp, true);
                     return 0;
                 case WM_KEYUP:

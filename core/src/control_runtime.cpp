@@ -1022,6 +1022,21 @@ bool ControlRuntime::start_session_pump(
         if (inject_input) sink.injector = platform::create_platform_input_injector();
         input::AntiStuckKeyLedger ledger;
 #endif
+#if LH_HAS_DESKTOP_HOST || LH_HAS_DESKTOP_VIEWER
+        std::unique_ptr<platform::IClipboardProvider> clip_provider;
+        std::uint64_t last_clip_poll = steady_now_us();
+        std::uint64_t last_clip_seq = 0;
+        if (desktop) {
+            clip_provider = platform::create_platform_clipboard_provider();
+            if (clip_provider) {
+                std::string seed_text;
+                bool seed_sensitive = false;
+                if (clip_provider->read_text(seed_text, last_clip_seq, seed_sensitive) != LH_OK) {
+                    last_clip_seq = 0;
+                }
+            }
+        }
+#endif
         auto last_emit = steady_now_us();
         auto last_received = last_emit;
         auto last_ctrl_hold = last_emit;
@@ -1078,6 +1093,18 @@ bool ControlRuntime::start_session_pump(
                 st = clipboard_.ingest_inbound_chunk(payload, text, timestamp);
             }
             if (st == clipboard::SyncStatus::Accepted) {
+#if LH_HAS_DESKTOP_HOST || LH_HAS_DESKTOP_VIEWER
+                if (clip_provider) {
+                    std::uint64_t applied_seq = 0;
+                    if (clip_provider->write_text(text, applied_seq) == LH_OK) {
+                        std::lock_guard lock(session_mu_);
+                        if (session_gen_.load() == generation) {
+                            clipboard_.mark_host_applied(text, applied_seq);
+                        }
+                        last_clip_seq = applied_seq;
+                    }
+                }
+#endif
                 broadcast_event("clipboard.received", "\"text\":" + ipc_json::escape_string(text));
             }
         };
@@ -1129,6 +1156,50 @@ bool ControlRuntime::start_session_pump(
             if (peer_ended) break;
 
             const auto now = steady_now_us();
+#if LH_HAS_DESKTOP_HOST || LH_HAS_DESKTOP_VIEWER
+            if (clip_provider && now - last_clip_poll >= 500000u) {
+                last_clip_poll = now;
+                std::string clip_text;
+                std::uint64_t clip_seq = 0;
+                bool clip_sensitive = false;
+                if (clip_provider->read_text(clip_text, clip_seq, clip_sensitive) == LH_OK && clip_seq != last_clip_seq) {
+                    last_clip_seq = clip_seq;
+                    if (!clip_text.empty()) {
+                        std::vector<clipboard::OutgoingChunk> chunks;
+                        clipboard::SyncStatus cst;
+                        {
+                            std::lock_guard lock(session_mu_);
+                            if (session_gen_.load() != generation) break;
+                            cst = clipboard_.prepare_outbound(clip_text, clip_seq, clip_sensitive, chunks, now);
+                        }
+                        if (cst == clipboard::SyncStatus::Accepted && !chunks.empty()) {
+                            const std::uint64_t now_ms = now / 1000u;
+                            bool ok = true;
+                            {
+                                std::lock_guard<std::mutex> mlock(mux_mu_);
+                                if (mux_.queued_count(mux::Lane::BulkClipboard) + chunks.size() > mux::kMaxPendingPerLane) {
+                                    ok = false;
+                                } else {
+                                    for (const auto& c : chunks) {
+                                        const auto wrapped = wrap_mux_payload(e2ee::kInnerAppData, c.bytes);
+                                        if (!mux_.send_reliable(mux::Lane::BulkClipboard, wrapped, now_ms)) {
+                                            ok = false;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            if (!ok) {
+                                std::lock_guard lock(session_mu_);
+                                if (session_gen_.load() == generation) clipboard_.outbound_failed();
+                            } else {
+                                flush_mux_tx(*session, mux::kMaxInflightBulk);
+                            }
+                        }
+                    }
+                }
+            }
+#endif
             flush_mux_tx(*session, 32u);
             if (!host && now - last_ctrl_hold >= kInputHoldIntervalUs) {
                 std::set<std::uint16_t> held_keys;
