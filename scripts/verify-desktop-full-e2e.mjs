@@ -600,6 +600,9 @@ async function runDriverSuite(driver, pgBins, daemonPath, serverBin, relayBin) {
       throw new Error(`[${driver}] expected P2P 直连, got ${p2pMetrics.path}`)
     }
     if (verifyDesktop) await verifyDesktop(ctrl, p2pMetrics.path)
+    const canaryUdp = 'CANARY_CLIPBOARD_E2EE_9917'
+    await ctrl.request('session.send_clipboard', { text: canaryUdp })
+    await host.waitForEvent(e => e.event === 'clipboard.received' && e.text === canaryUdp, 5000, 'P2P clipboard')
     const rHealth1 = await waitForHealth(`http://127.0.0.1:${relayHttpPort}/healthz`, relayProc, 'lighthop-relay')
     if (rHealth1.forwarded_business_bytes !== 0) {
       throw new Error(`[${driver}] expected 0 forwarded_business_bytes on P2P, got ${rHealth1.forwarded_business_bytes}`)
@@ -617,10 +620,12 @@ async function runDriverSuite(driver, pgBins, daemonPath, serverBin, relayBin) {
       throw new Error(`[${driver}] expected UDP Relay, got ${udpMetrics.path}`)
     }
     if (verifyDesktop) await verifyDesktop(ctrl, udpMetrics.path)
-    const canaryUdp = 'CANARY_CLIPBOARD_E2EE_9917'
     host.events.length = 0
-    await ctrl.request('session.send_clipboard', { text: canaryUdp })
-    await host.waitForEvent((e) => e.event === 'clipboard.received' && e.text === canaryUdp, 5000, 'UDP Relay canary clipboard')
+    const resent = await ctrl.request('session.send_clipboard', { text: canaryUdp })
+    if (!resent.sent) throw new Error('Identical text suppressed across sessions')
+    await host.waitForEvent(e => e.event === 'clipboard.received' && e.text === canaryUdp, 5000, 'same clipboard text after reconnect')
+    const duplicate = await ctrl.request('session.send_clipboard', { text: canaryUdp })
+    if (duplicate.sent) throw new Error('Duplicate reported as sent within the same session')
     assertNoPlaintextCanary(relayProxy.captured, canaryUdp)
     const rHealth2 = await waitForHealth(`http://127.0.0.1:${relayHttpPort}/healthz`, relayProc, 'lighthop-relay')
     if (!(rHealth2.forwarded_business_bytes > 0)) {

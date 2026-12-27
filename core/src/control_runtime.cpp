@@ -881,7 +881,8 @@ bool ControlRuntime::start_session_pump(
                 std::string text;
                 clipboard::SyncStatus st;
                 {
-                    std::lock_guard<std::mutex> clock(clip_mu_);
+                    std::lock_guard lock(session_mu_);
+                    if (session_gen_.load() != generation) return;
                     st = clipboard_.ingest_inbound_chunk(f.payload, text);
                 }
                 if (st == clipboard::SyncStatus::Accepted) {
@@ -950,6 +951,7 @@ void ControlRuntime::stop_active_session(bool notify_peer, std::string_view expe
         if (!expected_id.empty() && expected_id != active_session_id_hex_) return;
         session_gen_.fetch_add(1u);
         old_t = std::move(active_transport_);
+        clipboard_ = {};
         old_sid = std::move(active_session_id_hex_);
         old_peer = metrics_.peer_device_id;
         if (pump_thread_.get_id() != std::this_thread::get_id()) old_th = std::move(pump_thread_);
@@ -1264,11 +1266,15 @@ lh_error_t ControlRuntime::set_session_controls(
     return LH_OK;
 }
 
-lh_error_t ControlRuntime::send_clipboard_text(std::string_view utf8_text) {
+lh_error_t ControlRuntime::send_clipboard_text(std::string_view utf8_text, bool& sent) {
+    sent = false;
+    std::shared_ptr<transport::TransportSession> t;
     std::vector<clipboard::OutgoingChunk> chunks;
     clipboard::SyncStatus st;
     {
-        std::lock_guard<std::mutex> lock(clip_mu_);
+        std::lock_guard lock(session_mu_);
+        t = active_transport_;
+        if (!t) return LH_ERR_INVALID_STATE;
         st = clipboard_.prepare_outbound(utf8_text, 0u, false, chunks);
     }
     if (st == clipboard::SyncStatus::RejectedOversize || st == clipboard::SyncStatus::RejectedInvalidUtf8) {
@@ -1276,16 +1282,15 @@ lh_error_t ControlRuntime::send_clipboard_text(std::string_view utf8_text) {
     }
     if (st != clipboard::SyncStatus::Accepted) return LH_OK;
 
-    std::shared_ptr<transport::TransportSession> t;
-    {
-        std::lock_guard<std::mutex> lock(session_mu_);
-        t = active_transport_;
-    }
-    if (!t) return LH_ERR_INVALID_STATE;
     for (const auto& c : chunks) {
         const lh_error_t rc = t->send_app_data(e2ee::kInnerAppData, c.bytes);
-        if (rc != LH_OK) return rc;
+        if (rc != LH_OK) {
+            std::lock_guard lock(session_mu_);
+            if (active_transport_ == t) clipboard_.outbound_failed();
+            return rc;
+        }
     }
+    sent = true;
     return LH_OK;
 }
 

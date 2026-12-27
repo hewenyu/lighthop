@@ -1546,11 +1546,12 @@ struct IpcServer::Impl {
             if (!text_v || !text_v->is_string()) {
                 reply = make_error_json(id_json, LH_ERR_INVALID_ARG, "missing text");
             } else {
-                const lh_error_t rc = engine->ensure_control_runtime().send_clipboard_text(text_v->as_string());
+                bool sent = false;
+                const lh_error_t rc = engine->ensure_control_runtime().send_clipboard_text(text_v->as_string(), sent);
                 if (rc != LH_OK) {
                     reply = make_error_json(id_json, rc, error_message_for_code(rc));
                 } else {
-                    reply = make_result_json(id_json, "{\"sent\":true}");
+                    reply = make_result_json(id_json, sent ? "{\"sent\":true}" : "{\"sent\":false}");
                 }
             }
         } else if (method == "session.probe_p2p") {
