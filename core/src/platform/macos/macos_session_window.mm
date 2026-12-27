@@ -104,17 +104,25 @@
 }
 
 - (void)otherMouseDown:(NSEvent*)event {
-    if (event.buttonNumber == 2 && self.onMouseButton) {
-        const NSPoint loc = [self convertPoint:event.locationInWindow fromView:nil];
-        self.onMouseButton(loc, lighthop::input::kMouseMiddle, true);
-    }
+    if (!self.onMouseButton) return;
+    std::uint8_t bit = 0;
+    if (event.buttonNumber == 2) bit = lighthop::input::kMouseMiddle;
+    else if (event.buttonNumber == 3) bit = lighthop::input::kMouseBack;
+    else if (event.buttonNumber == 4) bit = lighthop::input::kMouseFwd;
+    else return;
+    const NSPoint loc = [self convertPoint:event.locationInWindow fromView:nil];
+    self.onMouseButton(loc, bit, true);
 }
 
 - (void)otherMouseUp:(NSEvent*)event {
-    if (event.buttonNumber == 2 && self.onMouseButton) {
-        const NSPoint loc = [self convertPoint:event.locationInWindow fromView:nil];
-        self.onMouseButton(loc, lighthop::input::kMouseMiddle, false);
-    }
+    if (!self.onMouseButton) return;
+    std::uint8_t bit = 0;
+    if (event.buttonNumber == 2) bit = lighthop::input::kMouseMiddle;
+    else if (event.buttonNumber == 3) bit = lighthop::input::kMouseBack;
+    else if (event.buttonNumber == 4) bit = lighthop::input::kMouseFwd;
+    else return;
+    const NSPoint loc = [self convertPoint:event.locationInWindow fromView:nil];
+    self.onMouseButton(loc, bit, false);
 }
 
 - (void)scrollWheel:(NSEvent*)event {
@@ -422,6 +430,14 @@ public:
     }
 
     lh_error_t set_relative_mouse_lock(bool locked) override {
+        if (locked) {
+            if (window_ == nil) return LH_ERR_INVALID_STATE;
+            __block BOOL is_key = NO;
+            NSWindow* w = window_;
+            if ([NSThread isMainThread]) is_key = w.isKeyWindow;
+            else dispatch_sync(dispatch_get_main_queue(), ^{ is_key = w.isKeyWindow; });
+            if (!is_key) locked = false;
+        }
         if (locked_.load(std::memory_order_acquire) == locked) return LH_OK;
         locked_.store(locked, std::memory_order_release);
         const CGError err = CGAssociateMouseAndMouseCursorPosition(!locked);

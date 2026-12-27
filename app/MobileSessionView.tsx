@@ -1,4 +1,4 @@
-import { effect, nativeComponent, platform, Scroll, signal, Text, View, windowSize } from "nsh";
+import { cleanup, effect, nativeComponent, platform, Scroll, signal, Text, View, windowSize } from "nsh";
 import { BackHandler } from "nsh/mobile";
 import { Icon, type SymbolName } from "./Design";
 import {
@@ -50,9 +50,28 @@ const editing = [
   { id: "space", label: "空格", hidUsage: 44 },
 ];
 const functions = SPECIAL_KEYS.filter((key) => key.id.startsWith("f"));
-const letters = Array.from("ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890", (label, i) => ({
-  id: label.toLowerCase(), label, hidUsage: i + 4,
+const digits = Array.from("1234567890", (label, i) => ({
+  id: label, label, hidUsage: 0x1e + i,
 }));
+const letters = [
+  ...digits,
+  ...Array.from("QWERTYUIOPASDFGHJKLZXCVBNM", (label) => ({
+    id: label.toLowerCase(), label, hidUsage: 0x04 + label.charCodeAt(0) - 65,
+  })),
+];
+const symbols = [
+  { id: "minus", label: "-", hidUsage: 0x2d },
+  { id: "equal", label: "=", hidUsage: 0x2e },
+  { id: "lbracket", label: "[", hidUsage: 0x2f },
+  { id: "rbracket", label: "]", hidUsage: 0x30 },
+  { id: "backslash", label: "\\", hidUsage: 0x31 },
+  { id: "semicolon", label: ";", hidUsage: 0x33 },
+  { id: "quote", label: "'", hidUsage: 0x34 },
+  { id: "grave", label: "`", hidUsage: 0x35 },
+  { id: "comma", label: ",", hidUsage: 0x36 },
+  { id: "period", label: ".", hidUsage: 0x37 },
+  { id: "slash", label: "/", hidUsage: 0x38 },
+];
 
 function Key(props: { id: string; label: string; press: () => void; selected?: boolean }) {
   return (
@@ -94,7 +113,7 @@ export function MobileSessionView(props: MobileSessionViewProps) {
   const latched = signal<readonly StickyModifier[]>([]);
   const lastAction = signal("轻点左键 · 双指轻点右键 · 长按拖动");
   const keyboard = signal(false);
-  const tab = signal<"edit" | "function" | "letters">("edit");
+  const tab = signal<"edit" | "function" | "letters" | "symbols">("edit");
   const video = signal<"waiting" | "playing" | "error">("waiting");
 
   function release() {
@@ -107,10 +126,16 @@ export function MobileSessionView(props: MobileSessionViewProps) {
     keyboard.set(!keyboard());
   }
 
-  if (platform.os === "android") BackHandler.on("press", () => {
-    if (!keyboard()) return false;
-    toggleKeyboard();
-    return true;
+  const removeBackHandler = platform.os === "android"
+    ? BackHandler.on("press", () => {
+      if (!keyboard()) return false;
+      toggleKeyboard();
+      return true;
+    })
+    : undefined;
+  cleanup(() => {
+    if (typeof removeBackHandler === "function") removeBackHandler();
+    if (latched().length) props.onInputReset?.();
   });
 
   let background = props.backgroundToken?.() ?? 0;
@@ -138,7 +163,7 @@ export function MobileSessionView(props: MobileSessionViewProps) {
     props.onSpecialKey?.(label, hid, mods);
   }
 
-  const keys = () => tab() === "edit" ? editing : tab() === "function" ? functions : letters;
+  const keys = () => tab() === "edit" ? editing : tab() === "function" ? functions : tab() === "symbols" ? symbols : letters;
   const rail = () => windowSize().width > windowSize().height && windowSize().width >= 520;
   const disconnect = () => { release(); props.onDisconnect?.(); };
   const quality = () => props.profile === "office" ? "清晰" : "流畅";
@@ -204,6 +229,7 @@ export function MobileSessionView(props: MobileSessionViewProps) {
             <View class="flex-row gap-1.5">
               <Key id="mobile-edit" label="常用" selected={tab() === "edit"} press={() => tab.set("edit")} />
               <Key id="mobile-letters" label="字母 / 数字" selected={tab() === "letters"} press={() => tab.set("letters")} />
+              <Key id="mobile-symbols" label="符号" selected={tab() === "symbols"} press={() => tab.set("symbols")} />
               <Key id="mobile-fn-toggle" label="F1–F12" selected={tab() === "function"} press={() => tab.set("function")} />
             </View>
             <View class="flex-row flex-wrap gap-1.5">

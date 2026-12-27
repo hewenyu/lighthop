@@ -241,21 +241,47 @@ int main(int argc, char** argv) {
     }
 
     int ui_status = 0;
-    while (true) {
-        const pid_t r = ::waitpid(ui_pid, &ui_status, 0);
-        if (r == ui_pid) break;
-        if (r < 0 && errno == EINTR) {
-            if (g_stop_signal != 0) (void)::kill(ui_pid, SIGTERM);
-            continue;
+    bool ui_exited = false;
+    bool daemon_exited = false;
+    while (!ui_exited) {
+        if (g_stop_signal != 0) (void)::kill(ui_pid, SIGTERM);
+        const pid_t ur = ::waitpid(ui_pid, &ui_status, WNOHANG);
+        if (ur == ui_pid || (ur < 0 && errno == ECHILD)) {
+            ui_exited = true;
+            break;
         }
-        break;
+        if (!daemon_exited) {
+            int dstatus = 0;
+            const pid_t dr = ::waitpid(daemon_pid, &dstatus, WNOHANG);
+            if (dr == daemon_pid || (dr < 0 && errno == ECHILD)) {
+                daemon_exited = true;
+                (void)::kill(ui_pid, SIGTERM);
+                const auto ui_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+                while (std::chrono::steady_clock::now() < ui_deadline) {
+                    const pid_t r = ::waitpid(ui_pid, &ui_status, WNOHANG);
+                    if (r == ui_pid || (r < 0 && errno == ECHILD)) {
+                        ui_exited = true;
+                        break;
+                    }
+                    ::usleep(30000);
+                }
+                if (!ui_exited) {
+                    (void)::kill(ui_pid, SIGKILL);
+                    (void)::waitpid(ui_pid, &ui_status, 0);
+                    ui_exited = true;
+                }
+                break;
+            }
+        }
+        ::usleep(30000);
     }
     g_ui_pid = 0;
 
-    cleanup_daemon(daemon_pid, daemon_stdin);
+    cleanup_daemon(daemon_exited ? -1 : daemon_pid, daemon_stdin);
     cleanup_runtime_dir(endpoint_file, runtime_dir);
 
     if (g_stop_signal != 0) return 0;
+    if (daemon_exited) return 1;
     if (WIFEXITED(ui_status)) return WEXITSTATUS(ui_status);
     if (WIFSIGNALED(ui_status)) return 128 + WTERMSIG(ui_status);
     return 0;

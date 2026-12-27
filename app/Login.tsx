@@ -71,7 +71,7 @@ export function Login(props: {
   toggleHttp: () => void;
   username: string;
   updateUser: (name: string) => void;
-  submit: (password: string, register: boolean) => void;
+  submit: (password: string, register: boolean) => Promise<boolean>;
   settings: () => void;
   busy: boolean;
   notice: string;
@@ -90,8 +90,10 @@ export function Login(props: {
   const wide = () => windowSize().width >= 780;
   const submit = () => {
     if (props.busy || props.httpBlocked) return;
-    props.submit(password(), register());
-    password.set("");
+    const submitted = password();
+    void props.submit(submitted, register()).then((ok) => {
+      if (ok && password() === submitted) password.set("");
+    });
   };
   return (
     <Scroll class="flex-1 bg-card mb-[env(safe-area-inset-bottom)]" contentClass={wide() ? "grow flex-row" : "grow"}

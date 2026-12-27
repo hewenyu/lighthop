@@ -24,6 +24,7 @@ final class LighthopViewController: UIViewController {
             "LH_ENDPOINT": endpointJson,
             "platform": "ios",
             "controllerOnly": true,
+            "deviceName": UIDevice.current.name,
         ]
         appView.handle("input.reset") { [weak self] _, reply in
             self?.bridge.onAppBackgrounded()
@@ -49,7 +50,13 @@ final class LighthopViewController: UIViewController {
         }
 
         if let bundleURL = Bundle.main.url(forResource: "bundle", withExtension: "nshc", subdirectory: "nsh") {
-            try? appView.loadBundle(at: bundleURL)
+            do {
+                try appView.loadBundle(at: bundleURL)
+            } catch {
+                NSLog("Lighthop: failed to load NSH bundle at %@: %@", bundleURL.path, String(describing: error))
+            }
+        } else {
+            NSLog("Lighthop: missing nsh/bundle.nshc in app bundle")
         }
     }
 

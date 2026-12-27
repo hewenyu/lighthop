@@ -143,8 +143,19 @@ public:
             (void)::WinHttpSetStatusCallback(req, custom_ca_status_cb, WINHTTP_CALLBACK_FLAG_SEND_REQUEST, 0);
         }
 
+        auto has_ctl = [](std::string_view sv) noexcept {
+            for (char ch : sv) {
+                const auto c = static_cast<unsigned char>(ch);
+                if (c < 0x20u || c == 0x7Fu) return true;
+            }
+            return false;
+        };
         std::wstring hdrs;
         for (const auto& [k, v] : headers) {
+            if (k.empty() || has_ctl(k) || has_ctl(v)) {
+                ::WinHttpCloseHandle(req); ::WinHttpCloseHandle(conn); ::WinHttpCloseHandle(session);
+                return LH_ERR_INVALID_ARG;
+            }
             hdrs += utf8_to_wide(k) + L": " + utf8_to_wide(v) + L"\r\n";
         }
         BOOL sent = ::WinHttpSendRequest(
@@ -164,8 +175,9 @@ public:
             return LH_ERR_AUTH_FAILED;
         }
         if (!sent || !::WinHttpReceiveResponse(req, nullptr)) {
+            const DWORD gle = ::GetLastError();
             ::WinHttpCloseHandle(req); ::WinHttpCloseHandle(conn); ::WinHttpCloseHandle(session);
-            return LH_ERR_IO;
+            return (gle == ERROR_WINHTTP_TIMEOUT) ? LH_ERR_TIMEOUT : LH_ERR_IO;
         }
         if (parsed.is_tls && !tls.ca_cert_pem.empty() && !verify_custom_ca_for_handle(req, tls.ca_cert_pem)) {
             ::WinHttpCloseHandle(req); ::WinHttpCloseHandle(conn); ::WinHttpCloseHandle(session);
@@ -238,8 +250,21 @@ public:
         }
         (void)::WinHttpSetOption(req, WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET, nullptr, 0);
 
+        auto has_ctl = [](std::string_view sv) noexcept {
+            for (char ch : sv) {
+                const auto c = static_cast<unsigned char>(ch);
+                if (c < 0x20u || c == 0x7Fu) return true;
+            }
+            return false;
+        };
         std::wstring hdrs;
         for (const auto& [k, v] : headers) {
+            if (k.empty() || has_ctl(k) || has_ctl(v)) {
+                ::WinHttpCloseHandle(req);
+                ::WinHttpCloseHandle(conn);
+                ::WinHttpCloseHandle(sess);
+                return LH_ERR_INVALID_ARG;
+            }
             hdrs += utf8_to_wide(k) + L": " + utf8_to_wide(v) + L"\r\n";
         }
         BOOL sent = ::WinHttpSendRequest(
@@ -258,10 +283,11 @@ public:
             return LH_ERR_AUTH_FAILED;
         }
         if (!sent || !::WinHttpReceiveResponse(req, nullptr)) {
+            const DWORD gle = ::GetLastError();
             ::WinHttpCloseHandle(req);
             ::WinHttpCloseHandle(conn);
             ::WinHttpCloseHandle(sess);
-            return LH_ERR_IO;
+            return (gle == ERROR_WINHTTP_TIMEOUT) ? LH_ERR_TIMEOUT : LH_ERR_IO;
         }
         if (parsed.is_tls && !tls.ca_cert_pem.empty() && !verify_custom_ca_for_handle(req, tls.ca_cert_pem)) {
             ::WinHttpCloseHandle(req);
@@ -365,6 +391,8 @@ public:
 
 private:
     void rx_loop(HINTERNET ws_handle) {
+        constexpr std::size_t kMaxAccumBytes = 512u * 1024u;
+        constexpr std::size_t kMaxInboxMessages = 256u;
         std::vector<std::uint8_t> buf(4096);
         std::vector<std::uint8_t> accum;
         while (true) {
@@ -382,6 +410,15 @@ private:
                 return;
             }
             if (got > 0u) {
+                if (accum.size() + got > kMaxAccumBytes) {
+                    {
+                        std::lock_guard<std::mutex> lock(mu_);
+                        open_ = false;
+                        failed_ = true;
+                    }
+                    cv_.notify_all();
+                    return;
+                }
                 accum.insert(accum.end(), buf.begin(), buf.begin() + static_cast<std::ptrdiff_t>(got));
             }
             if (btype == WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE ||
@@ -391,11 +428,19 @@ private:
                     ? WsOpcode::Text : WsOpcode::Binary;
                 wm.data = std::move(accum);
                 accum.clear();
+                bool overflow = false;
                 {
                     std::lock_guard<std::mutex> lock(mu_);
-                    inbox_.push(std::move(wm));
+                    if (inbox_.size() >= kMaxInboxMessages) {
+                        open_ = false;
+                        failed_ = true;
+                        overflow = true;
+                    } else {
+                        inbox_.push(std::move(wm));
+                    }
                 }
                 cv_.notify_all();
+                if (overflow) return;
             }
         }
     }

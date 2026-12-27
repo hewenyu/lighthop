@@ -15,5 +15,6 @@ public final class LighthopCoreBridge {
     public static native void nativePointer(long handle, int action, int x, int y);
     public static native void nativeAttachVideoSurface(long handle, Surface surface, LighthopVideoComponent view);
     public static native void nativeDetachVideoSurface(long handle, LighthopVideoComponent view);
+    public static native void nativeRequestKeyframe(long handle);
     public static native void nativeStopEngine(long handle);
 }

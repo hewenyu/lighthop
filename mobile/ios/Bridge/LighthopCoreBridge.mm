@@ -63,6 +63,9 @@
 
     std::ifstream ifs(_endpointFile);
     if (!ifs.is_open()) {
+        (void)lh_ipc_stop(_engine);
+        (void)lh_engine_destroy(_engine);
+        _engine = nullptr;
         return nil;
     }
     std::stringstream ss;

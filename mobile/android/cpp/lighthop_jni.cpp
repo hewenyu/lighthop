@@ -31,25 +31,44 @@ jmethodID g_ws_recv = nullptr;
 jmethodID g_ws_close = nullptr;
 jmethodID g_ws_is_open = nullptr;
 
+struct ThreadJniAttachment {
+    JavaVM* vm = nullptr;
+    JNIEnv* env = nullptr;
+    bool attached = false;
+
+    ~ThreadJniAttachment() noexcept {
+        if (attached && vm != nullptr) {
+            vm->DetachCurrentThread();
+        }
+    }
+};
+
 class ScopedJniEnv {
 public:
     ScopedJniEnv() noexcept {
         if (g_jvm == nullptr) return;
+        thread_local ThreadJniAttachment tls;
+        if (tls.vm != g_jvm) {
+            tls.vm = g_jvm;
+            tls.env = nullptr;
+            tls.attached = false;
+        }
+        if (tls.env != nullptr) {
+            env_ = tls.env;
+            return;
+        }
         const jint st = g_jvm->GetEnv(reinterpret_cast<void**>(&env_), JNI_VERSION_1_6);
         if (st == JNI_EDETACHED) {
             if (g_jvm->AttachCurrentThread(&env_, nullptr) == JNI_OK) {
-                attached_ = true;
+                tls.env = env_;
+                tls.attached = true;
             } else {
                 env_ = nullptr;
             }
-        } else if (st != JNI_OK) {
+        } else if (st == JNI_OK) {
+            tls.env = env_;
+        } else {
             env_ = nullptr;
-        }
-    }
-
-    ~ScopedJniEnv() noexcept {
-        if (attached_ && g_jvm != nullptr) {
-            g_jvm->DetachCurrentThread();
         }
     }
 
@@ -60,7 +79,6 @@ public:
 
 private:
     JNIEnv* env_ = nullptr;
-    bool attached_ = false;
 };
 
 void clear_jni_exception(JNIEnv* env) noexcept {
@@ -476,13 +494,18 @@ Java_dev_lighthop_mobile_LighthopCoreBridge_nativeAttachVideoSurface(
         return;
     }
     using Decoder = lighthop::android::VideoDecoder;
-    host->decoder = std::make_unique<Decoder>(window, [host, resized](int w, int h) {
-        ScopedJniEnv jni;
-        if (auto* thread_env = jni.get()) {
-            thread_env->CallVoidMethod(host->video_view, resized, w, h);
-            clear_jni_exception(thread_env);
-        }
-    });
+    host->decoder = std::make_unique<Decoder>(
+        window,
+        [host, resized](int w, int h) {
+            ScopedJniEnv jni;
+            if (auto* thread_env = jni.get()) {
+                thread_env->CallVoidMethod(host->video_view, resized, w, h);
+                clear_jni_exception(thread_env);
+            }
+        },
+        [engine = host->engine]() {
+            if (engine != nullptr) (void)lh_engine_request_keyframe(engine);
+        });
     if (lh_engine_set_video_sink(host->engine, Decoder::receive, host->decoder.get()) != LH_OK) {
         release_decoder_locked(env, host);
     }
@@ -498,6 +521,15 @@ Java_dev_lighthop_mobile_LighthopCoreBridge_nativeDetachVideoSurface(
     if (!env->IsSameObject(host->video_view, component)) return;
     (void)lh_engine_reset_input(host->engine);
     release_decoder_locked(env, host);
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_dev_lighthop_mobile_LighthopCoreBridge_nativeRequestKeyframe(
+    JNIEnv*, jclass, jlong handle
+) {
+    auto* host = reinterpret_cast<AndroidCoreHost*>(handle);
+    if (!host || !host->engine) return;
+    (void)lh_engine_request_keyframe(host->engine);
 }
 
 extern "C" JNIEXPORT void JNICALL

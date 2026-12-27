@@ -59,8 +59,10 @@ public final class LighthopVideoComponent implements NshComponent, TextureView.S
         slop = ViewConfiguration.get(context.getContext()).getScaledTouchSlop();
         pinch = new ScaleGestureDetector(context.getContext(), new ScaleGestureDetector.SimpleOnScaleGestureListener() {
             @Override public boolean onScale(ScaleGestureDetector detector) {
+                float factor = detector.getScaleFactor();
+                if (Math.abs(factor - 1f) < 0.04f) return false;
                 float before = zoom;
-                zoom = Math.max(1f, Math.min(5f, zoom * detector.getScaleFactor()));
+                zoom = Math.max(1f, Math.min(5f, zoom * factor));
                 float ratio = zoom / before;
                 panX = panX * ratio + (1f - ratio) * (detector.getFocusX() - video.getWidth() / 2f);
                 panY = panY * ratio + (1f - ratio) * (detector.getFocusY() - video.getHeight() / 2f);
@@ -203,9 +205,13 @@ public final class LighthopVideoComponent implements NshComponent, TextureView.S
                 return true;
             case MotionEvent.ACTION_UP:
                 if (!moved && !dragging) {
-                    if (twoFingers) send(CLICK, 2, 0);
-                    else if (direct) absolute(TAP, x, y);
-                    else send(CLICK, 1, 0);
+                    if (twoFingers) {
+                        if (!direct || absolute(ABSOLUTE, x, y)) send(CLICK, 2, 0);
+                    } else if (direct) {
+                        absolute(TAP, x, y);
+                    } else {
+                        send(CLICK, 1, 0);
+                    }
                 }
                 cancelDrag();
                 return true;
@@ -229,6 +235,7 @@ public final class LighthopVideoComponent implements NshComponent, TextureView.S
         Surface surface = new Surface(texture);
         try {
             LighthopCoreBridge.nativeAttachVideoSurface(core, surface, this);
+            LighthopCoreBridge.nativeRequestKeyframe(core);
         } finally {
             surface.release();
         }

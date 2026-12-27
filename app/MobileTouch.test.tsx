@@ -69,6 +69,11 @@ test("MobileSessionView switches touch mode, latches modifiers, sends Ctrl+Alt+D
   await app.press("id:mobile-key-c");
   expect(app.texts()).toContain("key:ctrl+C");
 
+  await app.press("id:mobile-symbols");
+  expect(app.shows("id:mobile-key-slash")).toBe(true);
+  await app.press("id:mobile-key-slash");
+  expect(app.texts()).toContain("key:/");
+
   await app.press("id:mobile-mod-shift");
   expect(app.texts()).toContain("修饰键: shift");
   await app.host.send("app.backgrounded");

@@ -59,7 +59,7 @@ function Fixture() {
           toggleHttp={() => {}}
           username=""
           updateUser={() => {}}
-          submit={() => {}}
+          submit={async () => false}
           settings={() => {}}
           busy={false}
           notice=""

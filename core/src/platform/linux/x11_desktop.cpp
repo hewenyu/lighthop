@@ -40,7 +40,8 @@ void overlay_cursor(Display* d, XImage& image) {
                 + (top + y) * image.bytes_per_line + (left + x) * 4;
             const auto inverse_alpha = 255ul - ((color >> 24u) & 255u);
             for (int c = 0; c < 3; ++c) {
-                pixel[c] = static_cast<unsigned char>(((color >> (8 * c)) & 255u) + pixel[c] * inverse_alpha / 255u);
+                const auto blended = ((color >> (8 * c)) & 255ul) + pixel[c] * inverse_alpha / 255ul;
+                pixel[c] = static_cast<unsigned char>(std::min<unsigned long>(255ul, blended));
             }
         }
     }
@@ -80,7 +81,7 @@ public:
                 if (!XGetWindowAttributes(d, root, &attrs) || attrs.width < 16 || attrs.height < 16) break;
                 const auto w = static_cast<unsigned>(attrs.width);
                 const auto h = static_cast<unsigned>(attrs.height);
-                const auto scale = std::min({1.0, 1600.0 / w, 900.0 / h});
+                const auto scale = std::min({1.0, 1920.0 / w, 1080.0 / h});
                 raw.width = static_cast<unsigned>(w * scale) & ~1u;
                 raw.height = static_cast<unsigned>(h * scale) & ~1u;
                 if (raw.width < 16 || raw.height < 16) break;
