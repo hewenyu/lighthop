@@ -12,7 +12,7 @@ Lighthop 在同一仓内并行维护 Go 控制服务端、Go 独立中继节点�
 
 - **Go 模块与双向隔离**：强制单一根 `go.mod`（禁止嵌套 `go.mod` 与 `go.work`），用 `go list -mod=readonly -deps -test` 校验 `Server` 与 `Relay` 双向隔离、`Relay` 禁用 `database/sql` / SQL 驱动 / `argon2`，且 `internal/wire` 不依赖业务服务。
 - **零业务 Rust 与 NSH 清单约束**：拦截任意 `.rs`、`Cargo.toml`、`Cargo.lock`，并扫描全仓 `nsh.json` 禁止 `rust`、`root` 与 `license` 字段。
-- **自有与第三方许可证台账**：根 `LICENSE` 必须仅有一行精确的 `SPDX-License-Identifier: LicenseRef-MITNC-1.0`；非 `third_party/` 的 `package.json` 须声明该标识。所有 Go、npm、CMake（`FetchContent_Declare` / `ExternalProject_Add`）与 `third_party/<name>/` 依赖均登记于 [dependency-licenses.json](../../../../scripts/governance/dependency-licenses.json)，经严格 SPDX 表达式解析、copyleft 黑名单（`GPL`/`AGPL`/`LGPL`/`SSPL`/`MPL`）与 `allowed_spdx` 白名单校验；JS 锁文件仅接受标准 JSON `package-lock.json` 并拦截相关符号链接。
+- **自有与第三方许可证台账**：根 `LICENSE` 必须仅有一行精确的 `SPDX-License-Identifier: LicenseRef-MITNC-1.0`；非 `third_party/` 的 `package.json` 须声明该标识。所有 Go、npm、CMake（`FetchContent_Declare` / `ExternalProject_Add` / `find_package`）与 `third_party/<name>/` 依赖均登记于 [dependency-licenses.json](../../../../scripts/governance/dependency-licenses.json)，经严格 SPDX 表达式解析、copyleft 黑名单（`GPL`/`AGPL`/`LGPL`/`SSPL`/`MPL`）与 `allowed_spdx` 白名单校验；JS 锁文件仅接受标准 JSON `package-lock.json` 并拦截相关符号链接。
 - **三平台 CI 与基线门禁**：[.kiln/workflows/ci.yml](../../../../.kiln/workflows/ci.yml) 在 `linux/amd64`、`darwin/arm64`、`windows/amd64` 全量运行 Go、C++20、NSH、桌面打包与端到端验证；基线比对（文档预算与冻结笔记）位于 [.kiln/workflows/governance.yml](../../../../.kiln/workflows/governance.yml)。
 
 ## Alternatives considered
