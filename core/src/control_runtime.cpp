@@ -495,7 +495,7 @@ lh_error_t ControlRuntime::rename_device(std::string name) {
     return rc;
 }
 
-#ifdef LH_X11
+#if LH_HAS_DESKTOP_HOST
 lh_error_t ControlRuntime::set_host_enabled(bool enabled) {
     std::lock_guard auth_lock(auth_mu_);
     if (current_metrics().role == "controller") return LH_ERR_HOST_BUSY;
@@ -824,7 +824,7 @@ bool ControlRuntime::start_session_pump(
                 if (ev.action != LH_POINTER_BUTTON_DOWN) ledger.apply_mouse_button({bit, false, 1}, now, *this);
             }
         } sink;
-#ifdef LH_X11
+#if LH_HAS_DESKTOP_HOST
         const bool inject_input = host && desktop;
 #else
         const bool inject_input = host;

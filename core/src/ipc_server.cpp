@@ -1143,7 +1143,7 @@ struct IpcServer::Impl {
         if (method == "engine.status") {
             const std::size_t active = engine->active_session_count();
             bool can_share_desktop = false;
-#ifdef LH_X11
+#if LH_HAS_DESKTOP_HOST
             can_share_desktop = platform::create_platform_screen_capturer()->check_permissions().screen_capture_ok
                 && platform::create_platform_input_injector()->check_permissions().accessibility_ok;
 #endif
@@ -1349,7 +1349,7 @@ struct IpcServer::Impl {
                 if (rc != LH_OK) reply = make_error_json(id_json, rc, error_message_for_code(rc));
                 else reply = make_result_json(id_json, "{\"name\":" + ipc_json::escape_string(name->as_string()) + "}");
             }
-#ifdef LH_X11
+#if LH_HAS_DESKTOP_HOST
         } else if (method == "devices.set_host_enabled") {
             const auto* enabled = params ? params->find("enabled") : nullptr;
             if (!enabled || !enabled->is_bool()) {

@@ -1,4 +1,4 @@
-#include "viewer.hpp"
+#include "lighthop/platform.hpp"
 #include "x11.hpp"
 
 #include <X11/Xatom.h>

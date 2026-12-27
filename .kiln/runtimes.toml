@@ -1,0 +1,6 @@
+[versions]
+go = "1.27.3"
+node = "24"
+
+[declarations]
+cmake = "core/CMakeLists.txt"

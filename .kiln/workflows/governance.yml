@@ -1,0 +1,54 @@
+name: governance
+on:
+  push:
+    branches: [main]
+  pull_request: {}
+  workflow_dispatch: {}
+jobs:
+  governance:
+    runs-on: linux/amd64
+    container: docker.io/library/node@sha256:770709aad57b8fdddbad76e76ce88139b9f8411eff7339bb0d923558498550b4
+    runtimes: [go]
+    inputs: ["**"]
+    network: true
+    resources: { cpu: 1, memory: 2Gi }
+    timeout-minutes: 10
+    toolcache:
+      - { name: gomod, env: GOMODCACHE }
+      - { name: gocache, env: GOCACHE }
+    env:
+      GOTOOLCHAIN: local
+    steps:
+      - name: Fetch git history for pull request baseline checks
+        if: github.event_name == 'pull_request'
+        run: |
+          git config --global --add safe.directory "$PWD"
+          git init -q
+          git fetch -q "https://github.com/${{ github.repository }}" \
+            "+${{ github.ref }}:refs/kiln/head" \
+            "+refs/heads/${{ github.base_ref }}:refs/remotes/origin/${{ github.base_ref }}"
+          git update-ref refs/heads/kiln-head refs/kiln/head
+          git symbolic-ref HEAD refs/heads/kiln-head
+      - name: Download Go module metadata for boundary gate
+        run: go mod download
+      - name: Run governance gates (push)
+        if: github.event_name != 'pull_request'
+        run: |
+          node scripts/governance/verify-doc-budgets.mjs
+          node scripts/governance/verify-agent-notes.mjs --warn-words 900
+          node scripts/governance/verify-md-links.mjs
+          node scripts/governance/verify-governance-tree.mjs --append-only internal/server/store/migrations
+          node scripts/governance/docs-context.mjs --check
+          node scripts/governance/verify-boundaries.mjs
+          node --test scripts/governance/verify-boundaries.test.mjs
+      - name: Run governance gates (pull request)
+        if: github.event_name == 'pull_request'
+        run: |
+          node scripts/governance/verify-doc-budgets.mjs --base "origin/${{ github.base_ref }}"
+          node scripts/governance/verify-agent-notes.mjs --warn-words 900 --base "origin/${{ github.base_ref }}"
+          node scripts/governance/verify-md-links.mjs
+          node scripts/governance/verify-governance-tree.mjs --append-only internal/server/store/migrations --base "origin/${{ github.base_ref }}"
+          node scripts/governance/docs-context.mjs --check
+          node scripts/governance/verify-diff-hygiene.mjs --base "origin/${{ github.base_ref }}" --strict-warnings
+          node scripts/governance/verify-boundaries.mjs
+          node --test scripts/governance/verify-boundaries.test.mjs

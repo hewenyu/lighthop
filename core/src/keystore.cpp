@@ -13,6 +13,7 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include <aclapi.h>
 #include <wincrypt.h>
 #else
 #include <cerrno>
@@ -52,8 +53,42 @@ std::string slot_hash_hex(std::string_view kind, std::string_view name) {
 
 bool write_file_owner_only(const std::string& path, std::span<const std::uint8_t> data) {
 #ifdef _WIN32
+    SECURITY_ATTRIBUTES sa{};
+    SECURITY_DESCRIPTOR sd{};
+    PACL dacl = nullptr;
+    std::vector<std::uint8_t> tok_buf;
+    SECURITY_ATTRIBUTES* sa_ptr = nullptr;
+    HANDLE token = nullptr;
+    if (::OpenProcessToken(::GetCurrentProcess(), TOKEN_QUERY, &token)) {
+        DWORD len = 0u;
+        (void)::GetTokenInformation(token, TokenUser, nullptr, 0u, &len);
+        tok_buf.resize(len);
+        if (len > 0u && ::GetTokenInformation(token, TokenUser, tok_buf.data(), len, &len)) {
+            auto* user = reinterpret_cast<TOKEN_USER*>(tok_buf.data());
+            EXPLICIT_ACCESSW ea{};
+            ea.grfAccessPermissions = GENERIC_ALL;
+            ea.grfAccessMode = SET_ACCESS;
+            ea.grfInheritance = NO_INHERITANCE;
+            ea.Trustee.TrusteeForm = TRUSTEE_IS_SID;
+            ea.Trustee.TrusteeType = TRUSTEE_IS_USER;
+            ea.Trustee.ptstrName = reinterpret_cast<LPWSTR>(user->User.Sid);
+            if (::SetEntriesInAclW(1u, &ea, nullptr, &dacl) == ERROR_SUCCESS && dacl != nullptr) {
+                if (::InitializeSecurityDescriptor(&sd, SECURITY_DESCRIPTOR_REVISION) &&
+                    ::SetSecurityDescriptorDacl(&sd, TRUE, dacl, FALSE) &&
+                    ::SetSecurityDescriptorControl(&sd, SE_DACL_PROTECTED, SE_DACL_PROTECTED)) {
+                    sa.nLength = sizeof(sa);
+                    sa.lpSecurityDescriptor = &sd;
+                    sa.bInheritHandle = FALSE;
+                    sa_ptr = &sa;
+                }
+            }
+        }
+        ::CloseHandle(token);
+    }
+
     std::string tmp = path + "." + random_hex(6) + ".tmp";
-    HANDLE h = ::CreateFileA(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+    HANDLE h = ::CreateFileA(tmp.c_str(), GENERIC_WRITE, 0, sa_ptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (dacl != nullptr) ::LocalFree(dacl);
     if (h == INVALID_HANDLE_VALUE) return false;
     DWORD written = 0;
     const BOOL ok = data.empty() || ::WriteFile(h, data.data(), static_cast<DWORD>(data.size()), &written, nullptr);
@@ -567,7 +602,14 @@ lh_error_t SealedFileKeyStore::ensure_master_key_locked(std::array<std::uint8_t,
 #ifdef _WIN32
     DATA_BLOB in_blob{32u, master_key_.data()};
     DATA_BLOB out_blob{};
-    if (!::CryptProtectData(&in_blob, L"LighthopKeyStore", nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &out_blob)) {
+    BOOL protected_ok = ::CryptProtectData(
+        &in_blob, L"LighthopKeyStore", nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &out_blob);
+    if (!protected_ok) {
+        protected_ok = ::CryptProtectData(
+            &in_blob, L"LighthopKeyStore", nullptr, nullptr, nullptr,
+            CRYPTPROTECT_UI_FORBIDDEN | CRYPTPROTECT_LOCAL_MACHINE, &out_blob);
+    }
+    if (!protected_ok) {
         secure_zero(master_key_.data(), master_key_.size());
         return LH_ERR_CRYPTO;
     }

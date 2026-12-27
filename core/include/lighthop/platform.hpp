@@ -77,6 +77,7 @@ MappedPoint map_view_point_to_remote(
 
 std::optional<std::uint16_t> hid_to_macos_keycode(std::uint16_t hid_usage) noexcept;
 std::optional<std::uint16_t> hid_to_win_scancode(std::uint16_t hid_usage, bool& out_extended) noexcept;
+std::optional<std::uint16_t> win_scancode_to_hid(std::uint16_t scancode, bool extended) noexcept;
 bool is_concealed_clipboard_type(std::string_view uti_or_format) noexcept;
 
 bool build_unattended_auth_frame(
@@ -123,6 +124,13 @@ public:
     virtual lh_error_t decode(const av::VideoFrame& encoded, VideoFrameRaw& out_raw) = 0;
 };
 
+struct ViewerInput {
+    std::function<void(input::PointerEvent)> pointer;
+    std::function<void(input::KeyEvent)> key;
+    std::function<void()> reset;
+    std::function<void()> unlock;
+};
+
 class ISessionWindow {
 public:
     virtual ~ISessionWindow() = default;
@@ -131,6 +139,11 @@ public:
     virtual lh_error_t set_relative_mouse_lock(bool locked) = 0;
     virtual void set_on_input_reset(std::function<void()> cb) = 0;
     virtual void close() noexcept = 0;
+};
+
+class ViewerWindow : public ISessionWindow {
+public:
+    virtual bool process_events(const ViewerInput& input) = 0;
 };
 
 class IInputInjector {
@@ -165,6 +178,18 @@ inline constexpr bool kControllerOnlyBuild = true;
 inline constexpr bool kControllerOnlyBuild = false;
 #endif
 
+#if defined(LH_X11) || defined(_WIN32)
+#define LH_HAS_DESKTOP_VIEWER 1
+#else
+#define LH_HAS_DESKTOP_VIEWER 0
+#endif
+
+#if (!defined(LH_CONTROLLER_ONLY) || !LH_CONTROLLER_ONLY) && (defined(LH_X11) || defined(_WIN32))
+#define LH_HAS_DESKTOP_HOST 1
+#else
+#define LH_HAS_DESKTOP_HOST 0
+#endif
+
 lh_error_t check_role_supported(std::uint32_t role) noexcept;
 
 #if !defined(LH_CONTROLLER_ONLY) || !LH_CONTROLLER_ONLY
@@ -177,6 +202,7 @@ std::unique_ptr<IUnattendedCoordinator> create_platform_unattended_coordinator()
 std::unique_ptr<IVideoEncoder> create_platform_video_encoder();
 std::unique_ptr<IVideoDecoder> create_platform_video_decoder();
 std::unique_ptr<ISessionWindow> create_platform_session_window();
+std::unique_ptr<ViewerWindow> create_viewer_window();
 std::unique_ptr<IClipboardProvider> create_platform_clipboard_provider();
 
 }

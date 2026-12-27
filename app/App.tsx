@@ -50,6 +50,7 @@ function messageFor(error: unknown, fallback: string) {
 
 function App() {
   const mobile = !!host.params.controllerOnly || platform.os === "android" || platform.os === "ios";
+  const explicitDesktop = !mobile && (platform.os === "linux" || platform.os === "windows");
   const endpoint = readEffectiveEndpoint();
   const core = signal<SessionBridge | null>(null);
   const status = signal("核心离线");
@@ -61,8 +62,8 @@ function App() {
     !androidDebugAddress.test(server().trim());
   const saved = signal(server());
   const insecure = signal(false);
-  const sharing = signal(!mobile && platform.os !== "linux");
-  const canShare = signal(!mobile && platform.os !== "linux");
+  const sharing = signal(!mobile && !explicitDesktop);
+  const canShare = signal(!mobile && !explicitDesktop);
   const username = signal("");
   const account = signal<string | null>(null);
   const devices = signal<DeviceEntry[] | null>(null);
@@ -114,7 +115,7 @@ function App() {
     metrics.set(idle);
     alert.set(null);
     settings.set(false);
-    sharing.set(!mobile && platform.os !== "linux");
+    sharing.set(!mobile && !explicitDesktop);
   }
 
   async function refresh() {
@@ -179,7 +180,7 @@ function App() {
         return;
       }
       core.set(client);
-      if (!mobile && platform.os === "linux") canShare.set(!!version.canShareDesktop);
+      if (explicitDesktop) canShare.set(!!version.canShareDesktop);
       status.set("核心已连接 v" + version.coreVersion);
       client.onEvent(onEvent);
       client.onClosed(() => {
@@ -243,7 +244,7 @@ function App() {
     const state = await client.configureServer({
       url, allowInsecureHttp: insecure(), canHost: canShare() && sharing(),
       deviceName: alias || (typeof host.params.deviceName === "string" ? host.params.deviceName : undefined),
-      desktop: !mobile && platform.os === "linux",
+      desktop: explicitDesktop,
     });
     editedServer = true;
     saved.set(state.serverUrl);
@@ -401,7 +402,7 @@ function App() {
             </If>
             <If when={!alert() && !settings() && !inSession()}>
               <Devices username={account() ?? ""} devices={devices()} busy={busy()} metrics={metrics()}
-                sharing={sharing()} toggleHost={canShare() && platform.os === "linux" ? toggleHost : undefined}
+                sharing={sharing()} toggleHost={canShare() && explicitDesktop ? toggleHost : undefined}
                 connecting={connecting()} notice={notice()} syncError={syncError()} refresh={() => run(refresh, "刷新失败")}
                 connect={connect} disconnect={disconnect} openSettings={() => settings.set(true)}
                 profile={cycleProfile} mouse={() => controls({ relativeMouse: !metrics().relativeMouse })}

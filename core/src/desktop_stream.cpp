@@ -1,9 +1,7 @@
 #include "desktop_stream.hpp"
 
 #include "lighthop/input_ledger.hpp"
-#ifdef LH_X11
-#include "platform/linux/viewer.hpp"
-#endif
+#include "lighthop/platform.hpp"
 
 #include <array>
 #include <set>
@@ -26,7 +24,7 @@ void VideoSink::deliver(const av::VideoFrame& frame, std::uint32_t width, std::u
     if (callback_) callback_(frame, width, height);
 }
 
-#ifdef LH_X11
+#if LH_HAS_DESKTOP_HOST
 struct DesktopStream::Sender {
     std::unique_ptr<platform::IScreenCapturer> screen = platform::create_platform_screen_capturer();
     std::unique_ptr<platform::IVideoEncoder> codec = platform::create_platform_video_encoder();
@@ -53,7 +51,7 @@ struct DesktopStream::Sender {
         gaming = fast;
         const unsigned fps = fast ? 30 : 15;
         keyframe.store(true);
-        running = screen->start("root", fps, [this, &stream, fps](const platform::VideoFrameRaw& raw) {
+        running = screen->start("", fps, [this, &stream, fps](const platform::VideoFrameRaw& raw) {
             if (raw.width != width || raw.height != height) {
                 if (codec->configure(av::VideoCodec::H264_420, raw.width, raw.height,
                                      gaming ? 4000000 : 2000000, fps) != LH_OK) return;
@@ -92,7 +90,9 @@ struct DesktopStream::Sender {
         return running;
     }
 };
+#endif
 
+#if LH_HAS_DESKTOP_VIEWER
 struct DesktopStream::Viewer {
     std::set<std::uint16_t> held_keys;
     std::uint8_t held_buttons = 0;
@@ -143,15 +143,16 @@ struct DesktopStream::Viewer {
 
 DesktopStream::DesktopStream(transport::TransportSession& session, VideoSink& sink, bool host, bool desktop)
     : session_(session), sink_(sink), host_(host) {
-#ifdef LH_X11
+#if LH_HAS_DESKTOP_HOST
     if (desktop && host) sender_ = std::make_unique<Sender>();
+#endif
+#if LH_HAS_DESKTOP_VIEWER
     if (desktop && !host) {
         viewer_ = std::make_unique<Viewer>(session);
         viewer_->input.unlock = [this]() { unlock_ = true; };
     }
-#else
-    (void)desktop;
 #endif
+    (void)desktop;
 }
 
 DesktopStream::~DesktopStream() = default;
@@ -159,7 +160,7 @@ DesktopStream::~DesktopStream() = default;
 bool DesktopStream::receive(const e2ee::DecryptedFrame& frame, std::uint64_t now_us) {
     const auto& data = frame.payload;
     if (frame.inner_type == e2ee::kInnerVideoRequest) {
-#ifdef LH_X11
+#if LH_HAS_DESKTOP_HOST
         if (sender_ && data.size() == 2 && (data[0] == LH_PROFILE_OFFICE || data[0] == LH_PROFILE_GAMING)) {
             requested_gaming_ = data[0] == LH_PROFILE_GAMING;
             last_request_ = now_us;
@@ -182,7 +183,7 @@ bool DesktopStream::receive(const e2ee::DecryptedFrame& frame, std::uint64_t now
     last_frame_ = video.frame_id;
     if (need_keyframe_ && !video.keyframe) return true;
     need_keyframe_ = false;
-#ifdef LH_X11
+#if LH_HAS_DESKTOP_VIEWER
     if (viewer_ && !viewer_->show(video)) {
         need_keyframe_ = true;
         return true;
@@ -195,13 +196,15 @@ bool DesktopStream::receive(const e2ee::DecryptedFrame& frame, std::uint64_t now
 
 bool DesktopStream::tick(std::uint64_t now_us, bool gaming, bool relative_mouse) {
     bool rendering = sink_.attached();
-#ifdef LH_X11
+#if LH_HAS_DESKTOP_HOST
     if (sender_ && last_request_) {
         if (now_us - last_request_ > 3000000u) {
             sender_->stop();
             last_request_ = 0;
         } else if (!sender_->start(*this, requested_gaming_)) return false;
     }
+#endif
+#if LH_HAS_DESKTOP_VIEWER
     if (viewer_) {
         rendering = true;
         if (viewer_->opened) {
