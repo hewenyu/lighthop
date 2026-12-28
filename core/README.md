@@ -26,7 +26,7 @@
 
 建立会话时，核心将直连候选按「同网段物理/隧道网卡 → 其余私网/CGNAT → 公网 STUN → 链路本地/回环」四级排序（支持 IPv6 / NAT64），并由被控端同步发送 RFC 5389 STUN 探针打通系统状态防火墙；主控端依次尝试局域网直连、公网 P2P、UDP 中继与按需绑定的 WSS 中继，选择「仅 P2P 直连」时跳过中继。P2P 探测使用 `1173B` MTU 探针、连续 2 次确认与指数退避防止抖动与 MTU 黑洞；中继绑定使用追加 `96B` Ed25519 签名的 `BindProof`（`166B` 公共 / `72+tLen+96` 私有）。
 
-信令应答后，被控端分别等待握手首包和 `kInnerSessionReady`，每段最多等待 3.5 秒。首包通过验证后进入第二段，重复首包不会延长等待时间。主控端等待信令应答超时、收到匹配 `signal.bye` 或任一端在应答后建立会话失败时，立即取消挂起握手并通知服务端释放对应会话的主机占用。
+信令应答后，被控端分别等待握手首包和 `kInnerSessionReady`，每段最多等待 3.5 秒。首包通过验证后进入第二段，重复首包不会延长等待时间。被控端握手超时在 `signal.bye` 附带 `reason: "handshake_timeout"`，主控端据此归一返回 `LH_ERR_TIMEOUT`；主控端等待信令应答超时、收到其他 `signal.bye` 或任一端在应答后建立会话失败时，立即取消挂起握手并通知服务端释放对应会话的主机占用。
 
 正常断开时，核心通过加密数据通道发送无载荷的 `kInnerSessionEnd`，并在信令连接可用时发送 `signal.bye`。接收端结束对应会话并释放输入。连续约 30 秒未收到对端的有效数据包（包括心跳）时也会结束会话。
 
@@ -48,7 +48,7 @@ Linux X11、macOS 与 Windows 被控端采集桌面并叠加光标，按比例�
 
 ## 内部组件
 
-- `include/lighthop/crypto.hpp`、`src/crypto.cpp`、`include/lighthop/keystore.hpp`、`src/keystore.cpp`：`libsodium` AEAD、Ed25519 密钥对、TOFU 钉扎与 `"LHS2"` 头 + `kind:name` AAD 加密本地存储（POSIX `lstat`/`0700`、macOS Keychain `SecItemUpdate` 与 Windows DACL 均 fail-closed）。
+- `include/lighthop/crypto.hpp`、`src/crypto.cpp`、`include/lighthop/keystore.hpp`、`src/keystore.cpp`：`libsodium` AEAD（iOS 交叉编译走 Apple `arc4random_buf`）、Ed25519 密钥对、TOFU 钉扎与 `"LHS2"` 头 + `kind:name` AAD 加密本地存储（POSIX `lstat`/`0700`、macOS Keychain `SecItemUpdate` 与 Windows 受保护 DACL 均 fail-closed；Windows 用户级 DPAPI 不可用时回退至绑定当前用户 SID 附加熵的 `CRYPTPROTECT_LOCAL_MACHINE`）。
 - `include/lighthop/e2ee.hpp`、`src/e2ee.cpp`：线程安全端到端加密握手（`lh-hs1-v2`/`lh-hs2-v2` 转录绑定 `ctrl_pk`、`host_pk`、`sig_c`、`sig_h`，不绑定 `server_origin`；X25519 低阶点与公钥失配校验前置至 TOFU 前）、密钥重协商与 4096-bit 防重放窗口。
 - `include/lighthop/control_client.hpp`、`src/control_client.cpp`、`src/control_runtime.{hpp,cpp}`、`src/http_ws.cpp`：无头控制面客户端、在线信令运行时，以及非阻塞 TLS HTTP/WS（无环锁序 `read_mu_ -> write_mu_ -> io_mu_ -> shutdown_mu_` 与严格 RFC 3986 / HTTP framing / WS 校验）。
 - `src/rpc_dispatcher.{hpp,cpp}`、`src/desktop_stream.{hpp,cpp}`、`src/ipc_json.hpp`：IPC 快车道/异步队列分发器、严格 UTF-8 JSON 解析（含 Android NDK/Apple libc++ 浮点 `from_chars` 回退），以及桌面视频流采集、NACK/PLI 与渲染协调。

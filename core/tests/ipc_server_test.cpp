@@ -13,6 +13,8 @@
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <mutex>
@@ -35,6 +37,7 @@
 #else
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -669,7 +672,23 @@ void test_ipc_disconnect_fastlane_and_close_deadline() {
         std::atomic<bool> release_blocker{false};
         std::atomic<bool> accepted_blocker{false};
         std::thread blocker_thread([&]() {
-            TestSocket c = ::accept(blocker_listen, nullptr, nullptr);
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            TestSocket c = kInvalidSock;
+            while (!release_blocker.load(std::memory_order_acquire)
+                && std::chrono::steady_clock::now() < deadline) {
+#ifdef _WIN32
+                WSAPOLLFD pfd{blocker_listen, POLLRDNORM, 0};
+                const int pr = ::WSAPoll(&pfd, 1, 50);
+#else
+                struct pollfd pfd{blocker_listen, POLLIN, 0};
+                const int pr = ::poll(&pfd, 1, 50);
+#endif
+                if (pr > 0) {
+                    c = ::accept(blocker_listen, nullptr, nullptr);
+                    break;
+                }
+                if (pr < 0) break;
+            }
             if (c != kInvalidSock) {
                 accepted_blocker.store(true, std::memory_order_release);
                 while (!release_blocker.load(std::memory_order_acquire)) {
@@ -1018,6 +1037,513 @@ void test_control_and_stream_regressions() {
         CHECK(client.logout() == LH_OK);
     }
 
+    // Regression: signal.bye during handshake maps handshake_timeout -> LH_ERR_TIMEOUT,
+    // and peer_disconnected -> LH_ERR_HANDSHAKE_FAILED + ERR_PEER_DISCONNECTED.
+    {
+        auto sha1_accept = [](const std::string& client_key) -> std::string {
+            const std::string msg = client_key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+            std::vector<std::uint8_t> data(msg.begin(), msg.end());
+            const std::uint64_t bit_len = static_cast<std::uint64_t>(data.size()) * 8u;
+            data.push_back(0x80u);
+            while ((data.size() % 64u) != 56u) data.push_back(0u);
+            for (int i = 7; i >= 0; --i) {
+                data.push_back(static_cast<std::uint8_t>((bit_len >> (i * 8)) & 0xFFu));
+            }
+            std::uint32_t h0 = 0x67452301u, h1 = 0xEFCDAB89u, h2 = 0x98BADCFEu, h3 = 0x10325476u, h4 = 0xC3D2E1F0u;
+            auto rotl = [](std::uint32_t v, unsigned s) noexcept { return (v << s) | (v >> (32u - s)); };
+            for (std::size_t off = 0; off < data.size(); off += 64u) {
+                std::uint32_t w[80]{};
+                for (std::size_t i = 0; i < 16u; ++i) {
+                    w[i] = (static_cast<std::uint32_t>(data[off + i * 4u]) << 24)
+                        | (static_cast<std::uint32_t>(data[off + i * 4u + 1u]) << 16)
+                        | (static_cast<std::uint32_t>(data[off + i * 4u + 2u]) << 8)
+                        | static_cast<std::uint32_t>(data[off + i * 4u + 3u]);
+                }
+                for (int i = 16; i < 80; ++i) w[i] = rotl(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1);
+                std::uint32_t a = h0, b = h1, c = h2, d = h3, e = h4;
+                for (int i = 0; i < 80; ++i) {
+                    std::uint32_t f = 0, k = 0;
+                    if (i < 20) { f = (b & c) | ((~b) & d); k = 0x5A827999u; }
+                    else if (i < 40) { f = b ^ c ^ d; k = 0x6ED9EBA1u; }
+                    else if (i < 60) { f = (b & c) | (b & d) | (c & d); k = 0x8F1BBCDCu; }
+                    else { f = b ^ c ^ d; k = 0xCA62C1D6u; }
+                    const std::uint32_t tmp = rotl(a, 5) + f + e + k + w[i];
+                    e = d; d = c; c = rotl(b, 30); b = a; a = tmp;
+                }
+                h0 += a; h1 += b; h2 += c; h3 += d; h4 += e;
+            }
+            std::uint8_t digest[20]{};
+            const std::uint32_t hs[5] = {h0, h1, h2, h3, h4};
+            for (int i = 0; i < 5; ++i) {
+                digest[i * 4] = static_cast<std::uint8_t>((hs[i] >> 24) & 0xFFu);
+                digest[i * 4 + 1] = static_cast<std::uint8_t>((hs[i] >> 16) & 0xFFu);
+                digest[i * 4 + 2] = static_cast<std::uint8_t>((hs[i] >> 8) & 0xFFu);
+                digest[i * 4 + 3] = static_cast<std::uint8_t>(hs[i] & 0xFFu);
+            }
+            static constexpr char kB64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            std::string b64;
+            for (std::size_t i = 0; i < 20u; i += 3u) {
+                const std::uint32_t v = (static_cast<std::uint32_t>(digest[i]) << 16)
+                    | ((i + 1u < 20u) ? (static_cast<std::uint32_t>(digest[i + 1u]) << 8) : 0u)
+                    | ((i + 2u < 20u) ? static_cast<std::uint32_t>(digest[i + 2u]) : 0u);
+                b64.push_back(kB64[(v >> 18) & 0x3Fu]);
+                b64.push_back(kB64[(v >> 12) & 0x3Fu]);
+                b64.push_back((i + 1u < 20u) ? kB64[(v >> 6) & 0x3Fu] : '=');
+                b64.push_back((i + 2u < 20u) ? kB64[v & 0x3Fu] : '=');
+            }
+            return b64;
+        };
+
+        auto make_server_ws_text = [](std::string_view text) -> std::string {
+            std::string out;
+            out.push_back(static_cast<char>(0x81u));
+            if (text.size() < 126u) {
+                out.push_back(static_cast<char>(text.size()));
+            } else {
+                out.push_back(static_cast<char>(126u));
+                out.push_back(static_cast<char>((text.size() >> 8) & 0xFFu));
+                out.push_back(static_cast<char>(text.size() & 0xFFu));
+            }
+            out.append(text.data(), text.size());
+            return out;
+        };
+
+        auto run_bye_case = [&](const std::string& bye_reason, lh_error_t want_rc, const std::string& want_code) {
+            TestSocket srv = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+            CHECK(srv != kInvalidSock);
+            sockaddr_in addr{};
+            addr.sin_family = AF_INET;
+            addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            addr.sin_port = 0;
+            CHECK(::bind(srv, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) == 0);
+            CHECK(::listen(srv, 8) == 0);
+#ifdef _WIN32
+            int alen = sizeof(addr);
+#else
+            socklen_t alen = sizeof(addr);
+#endif
+            CHECK(::getsockname(srv, reinterpret_cast<sockaddr*>(&addr), &alen) == 0);
+            const std::uint16_t srv_port = ntohs(addr.sin_port);
+
+            std::atomic<bool> stop_srv{false};
+            std::string registered_dev_id;
+            std::mutex srv_mu;
+            std::vector<std::thread> handlers;
+
+            std::thread accept_th([&]() {
+                while (!stop_srv.load(std::memory_order_acquire)) {
+#ifdef _WIN32
+                    WSAPOLLFD pfd{srv, POLLRDNORM, 0};
+                    const int pr = ::WSAPoll(&pfd, 1, 50);
+#else
+                    struct pollfd pfd{srv, POLLIN, 0};
+                    const int pr = ::poll(&pfd, 1, 50);
+#endif
+                    if (pr <= 0) continue;
+                    TestSocket conn = ::accept(srv, nullptr, nullptr);
+                    if (conn == kInvalidSock) continue;
+                    handlers.emplace_back([&, conn]() {
+                        set_recv_timeout_ms(conn, 200);
+                        std::string req;
+                        char buf[2048];
+                        while (req.find("\r\n\r\n") == std::string::npos && !stop_srv.load(std::memory_order_acquire)) {
+                            const auto n = ::recv(conn, buf, sizeof(buf), 0);
+                            if (n <= 0) break;
+                            req.append(buf, static_cast<std::size_t>(n));
+                        }
+                        const auto line_end = req.find("\r\n");
+                        if (line_end == std::string::npos) { close_sock(conn); return; }
+                        const std::string req_line = req.substr(0, line_end);
+                        std::size_t content_len = 0;
+                        const auto cl_pos = req.find("Content-Length:");
+                        const auto cl_pos_l = req.find("content-length:");
+                        const auto clp = (cl_pos != std::string::npos) ? cl_pos : cl_pos_l;
+                        if (clp != std::string::npos) {
+                            content_len = static_cast<std::size_t>(std::strtoull(req.c_str() + clp + 15, nullptr, 10));
+                        }
+                        const auto hdr_end = req.find("\r\n\r\n");
+                        while (hdr_end != std::string::npos && req.size() < hdr_end + 4u + content_len
+                            && !stop_srv.load(std::memory_order_acquire)) {
+                            const auto n = ::recv(conn, buf, sizeof(buf), 0);
+                            if (n <= 0) break;
+                            req.append(buf, static_cast<std::size_t>(n));
+                        }
+                        const std::string body = (hdr_end != std::string::npos) ? req.substr(hdr_end + 4u) : std::string{};
+                        auto send_http = [&](const std::string& json_body) {
+                            const std::string resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: "
+                                + std::to_string(json_body.size()) + "\r\n\r\n" + json_body;
+                            (void)send_all(conn, resp);
+                        };
+
+                        if (req_line.find("POST /api/v1/auth/login ") == 0u) {
+                            send_http(R"({"user":{"id":"u1","username":"alice"},"access_token":"a1","refresh_token":"r1","access_expires_at_ms":9999999999999,"refresh_expires_at_ms":9999999999999})");
+                            close_sock(conn);
+                            return;
+                        }
+                        if (req_line.find("POST /api/v1/devices/register ") == 0u) {
+                            if (const auto doc = ipc_json::parse(body); doc && doc->is_object()) {
+                                if (const auto* id = doc->find("device_id"); id && id->is_string()) {
+                                    std::lock_guard<std::mutex> lock(srv_mu);
+                                    registered_dev_id = id->as_string();
+                                }
+                            }
+                            send_http(R"({"device":{"id":"ok"}})");
+                            close_sock(conn);
+                            return;
+                        }
+                        if (req_line.find("GET /api/v1/devices ") == 0u) {
+                            std::string self_id;
+                            {
+                                std::lock_guard<std::mutex> lock(srv_mu);
+                                self_id = registered_dev_id;
+                            }
+                            const std::string host_pk(64u, '1');
+                            send_http(std::string(R"({"devices":[{"id":)") + ipc_json::escape_string(self_id)
+                                + R"(,"name":"Ctrl","platform":"linux","can_host":false,"online":true,"busy":false},{"id":"host-1","name":"Host","platform":"linux","can_host":true,"online":true,"busy":false,"identity_pubkey_hex":")"
+                                + host_pk + R"("}]})");
+                            close_sock(conn);
+                            return;
+                        }
+                        if (req_line.find("GET /api/v1/ws") == 0u) {
+                            std::string ws_key;
+                            std::istringstream iss(req.substr(line_end + 2u, hdr_end - line_end - 2u));
+                            std::string hline;
+                            while (std::getline(iss, hline)) {
+                                if (!hline.empty() && hline.back() == '\r') hline.pop_back();
+                                if (hline.size() > 18u && (hline.rfind("Sec-WebSocket-Key:", 0) == 0 || hline.rfind("sec-websocket-key:", 0) == 0)) {
+                                    ws_key = hline.substr(18u);
+                                    while (!ws_key.empty() && ws_key.front() == ' ') ws_key.erase(ws_key.begin());
+                                }
+                            }
+                            const std::string hs = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: "
+                                + sha1_accept(ws_key) + "\r\n\r\n";
+                            if (!send_all(conn, hs)) { close_sock(conn); return; }
+                            std::string ws_buf = body;
+                            while (!stop_srv.load(std::memory_order_acquire)) {
+                                while (ws_buf.size() < 2u && !stop_srv.load(std::memory_order_acquire)) {
+                                    const auto n = ::recv(conn, buf, sizeof(buf), 0);
+                                    if (n > 0) ws_buf.append(buf, static_cast<std::size_t>(n));
+                                    else if (n == 0) { close_sock(conn); return; }
+                                }
+                                if (stop_srv.load(std::memory_order_acquire) || ws_buf.size() < 2u) break;
+                                const auto op = static_cast<std::uint8_t>(ws_buf[0]) & 0x0Fu;
+                                const bool masked = (static_cast<std::uint8_t>(ws_buf[1]) & 0x80u) != 0u;
+                                std::size_t plen = static_cast<std::uint8_t>(ws_buf[1]) & 0x7Fu;
+                                std::size_t hdr_len = 2u;
+                                if (plen == 126u) {
+                                    while (ws_buf.size() < 4u && !stop_srv.load(std::memory_order_acquire)) {
+                                        const auto n = ::recv(conn, buf, sizeof(buf), 0);
+                                        if (n > 0) ws_buf.append(buf, static_cast<std::size_t>(n));
+                                        else if (n == 0) { close_sock(conn); return; }
+                                    }
+                                    if (ws_buf.size() < 4u) break;
+                                    plen = (static_cast<std::size_t>(static_cast<std::uint8_t>(ws_buf[2])) << 8)
+                                        | static_cast<std::size_t>(static_cast<std::uint8_t>(ws_buf[3]));
+                                    hdr_len = 4u;
+                                }
+                                const std::size_t total = hdr_len + (masked ? 4u : 0u) + plen;
+                                while (ws_buf.size() < total && !stop_srv.load(std::memory_order_acquire)) {
+                                    const auto n = ::recv(conn, buf, sizeof(buf), 0);
+                                    if (n > 0) ws_buf.append(buf, static_cast<std::size_t>(n));
+                                    else if (n == 0) { close_sock(conn); return; }
+                                }
+                                if (ws_buf.size() < total) break;
+                                std::string payload(plen, '\0');
+                                const std::size_t data_off = hdr_len + (masked ? 4u : 0u);
+                                for (std::size_t i = 0; i < plen; ++i) {
+                                    const auto b = static_cast<std::uint8_t>(ws_buf[data_off + i]);
+                                    const auto m = masked ? static_cast<std::uint8_t>(ws_buf[hdr_len + (i & 3u)]) : 0u;
+                                    payload[i] = static_cast<char>(b ^ m);
+                                }
+                                ws_buf.erase(0, total);
+                                if (op == 0x8u) break;
+                                if (op != 0x1u) continue;
+                                const auto doc = ipc_json::parse(payload);
+                                if (!doc || !doc->is_object()) continue;
+                                const auto* type_v = doc->find("type");
+                                if (!type_v || !type_v->is_string()) continue;
+                                if (type_v->as_string() == "ping") {
+                                    (void)send_all(conn, make_server_ws_text(R"({"type":"pong"})"));
+                                } else if (type_v->as_string() == "signal.connect") {
+                                    const auto* sid_v = doc->find("session_id");
+                                    if (!sid_v || !sid_v->is_string()) continue;
+                                    const std::string sid = sid_v->as_string();
+                                    const std::string acc = std::string(R"({"type":"signal.accept","session_id":)")
+                                        + ipc_json::escape_string(sid)
+                                        + R"(,"from_device_id":"host-1","payload":"{\"udp_ip\":\"\",\"udp_port\":0,\"candidates\":[]}"})";
+                                    (void)send_all(conn, make_server_ws_text(acc));
+                                    std::this_thread::sleep_for(std::chrono::milliseconds(80));
+                                    const std::string bye = std::string(R"({"type":"signal.bye","session_id":)")
+                                        + ipc_json::escape_string(sid)
+                                        + R"(,"from_device_id":"host-1","reason":)" + ipc_json::escape_string(bye_reason) + "}";
+                                    (void)send_all(conn, make_server_ws_text(bye));
+                                }
+                            }
+                            close_sock(conn);
+                            return;
+                        }
+                        send_http("{}");
+                        close_sock(conn);
+                    });
+                }
+            });
+
+            const auto rt_dir = std::filesystem::temp_directory_path()
+                / ("lighthop-bye-reg-" + crypto::random_hex(8));
+            {
+                ControlRuntime rt({});
+                ControlRuntimeConfig cfg{};
+                cfg.server_url = "http://127.0.0.1:" + std::to_string(srv_port);
+                cfg.allow_insecure_http = true;
+                cfg.state_dir = path_to_utf8(rt_dir);
+                cfg.desktop = false;
+                RuntimeStatus st{};
+                CHECK(rt.configure_server(cfg, st) == LH_OK);
+                CHECK(rt.auth_login("alice", "pw", st) == LH_OK);
+                CHECK(rt.set_relay_policy("p2p_only") == LH_OK);
+                SessionMetrics m{};
+                std::string err_code;
+                const lh_error_t rc = rt.connect_device("host-1", "office", m, err_code, 0u, true);
+                CHECK(rc == want_rc);
+                CHECK(err_code == want_code);
+            }
+
+            stop_srv.store(true, std::memory_order_release);
+            accept_th.join();
+            for (auto& th : handlers) {
+                if (th.joinable()) th.join();
+            }
+            close_sock(srv);
+            std::error_code ec;
+            std::filesystem::remove_all(rt_dir, ec);
+        };
+
+        run_bye_case("handshake_timeout", LH_ERR_TIMEOUT, "ERR_TIMEOUT");
+        run_bye_case("peer_disconnected", LH_ERR_HANDSHAKE_FAILED, "ERR_PEER_DISCONNECTED");
+
+#if !defined(LH_CONTROLLER_ONLY) || !LH_CONTROLLER_ONLY
+        // Regression: back-to-back signal.bye(sid1) + signal.connect(sid2) with 0ms gap must wait
+        // for the cancelled host offer thread to unwind instead of rejecting sid2 with ERR_HOST_BUSY.
+        {
+            TestSocket srv = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+            CHECK(srv != kInvalidSock);
+            sockaddr_in addr{};
+            addr.sin_family = AF_INET;
+            addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            addr.sin_port = 0;
+            CHECK(::bind(srv, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) == 0);
+            CHECK(::listen(srv, 8) == 0);
+#ifdef _WIN32
+            int alen = sizeof(addr);
+#else
+            socklen_t alen = sizeof(addr);
+#endif
+            CHECK(::getsockname(srv, reinterpret_cast<sockaddr*>(&addr), &alen) == 0);
+            const std::uint16_t srv_port = ntohs(addr.sin_port);
+
+            const std::string ctrl_pk_hex(64u, '2');
+            const std::string sid1 = "01010101010101010101010101010101";
+            const std::string sid2 = "02020202020202020202020202020202";
+
+            std::atomic<bool> stop_srv{false};
+            std::mutex res_mu;
+            std::condition_variable res_cv;
+            bool done = false;
+            std::string sid2_reply_type;
+            std::string sid2_reply_code;
+            std::vector<std::thread> handlers;
+
+            std::thread accept_th([&]() {
+                while (!stop_srv.load(std::memory_order_acquire)) {
+#ifdef _WIN32
+                    WSAPOLLFD pfd{srv, POLLRDNORM, 0};
+                    const int pr = ::WSAPoll(&pfd, 1, 50);
+#else
+                    struct pollfd pfd{srv, POLLIN, 0};
+                    const int pr = ::poll(&pfd, 1, 50);
+#endif
+                    if (pr <= 0) continue;
+                    TestSocket conn = ::accept(srv, nullptr, nullptr);
+                    if (conn == kInvalidSock) continue;
+                    handlers.emplace_back([&, conn]() {
+                        set_recv_timeout_ms(conn, 200);
+                        std::string req;
+                        char buf[2048];
+                        while (req.find("\r\n\r\n") == std::string::npos && !stop_srv.load(std::memory_order_acquire)) {
+                            const auto n = ::recv(conn, buf, sizeof(buf), 0);
+                            if (n <= 0) break;
+                            req.append(buf, static_cast<std::size_t>(n));
+                        }
+                        const auto line_end = req.find("\r\n");
+                        if (line_end == std::string::npos) { close_sock(conn); return; }
+                        const std::string req_line = req.substr(0, line_end);
+                        std::size_t content_len = 0;
+                        const auto cl_pos = req.find("Content-Length:");
+                        const auto cl_pos_l = req.find("content-length:");
+                        const auto clp = (cl_pos != std::string::npos) ? cl_pos : cl_pos_l;
+                        if (clp != std::string::npos) {
+                            content_len = static_cast<std::size_t>(std::strtoull(req.c_str() + clp + 15, nullptr, 10));
+                        }
+                        const auto hdr_end = req.find("\r\n\r\n");
+                        while (hdr_end != std::string::npos && req.size() < hdr_end + 4u + content_len
+                            && !stop_srv.load(std::memory_order_acquire)) {
+                            const auto n = ::recv(conn, buf, sizeof(buf), 0);
+                            if (n <= 0) break;
+                            req.append(buf, static_cast<std::size_t>(n));
+                        }
+                        const std::string body = (hdr_end != std::string::npos) ? req.substr(hdr_end + 4u) : std::string{};
+                        auto send_http = [&](const std::string& json_body) {
+                            const std::string resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: "
+                                + std::to_string(json_body.size()) + "\r\n\r\n" + json_body;
+                            (void)send_all(conn, resp);
+                        };
+
+                        if (req_line.find("POST /api/v1/auth/login ") == 0u) {
+                            send_http(R"({"user":{"id":"u1","username":"alice"},"access_token":"a1","refresh_token":"r1","access_expires_at_ms":9999999999999,"refresh_expires_at_ms":9999999999999})");
+                            close_sock(conn);
+                            return;
+                        }
+                        if (req_line.find("POST /api/v1/devices/register ") == 0u) {
+                            send_http(R"({"device":{"id":"ok"}})");
+                            close_sock(conn);
+                            return;
+                        }
+                        if (req_line.find("GET /api/v1/ws") == 0u) {
+                            std::string ws_key;
+                            std::istringstream iss(req.substr(line_end + 2u, hdr_end - line_end - 2u));
+                            std::string hline;
+                            while (std::getline(iss, hline)) {
+                                if (!hline.empty() && hline.back() == '\r') hline.pop_back();
+                                if (hline.size() > 18u && (hline.rfind("Sec-WebSocket-Key:", 0) == 0 || hline.rfind("sec-websocket-key:", 0) == 0)) {
+                                    ws_key = hline.substr(18u);
+                                    while (!ws_key.empty() && ws_key.front() == ' ') ws_key.erase(ws_key.begin());
+                                }
+                            }
+                            const std::string hs = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: "
+                                + sha1_accept(ws_key) + "\r\n\r\n";
+                            if (!send_all(conn, hs)) { close_sock(conn); return; }
+
+                            const std::string conn1 = std::string(R"({"type":"signal.connect","session_id":)")
+                                + ipc_json::escape_string(sid1)
+                                + R"(,"from_device_id":"ctrl-1","from_pubkey_hex":)" + ipc_json::escape_string(ctrl_pk_hex)
+                                + R"(,"payload":"{\"profile\":\"office\",\"candidates\":[]}"})";
+                            (void)send_all(conn, make_server_ws_text(conn1));
+
+                            std::string ws_buf = body;
+                            bool sent_burst = false;
+                            while (!stop_srv.load(std::memory_order_acquire)) {
+                                while (ws_buf.size() < 2u && !stop_srv.load(std::memory_order_acquire)) {
+                                    const auto n = ::recv(conn, buf, sizeof(buf), 0);
+                                    if (n > 0) ws_buf.append(buf, static_cast<std::size_t>(n));
+                                    else if (n == 0) { close_sock(conn); return; }
+                                }
+                                if (stop_srv.load(std::memory_order_acquire) || ws_buf.size() < 2u) break;
+                                const auto op = static_cast<std::uint8_t>(ws_buf[0]) & 0x0Fu;
+                                const bool masked = (static_cast<std::uint8_t>(ws_buf[1]) & 0x80u) != 0u;
+                                std::size_t plen = static_cast<std::uint8_t>(ws_buf[1]) & 0x7Fu;
+                                std::size_t hdr_len = 2u;
+                                if (plen == 126u) {
+                                    while (ws_buf.size() < 4u && !stop_srv.load(std::memory_order_acquire)) {
+                                        const auto n = ::recv(conn, buf, sizeof(buf), 0);
+                                        if (n > 0) ws_buf.append(buf, static_cast<std::size_t>(n));
+                                        else if (n == 0) { close_sock(conn); return; }
+                                    }
+                                    if (ws_buf.size() < 4u) break;
+                                    plen = (static_cast<std::size_t>(static_cast<std::uint8_t>(ws_buf[2])) << 8)
+                                        | static_cast<std::size_t>(static_cast<std::uint8_t>(ws_buf[3]));
+                                    hdr_len = 4u;
+                                }
+                                const std::size_t total = hdr_len + (masked ? 4u : 0u) + plen;
+                                while (ws_buf.size() < total && !stop_srv.load(std::memory_order_acquire)) {
+                                    const auto n = ::recv(conn, buf, sizeof(buf), 0);
+                                    if (n > 0) ws_buf.append(buf, static_cast<std::size_t>(n));
+                                    else if (n == 0) { close_sock(conn); return; }
+                                }
+                                if (ws_buf.size() < total) break;
+                                std::string payload(plen, '\0');
+                                const std::size_t data_off = hdr_len + (masked ? 4u : 0u);
+                                for (std::size_t i = 0; i < plen; ++i) {
+                                    const auto b = static_cast<std::uint8_t>(ws_buf[data_off + i]);
+                                    const auto m = masked ? static_cast<std::uint8_t>(ws_buf[hdr_len + (i & 3u)]) : 0u;
+                                    payload[i] = static_cast<char>(b ^ m);
+                                }
+                                ws_buf.erase(0, total);
+                                if (op == 0x8u) break;
+                                if (op != 0x1u) continue;
+                                const auto doc = ipc_json::parse(payload);
+                                if (!doc || !doc->is_object()) continue;
+                                const auto* type_v = doc->find("type");
+                                if (!type_v || !type_v->is_string()) continue;
+                                const auto* sid_v = doc->find("session_id");
+                                const std::string rsid = (sid_v && sid_v->is_string()) ? sid_v->as_string() : std::string{};
+                                if (type_v->as_string() == "ping") {
+                                    (void)send_all(conn, make_server_ws_text(R"({"type":"pong"})"));
+                                } else if (!sent_burst && type_v->as_string() == "signal.accept" && rsid == sid1) {
+                                    sent_burst = true;
+                                    const std::string bye1 = std::string(R"({"type":"signal.bye","session_id":)")
+                                        + ipc_json::escape_string(sid1) + R"(,"from_device_id":"ctrl-1"})";
+                                    const std::string conn2 = std::string(R"({"type":"signal.connect","session_id":)")
+                                        + ipc_json::escape_string(sid2)
+                                        + R"(,"from_device_id":"ctrl-1","from_pubkey_hex":)" + ipc_json::escape_string(ctrl_pk_hex)
+                                        + R"(,"payload":"{\"profile\":\"office\",\"candidates\":[]}"})";
+                                    (void)send_all(conn, make_server_ws_text(bye1) + make_server_ws_text(conn2));
+                                } else if (sent_burst && rsid == sid2
+                                    && (type_v->as_string() == "signal.accept" || type_v->as_string() == "signal.reject")) {
+                                    const auto* code_v = doc->find("code");
+                                    {
+                                        std::lock_guard<std::mutex> lock(res_mu);
+                                        sid2_reply_type = type_v->as_string();
+                                        sid2_reply_code = (code_v && code_v->is_string()) ? code_v->as_string() : std::string{};
+                                        done = true;
+                                    }
+                                    res_cv.notify_all();
+                                    const std::string bye2 = std::string(R"({"type":"signal.bye","session_id":)")
+                                        + ipc_json::escape_string(sid2) + R"(,"from_device_id":"ctrl-1"})";
+                                    (void)send_all(conn, make_server_ws_text(bye2));
+                                    break;
+                                }
+                            }
+                            close_sock(conn);
+                            return;
+                        }
+                        send_http("{}");
+                        close_sock(conn);
+                    });
+                }
+            });
+
+            const auto rt_dir = std::filesystem::temp_directory_path()
+                / ("lighthop-offer-race-" + crypto::random_hex(8));
+            {
+                ControlRuntime rt({});
+                ControlRuntimeConfig cfg{};
+                cfg.server_url = "http://127.0.0.1:" + std::to_string(srv_port);
+                cfg.allow_insecure_http = true;
+                cfg.state_dir = path_to_utf8(rt_dir);
+                cfg.desktop = false;
+                cfg.can_host = true;
+                RuntimeStatus st{};
+                CHECK(rt.configure_server(cfg, st) == LH_OK);
+                CHECK(rt.auth_login("alice", "pw", st) == LH_OK);
+                std::unique_lock<std::mutex> lock(res_mu);
+                const bool ok = res_cv.wait_for(lock, std::chrono::seconds(4), [&]() { return done; });
+                CHECK(ok);
+                CHECK(sid2_reply_type == "signal.accept");
+                CHECK(sid2_reply_code.empty());
+            }
+
+            stop_srv.store(true, std::memory_order_release);
+            accept_th.join();
+            for (auto& th : handlers) {
+                if (th.joinable()) th.join();
+            }
+            close_sock(srv);
+            std::error_code ec;
+            std::filesystem::remove_all(rt_dir, ec);
+        }
+#endif
+    }
+
     // P2-06: state_dir_utf8 passed in lh_engine_config_t is honored by ControlRuntime without setenv.
     {
         const auto tmp = std::filesystem::temp_directory_path()
@@ -1056,11 +1582,14 @@ void test_control_and_stream_regressions() {
 
 int main() {
 #ifdef _WIN32
+    (void)_putenv_s("LIGHTHOP_DISABLE_OS_KEYCHAIN", "1");
     WSADATA wsa{};
     if (::WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
         std::fprintf(stderr, "WSAStartup failed\n");
         return 1;
     }
+#else
+    (void)::setenv("LIGHTHOP_DISABLE_OS_KEYCHAIN", "1", 1);
 #endif
 
     test_ipc_positive_and_security_matrix();

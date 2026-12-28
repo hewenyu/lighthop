@@ -124,6 +124,31 @@ std::wstring utf8_to_wide_path(std::string_view utf8) {
     (void)::MultiByteToWideChar(CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), out.data(), needed);
     return out;
 }
+
+bool query_current_user_sid_bytes(std::vector<std::uint8_t>& out_sid) {
+    out_sid.clear();
+    HANDLE token = nullptr;
+    if (!::OpenProcessToken(::GetCurrentProcess(), TOKEN_QUERY, &token)) {
+        return false;
+    }
+    DWORD len = 0u;
+    (void)::GetTokenInformation(token, TokenUser, nullptr, 0u, &len);
+    std::vector<std::uint8_t> tok_buf(len);
+    bool ok = false;
+    if (len >= sizeof(TOKEN_USER) && ::GetTokenInformation(token, TokenUser, tok_buf.data(), len, &len)) {
+        auto* user = reinterpret_cast<TOKEN_USER*>(tok_buf.data());
+        if (user->User.Sid != nullptr && ::IsValidSid(user->User.Sid)) {
+            const DWORD sid_len = ::GetLengthSid(user->User.Sid);
+            if (sid_len > 0u) {
+                const auto* raw_sid = static_cast<const std::uint8_t*>(user->User.Sid);
+                out_sid.assign(raw_sid, raw_sid + sid_len);
+                ok = true;
+            }
+        }
+    }
+    ::CloseHandle(token);
+    return ok;
+}
 #endif
 
 bool write_file_owner_only(const std::string& path, std::span<const std::uint8_t> data) {
@@ -761,7 +786,17 @@ lh_error_t SealedFileKeyStore::ensure_master_key_locked(std::array<std::uint8_t,
 #ifdef _WIN32
         DATA_BLOB in_blob{static_cast<DWORD>(raw.size()), raw.data()};
         DATA_BLOB out_blob{};
-        if (!::CryptUnprotectData(&in_blob, nullptr, nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &out_blob)) {
+        BOOL unprotected_ok = ::CryptUnprotectData(
+            &in_blob, nullptr, nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &out_blob);
+        if (!unprotected_ok) {
+            std::vector<std::uint8_t> sid_bytes;
+            if (query_current_user_sid_bytes(sid_bytes)) {
+                DATA_BLOB entropy{static_cast<DWORD>(sid_bytes.size()), sid_bytes.data()};
+                unprotected_ok = ::CryptUnprotectData(
+                    &in_blob, nullptr, &entropy, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &out_blob);
+            }
+        }
+        if (!unprotected_ok) {
             return LH_ERR_CRYPTO;
         }
         if (out_blob.cbData != 32u) {
@@ -786,8 +821,24 @@ lh_error_t SealedFileKeyStore::ensure_master_key_locked(std::array<std::uint8_t,
 #ifdef _WIN32
     DATA_BLOB in_blob{32u, master_key_.data()};
     DATA_BLOB out_blob{};
-    const BOOL protected_ok = ::CryptProtectData(
+    BOOL protected_ok = ::CryptProtectData(
         &in_blob, L"LighthopKeyStore", nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &out_blob);
+    if (!protected_ok) {
+        // Fallback for non-interactive/passwordless sessions (SSH key login, service accounts):
+        // bind machine DPAPI with the current user's SID entropy alongside owner-only protected DACL.
+        std::vector<std::uint8_t> sid_bytes;
+        if (query_current_user_sid_bytes(sid_bytes)) {
+            DATA_BLOB entropy{static_cast<DWORD>(sid_bytes.size()), sid_bytes.data()};
+            protected_ok = ::CryptProtectData(
+                &in_blob,
+                L"LighthopKeyStore",
+                &entropy,
+                nullptr,
+                nullptr,
+                CRYPTPROTECT_UI_FORBIDDEN | CRYPTPROTECT_LOCAL_MACHINE,
+                &out_blob);
+        }
+    }
     if (!protected_ok) {
         secure_zero(master_key_.data(), master_key_.size());
         return LH_ERR_CRYPTO;

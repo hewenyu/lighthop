@@ -626,13 +626,7 @@ func TestSQLiteBareFilenamePermissions0600(t *testing.T) {
 	}
 	defer func() { _ = st.Close() }()
 
-	info, err := os.Stat("lighthop.db")
-	if err != nil {
-		t.Fatalf("stat lighthop.db: %v", err)
-	}
-	if perm := info.Mode().Perm(); perm != 0o600 {
-		t.Fatalf("lighthop.db permissions = %04o, want 0600", perm)
-	}
+	assertSQLiteOwnerOnlyFile(t, "lighthop.db")
 }
 
 func TestOpenReadOnlyRejectsWrites(t *testing.T) {

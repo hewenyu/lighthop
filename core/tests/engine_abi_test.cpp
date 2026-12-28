@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <string_view>
 
 namespace {
@@ -128,6 +129,11 @@ void test_legacy_and_state_dir_config(void) {
 }
 
 int main() {
+#ifdef _WIN32
+    (void)_putenv_s("LIGHTHOP_DISABLE_OS_KEYCHAIN", "1");
+#else
+    (void)::setenv("LIGHTHOP_DISABLE_OS_KEYCHAIN", "1", 1);
+#endif
     test_version();
     test_create_argument_validation();
     test_lifecycle();

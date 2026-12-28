@@ -89,9 +89,18 @@ bool is_valid_relay_policy(std::string_view policy) noexcept {
     return policy == "p2p_only" || policy == "public_fallback" || policy == "private_relay";
 }
 
-void send_session_bye(control::ControlClient& client, std::string_view session_id, std::string_view peer_id) {
-    const std::string bye = "{\"type\":\"signal.bye\",\"session_id\":" + ipc_json::escape_string(session_id)
-        + ",\"target_device_id\":" + ipc_json::escape_string(peer_id) + "}";
+void send_session_bye(
+    control::ControlClient& client,
+    std::string_view session_id,
+    std::string_view peer_id,
+    std::string_view reason = {}
+) {
+    std::string bye = "{\"type\":\"signal.bye\",\"session_id\":" + ipc_json::escape_string(session_id)
+        + ",\"target_device_id\":" + ipc_json::escape_string(peer_id);
+    if (!reason.empty()) {
+        bye += ",\"reason\":" + ipc_json::escape_string(reason);
+    }
+    bye.push_back('}');
     (void)client.send_signal_json(bye);
 }
 
@@ -302,8 +311,12 @@ void ControlRuntime::ensure_keystore_and_identity_locked() {
         keystore_ = std::make_shared<crypto::SealedFileKeyStore>(state_dir_, use_keychain);
     }
     if (!identity_loaded_) {
-        if (keystore_->load_or_create_device_identity(kDeviceSlot, identity_) == LH_OK) {
+        const lh_error_t id_rc = keystore_->load_or_create_device_identity(kDeviceSlot, identity_);
+        if (id_rc == LH_OK) {
             identity_loaded_ = true;
+            identity_error_ = LH_OK;
+        } else {
+            identity_error_ = id_rc;
         }
         std::vector<std::uint8_t> raw_id;
         bool found = false;
@@ -396,6 +409,7 @@ lh_error_t ControlRuntime::configure_server(const ControlRuntimeConfig& cfg, Run
         client_.reset();
         keystore_.reset();
         identity_loaded_ = false;
+        identity_error_ = LH_OK;
         device_id_.clear();
         state_dir_ = cfg.state_dir;
     }
@@ -407,6 +421,7 @@ lh_error_t ControlRuntime::configure_server(const ControlRuntimeConfig& cfg, Run
     can_host_ = cfg.can_host.value_or(cfg.desktop);
 #endif
     ensure_keystore_and_identity_locked();
+    if (!identity_loaded_) return identity_error_ != LH_OK ? identity_error_ : LH_ERR_CRYPTO;
     const lh_error_t rc = client_->configure_server(cfg.server_url, tls);
     if (rc != LH_OK) return rc;
     server_url_ = client_->server_url();
@@ -663,19 +678,25 @@ void ControlRuntime::handle_signal_event(const control::SignalEvent& ev) {
                 return;
             }
         }
-        if (offer_in_progress_.exchange(true, std::memory_order_acq_rel)) {
-            const std::string rej = "{\"type\":\"signal.reject\",\"session_id\":" + ipc_json::escape_string(ev.session_id)
-                + ",\"target_device_id\":" + ipc_json::escape_string(ev.from_device_id)
-                + ",\"code\":\"ERR_HOST_BUSY\",\"message\":\"host busy\"}";
-            (void)c->send_signal_json(rej);
-            return;
-        }
         std::thread previous;
         {
-            std::lock_guard<std::mutex> lock(offers_mu_);
+            std::unique_lock<std::mutex> lock(offers_mu_);
+            if (offer_in_progress_.load(std::memory_order_acquire)
+                && cancel_offer_.load(std::memory_order_acquire)) {
+                offers_cv_.wait_for(lock, std::chrono::milliseconds(1500), [this]() {
+                    return !offer_in_progress_.load(std::memory_order_acquire)
+                        || shutting_down_.load(std::memory_order_acquire);
+                });
+            }
             if (shutting_down_.load(std::memory_order_acquire)) {
-                offer_in_progress_.store(false, std::memory_order_release);
-                offers_cv_.notify_all();
+                return;
+            }
+            if (offer_in_progress_.exchange(true, std::memory_order_acq_rel)) {
+                lock.unlock();
+                const std::string rej = "{\"type\":\"signal.reject\",\"session_id\":" + ipc_json::escape_string(ev.session_id)
+                    + ",\"target_device_id\":" + ipc_json::escape_string(ev.from_device_id)
+                    + ",\"code\":\"ERR_HOST_BUSY\",\"message\":\"host busy\"}";
+                (void)c->send_signal_json(rej);
                 return;
             }
             cancel_offer_.store(false, std::memory_order_release);
@@ -683,16 +704,21 @@ void ControlRuntime::handle_signal_event(const control::SignalEvent& ev) {
             pending_offer_peer_ = ev.from_device_id;
             previous = std::move(host_offer_thread_);
             host_offer_thread_ = std::thread([this, ev]() {
-                handle_incoming_offer(ev);
+                std::shared_ptr<control::ControlClient> bye_client;
+                std::string bye_reason;
+                handle_incoming_offer(ev, bye_client, bye_reason);
                 {
                     std::lock_guard<std::mutex> olock(offers_mu_);
                     if (pending_offer_sid_ == ev.session_id) {
                         pending_offer_sid_.clear();
                         pending_offer_peer_.clear();
                     }
+                    offer_in_progress_.store(false, std::memory_order_release);
                 }
-                offer_in_progress_.store(false, std::memory_order_release);
                 offers_cv_.notify_all();
+                if (bye_client && !shutting_down_.load(std::memory_order_acquire)) {
+                    notify_session_bye(*bye_client, ev.session_id, ev.from_device_id, bye_reason);
+                }
             });
         }
         if (previous.joinable()) previous.join();
@@ -759,10 +785,19 @@ void ControlRuntime::handle_signal_event(const control::SignalEvent& ev) {
                 && (ev.from_device_id.empty() || pending_connecting_peer_.empty()
                     || ev.from_device_id == pending_connecting_peer_)) {
                 pending_connecting_bye_ = true;
+                pending_connecting_bye_reason_ = ev.reason;
                 pending_answer_.ready = true;
                 pending_answer_.session_id = ev.session_id;
-                pending_answer_.error_code = ev.reason.empty() ? "ERR_PEER_DISCONNECTED" : ev.reason;
-                pending_answer_.error_message = "peer ended session";
+                if (ev.reason == "handshake_timeout") {
+                    pending_answer_.error_code = "ERR_TIMEOUT";
+                    pending_answer_.error_message = "handshake timed out";
+                } else if (ev.reason.empty() || ev.reason == "peer_disconnected") {
+                    pending_answer_.error_code = "ERR_PEER_DISCONNECTED";
+                    pending_answer_.error_message = "peer ended session";
+                } else {
+                    pending_answer_.error_code = ev.reason;
+                    pending_answer_.error_message = "peer ended session";
+                }
                 cancel_connect_.store(true, std::memory_order_release);
                 sig_cv_.notify_all();
             }
@@ -822,7 +857,27 @@ void ControlRuntime::configure_private_ticket(
     };
 }
 
-void ControlRuntime::handle_incoming_offer(const control::SignalEvent& ev) {
+void ControlRuntime::notify_session_bye(
+    control::ControlClient& client,
+    std::string_view session_id,
+    std::string_view peer_id,
+    std::string_view reason
+) {
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        last_bye_peer_.assign(peer_id);
+        last_bye_at_ = std::chrono::steady_clock::now();
+    }
+    send_session_bye(client, session_id, peer_id, reason);
+}
+
+void ControlRuntime::handle_incoming_offer(
+    const control::SignalEvent& ev,
+    std::shared_ptr<control::ControlClient>& bye_client,
+    std::string& bye_reason
+) {
+    bye_client.reset();
+    bye_reason.clear();
 #if defined(LH_CONTROLLER_ONLY) && LH_CONTROLLER_ONLY
     (void)ev;
     return;
@@ -959,12 +1014,15 @@ void ControlRuntime::handle_incoming_offer(const control::SignalEvent& ev) {
         host_t->close();
         return;
     }
-    if (host_t->perform_handshake_host(authorizer, 3500, &cancel_offer_) != LH_OK ||
+    const lh_error_t hrc = host_t->perform_handshake_host(authorizer, 3500, &cancel_offer_);
+    if (hrc != LH_OK ||
         !start_session_pump(host_t, "host", ev.from_device_id, generation, ev.session_id, profile, desktop)) {
-        if (!cancel_offer_.load(std::memory_order_acquire) && !shutting_down_.load(std::memory_order_acquire)) {
-            send_session_bye(*c, ev.session_id, ev.from_device_id);
-        }
+        const bool was_cancelled = cancel_offer_.exchange(true, std::memory_order_acq_rel);
         host_t->close();
+        if (!was_cancelled && !shutting_down_.load(std::memory_order_acquire)) {
+            bye_client = c;
+            if (hrc == LH_ERR_TIMEOUT) bye_reason = "handshake_timeout";
+        }
     }
 #endif
 }
@@ -1422,7 +1480,7 @@ void ControlRuntime::stop_active_session(bool notify_peer, std::string_view expe
             c = client_;
         }
         if (c && c->ws_connected()) {
-            send_session_bye(*c, old_sid, old_peer);
+            notify_session_bye(*c, old_sid, old_peer);
         }
     }
     if (!old_t) return;
@@ -1490,6 +1548,29 @@ lh_error_t ControlRuntime::connect_device(
     if (!it->can_host) {
         out_error_code = "ERR_UNSUPPORTED_ROLE";
         return LH_ERR_UNSUPPORTED_ROLE;
+    }
+    if (it->busy) {
+        bool recent_bye = false;
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            recent_bye = (last_bye_peer_ == target_device_id)
+                && (std::chrono::steady_clock::now() - last_bye_at_ < std::chrono::milliseconds(1000));
+        }
+        if (recent_bye) {
+            for (int attempt = 0; attempt < 15 && it != devices.end() && it->online && it->busy; ++attempt) {
+                if (cancel_connect_.load(std::memory_order_acquire)) return LH_ERR_INVALID_STATE;
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                if (c->list_devices(devices) != LH_OK) break;
+                it = std::find_if(devices.begin(), devices.end(), [&](const control::DeviceInfo& d) {
+                    return d.id == target_device_id;
+                });
+            }
+            if (it == devices.end() || !it->online) {
+                out_error_code = "ERR_HOST_OFFLINE";
+                broadcast_event("session.error", "\"code\":\"ERR_HOST_OFFLINE\",\"targetDeviceId\":" + ipc_json::escape_string(target_device_id));
+                return LH_ERR_IO;
+            }
+        }
     }
     if (it->busy) {
         out_error_code = "ERR_HOST_BUSY";
@@ -1573,6 +1654,7 @@ lh_error_t ControlRuntime::connect_device(
         std::string& sid;
         std::string& peer;
         bool& bye;
+        std::string& bye_reason;
         const std::string& expected_sid;
         bool active = true;
         void clear() noexcept {
@@ -1583,6 +1665,7 @@ lh_error_t ControlRuntime::connect_device(
                 sid.clear();
                 peer.clear();
                 bye = false;
+                bye_reason.clear();
             }
         }
         ~PendingConnectGuard() noexcept { clear(); }
@@ -1592,9 +1675,11 @@ lh_error_t ControlRuntime::connect_device(
         pending_connecting_sid_ = sid_hex;
         pending_connecting_peer_.assign(target_device_id);
         pending_connecting_bye_ = false;
+        pending_connecting_bye_reason_.clear();
         pending_answer_ = {};
     }
-    PendingConnectGuard pending_guard{sig_mu_, pending_connecting_sid_, pending_connecting_peer_, pending_connecting_bye_, sid_hex};
+    PendingConnectGuard pending_guard{
+        sig_mu_, pending_connecting_sid_, pending_connecting_peer_, pending_connecting_bye_, pending_connecting_bye_reason_, sid_hex};
 
     const std::string prof = (profile == "gaming") ? "gaming" : "office";
     const auto offer_cands = gather_p2p_candidates(*ctrl_t, relay_udp_cfg, disable_p2p, p2p_override_port);
@@ -1627,7 +1712,7 @@ lh_error_t ControlRuntime::connect_device(
             pending_answer_ = {};
             lock.unlock();
             pending_guard.clear();
-            send_session_bye(*c, sid_hex, target_device_id);
+            notify_session_bye(*c, sid_hex, target_device_id);
             ctrl_t->close();
             if (cancelled) {
                 return LH_ERR_INVALID_STATE;
@@ -1642,6 +1727,10 @@ lh_error_t ControlRuntime::connect_device(
     if (!ans.error_code.empty()) {
         pending_guard.clear();
         ctrl_t->close();
+        if (ans.error_code == "ERR_TIMEOUT") {
+            out_error_code = "ERR_TIMEOUT";
+            return LH_ERR_TIMEOUT;
+        }
         if (ans.error_code == "ERR_HOST_BUSY" || ans.error_code == "host_busy") {
             out_error_code = "ERR_HOST_BUSY";
             broadcast_event("session.error", "\"code\":\"ERR_HOST_BUSY\",\"targetDeviceId\":" + ipc_json::escape_string(target_device_id));
@@ -1679,9 +1768,11 @@ lh_error_t ControlRuntime::connect_device(
     crypto::TofuResult tofu{};
     const lh_error_t hrc = ctrl_t->perform_handshake_controller(*ks, tofu, 3500, &cancel_connect_);
     bool bye_during_hs = false;
+    std::string bye_reason;
     {
         std::lock_guard<std::mutex> lock(sig_mu_);
         bye_during_hs = pending_connecting_bye_;
+        bye_reason = pending_connecting_bye_reason_;
     }
     pending_guard.clear();
     if (hrc == LH_ERR_PEER_KEY_MISMATCH) {
@@ -1693,7 +1784,7 @@ lh_error_t ControlRuntime::connect_device(
             pending_tofu_device_id_.assign(target_device_id);
             pending_tofu_received_hex_ = received_hex;
         }
-        send_session_bye(*c, sid_hex, target_device_id);
+        notify_session_bye(*c, sid_hex, target_device_id);
         out_error_code = "ERR_PEER_KEY_MISMATCH";
         broadcast_event("session.tofu_mismatch",
             "\"targetDeviceId\":" + ipc_json::escape_string(target_device_id)
@@ -1703,17 +1794,23 @@ lh_error_t ControlRuntime::connect_device(
     }
     if (hrc != LH_OK) {
         ctrl_t->close();
-        send_session_bye(*c, sid_hex, target_device_id);
+        notify_session_bye(*c, sid_hex, target_device_id);
         if (bye_during_hs) {
+            if (bye_reason == "handshake_timeout") {
+                out_error_code = "ERR_TIMEOUT";
+                return LH_ERR_TIMEOUT;
+            }
             out_error_code = "ERR_PEER_DISCONNECTED";
-        } else if (!cancel_connect_.load(std::memory_order_acquire)) {
+            return (hrc == LH_ERR_INVALID_STATE) ? LH_ERR_HANDSHAKE_FAILED : hrc;
+        }
+        if (!cancel_connect_.load(std::memory_order_acquire)) {
             out_error_code = "ERR_HANDSHAKE_FAILED";
         }
         return hrc;
     }
 
     if (!start_session_pump(ctrl_t, "controller", std::string(target_device_id), generation, sid_hex, prof, desktop, peer_key_tap)) {
-        send_session_bye(*c, sid_hex, target_device_id);
+        notify_session_bye(*c, sid_hex, target_device_id);
         ctrl_t->close();
         return LH_ERR_INVALID_STATE;
     }

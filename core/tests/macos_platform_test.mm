@@ -158,6 +158,9 @@ int main() {
                 }
             }
             CHECK(win != nil && win.contentView != nil);
+            if (!win.isKeyWindow) {
+                [win.delegate windowDidBecomeKey:[NSNotification notificationWithName:NSWindowDidBecomeKeyNotification object:win]];
+            }
             NSView* view = win.contentView;
             const NSSize sz = view.bounds.size;
             CHECK(sz.width > 0.0 && sz.height > 0.0);

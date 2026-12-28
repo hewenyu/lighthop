@@ -72,7 +72,7 @@ if(MSVC OR IOS OR ANDROID OR CMAKE_CROSSCOMPILING)
             HAVE_POSIX_MEMALIGN=1
             HAVE_SYSCONF=1
         )
-        if(APPLE)
+        if(APPLE AND NOT IOS)
             list(APPEND _sodium_defs
                 HAVE_SYS_RANDOM_H=1
                 HAVE_GETENTROPY=1

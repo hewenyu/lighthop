@@ -11,7 +11,7 @@
 
 ## 存储与迁移契约
 
-- **SQLite**：配置只接受本地文件路径（拒绝 `:memory:` 与原始 `file:` URI）；内部按转义 `file:` URI 开启 `busy_timeout(5000)`、`foreign_keys(ON)`、`journal_mode(WAL)`、`synchronous(NORMAL)` 与 `_txlock=immediate`；读写分离为单写连接池（`MaxOpenConns=1`）与只读 `readerDB`（`?mode=ro`，`MaxOpenConns=8`、`MaxIdleConns=4`），启动时硬读回校验 `foreign_keys == 1`、`busy_timeout >= 5000`、`journal_mode == wal`。
+- **SQLite**：配置只接受本地文件路径（拒绝 `:memory:` 与原始 `file:` URI），建库前落盘收紧文件权限（POSIX `0600`、Windows 受保护单用户 DACL）；内部按转义 `file:` URI 开启 `busy_timeout(5000)`、`foreign_keys(ON)`、`journal_mode(WAL)`、`synchronous(NORMAL)` 与 `_txlock=immediate`；读写分离为单写连接池（`MaxOpenConns=1`）与只读 `readerDB`（`?mode=ro`，`MaxOpenConns=8`、`MaxIdleConns=4`），启动时硬读回校验 `foreign_keys == 1`、`busy_timeout >= 5000`、`journal_mode == wal`。
 - **PostgreSQL**：连接池 `MaxOpenConns=10`、`MaxIdleConns=5`，迁移事务使用按当前 schema 隔离的 `pg_advisory_xact_lock`。
 - **追加式迁移**：`schema_migrations` 记录版本号与 SHA-256 校验和，拒绝已应用迁移被原地篡改或数据库版本高于当前二进制。所有主键采用 36 字符小写 UUIDv7，时间戳统一为 UTC 毫秒 `BIGINT`，会话表仅持久化 64 字符小写 SHA-256 令牌哈希，严禁落明文密码或令牌。
 
@@ -19,7 +19,7 @@
 
 - **TLS 与配置 fail-closed**：`Config.Validate()` 对非回环 `listen_addr` 且 `public_url` 为 `https://` 时，强制要求成对配置 `tls_cert_file`/`tls_key_file`、`auth.trusted_proxies` 或显式 `allow_insecure_http=true`；启用 TLS 时按文件 `mtime` 动态热重载证书。
 - **注册开关与用户名规则**：`auth.allow_registration` 默认 `false`（关闭时 `/api/v1/auth/register` 直接返回 `403`）；用户名经去首尾空白、校验 `3..32` 字节 ASCII `[A-Za-z0-9._-]`（首尾为字母或数字）后转小写落库；明文密码限制 `8..128` 字节、不裁剪首尾空格、拒绝 `\x00`。
-- **限流与抗过载**：默认仅信任 `RemoteAddr`（IPv6 归一至 `/64`），仅在命中显式 `auth.trusted_proxies` CIDR 时从右向左严格解析 `X-Forwarded-For`（拒绝带端口、zone 或非法跳点即中止剥离）；按单 IP（`inFlight=1`）与 `(ip, username)` 及每账号/注册/刷新维度计入尝试与 60s 内失败次数，保护活跃失败窗口免被淘汰，达阈值返回 `429` + `Retry-After`；Argon2id 槽位满载等待超过 `2s` 返回 `503` + `Retry-After: 1`。
+- **限流与抗过载**：默认仅信任 `RemoteAddr`（IPv6 归一至 `/64`），仅在命中显式 `auth.trusted_proxies` CIDR 时从右向左严格解析 `X-Forwarded-For`（拒绝带端口、zone 或非法跳点即中止剥离）；按单 IP（`inFlight=1`）与 `(ip, username)` 及每账号/注册/刷新维度计入尝试与 60s 内失败次数（已知会话家族的失效令牌不计入未知令牌枚举失败，仍受单 IP 刷新总频次与家族轮换上限约束），保护活跃失败窗口免被淘汰，达阈值返回 `429` + `Retry-After`；Argon2id 槽位满载等待超过 `2s` 返回 `503` + `Retry-After: 1`。
 - **会话与重放检测**：Access Token（默认 `15m`）与 Refresh Token（家族固定 `30d`）均为独立 32 字节随机透明令牌；`/api/v1/auth/me` 与 `/api/v1/auth/logout` 仅接受唯一一行 `Authorization: Bearer <token>`（拒绝查询参数令牌与重复请求头）；刷新时保留最多 `16` 个已轮换祖先令牌（`maxRetainedRotatedAncestors`），命中旧 Refresh Token 时先提交事务吊销整个 `family_id` 并发布 `family.revoked`，再返回 `401`。
 
 ## CLI 与即时吊销扩展点
