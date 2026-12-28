@@ -175,9 +175,87 @@ test('npm package.json requires package-lock.json and forbids pnpm/yarn/bun lock
       license: 'LicenseRef-MITNC-1.0',
       dependencies: { leftpad: '^1.0.0' },
     }))
-    writeFixture(root, 'app/package-lock.json', JSON.stringify({ lockfileVersion: 3, packages: { '': {} } }))
+    writeFixture(root, 'app/package-lock.json', JSON.stringify({
+      lockfileVersion: 3,
+      packages: {
+        '': { dependencies: { leftpad: '^1.0.0' } },
+        'node_modules/leftpad': { version: '1.3.0' },
+      },
+    }))
+  }, (_root, res) => {
+    assert.equal(res.status, 1)
+    assert.match(res.stderr, /npm dependency leftpad@1\.3\.0 is not registered/u)
+  })
+
+  withSandbox((root) => {
+    writeFixture(root, 'app/package.json', JSON.stringify({
+      name: 'lighthop-app',
+      license: 'LicenseRef-MITNC-1.0',
+      dependencies: { leftpad: '^1.0.0', '@scope/pkg': '^2.0.0' },
+    }))
+    writeFixture(root, 'app/package-lock.json', JSON.stringify({
+      lockfileVersion: 3,
+      packages: {
+        '': { dependencies: { leftpad: '^1.0.0', '@scope/pkg': '^2.0.0' } },
+        'node_modules/leftpad': { version: '1.3.0' },
+        'node_modules/@scope/pkg': { version: '2.0.0' },
+        'node_modules/@scope/pkg/node_modules/helper': { version: '0.5.0' },
+      },
+    }))
+    writeFixture(root, 'scripts/governance/dependency-licenses.json', JSON.stringify({
+      ...DEFAULT_LEDGER,
+      dependencies: [
+        { ecosystem: 'npm', name: 'leftpad', version: '1.3.0', license: 'MIT' },
+        { ecosystem: 'npm', name: '@scope/pkg', version: '2.0.0', license: 'ISC' },
+        { ecosystem: 'npm', name: 'helper', version: '0.5.0', license: 'BSD-2-Clause' },
+      ],
+    }))
   }, (_root, res) => {
     assert.equal(res.status, 0, res.stderr)
+  })
+
+  withSandbox((root) => {
+    writeFixture(root, 'app/package.json', JSON.stringify({
+      name: 'lighthop-app',
+      license: 'LicenseRef-MITNC-1.0',
+      dependencies: { '@scope/v2pkg': '^1.2.0' },
+    }))
+    writeFixture(root, 'app/package-lock.json', JSON.stringify({
+      lockfileVersion: 2,
+      packages: {
+        '': { dependencies: { '@scope/v2pkg': '^1.2.0' } },
+        'node_modules/@scope/v2pkg': { version: '1.2.3' },
+      },
+      dependencies: {
+        '@scope/v2pkg': { version: '1.2.3' },
+      },
+    }))
+  }, (_root, res) => {
+    assert.equal(res.status, 1)
+    assert.match(res.stderr, /npm dependency @scope\/v2pkg@1\.2\.3 is not registered/u)
+  })
+
+  withSandbox((root) => {
+    writeFixture(root, 'app/package.json', JSON.stringify({
+      name: 'lighthop-app',
+      license: 'LicenseRef-MITNC-1.0',
+      dependencies: { legacy: '^1.0.0' },
+    }))
+    writeFixture(root, 'app/package-lock.json', JSON.stringify({
+      lockfileVersion: 1,
+      dependencies: {
+        legacy: {
+          version: '1.0.0',
+          dependencies: {
+            '@scope/sub': { version: '0.1.0' },
+          },
+        },
+      },
+    }))
+  }, (_root, res) => {
+    assert.equal(res.status, 1)
+    assert.match(res.stderr, /npm dependency legacy@1\.0\.0 is not registered/u)
+    assert.match(res.stderr, /npm dependency @scope\/sub@0\.1\.0 is not registered/u)
   })
 })
 
@@ -197,6 +275,41 @@ test('CMake find_package external dependencies must be registered in ledger', ()
     }))
   }, (_root, res) => {
     assert.equal(res.status, 0, res.stderr)
+  })
+})
+
+test('CMake find_library and pkg_check_modules enforce normalized ledger lookup', () => {
+  withSandbox((root) => {
+    writeFixture(root, 'core/CMakeLists.txt', [
+      'find_library(YUV_LIB yuv REQUIRED)',
+      'find_library(OPENH264_LIB NAMES openh264 libopenh264 REQUIRED)',
+      'find_library(LOG_LIB log)',
+      'pkg_check_modules(CRYPTO REQUIRED "libyuv>=1.0")',
+    ].join('\n'))
+    writeFixture(root, 'scripts/governance/dependency-licenses.json', JSON.stringify({
+      ...DEFAULT_LEDGER,
+      dependencies: [
+        { ecosystem: 'cmake', name: 'libyuv', version: 'system', license: 'BSD-3-Clause' },
+        { ecosystem: 'cmake', name: 'OpenH264', version: 'system', license: 'BSD-2-Clause' },
+      ],
+    }))
+  }, (_root, res) => {
+    assert.equal(res.status, 0, res.stderr)
+  })
+
+  withSandbox((root) => {
+    writeFixture(root, 'core/CMakeLists.txt', 'find_library(UNKNOWN_LIB mystery REQUIRED)\n')
+  }, (_root, res) => {
+    assert.equal(res.status, 1)
+    assert.match(res.stderr, /CMake find_library dependency mystery@system is not registered/u)
+  })
+
+  withSandbox((root) => {
+    writeFixture(root, 'core/CMakeLists.txt', 'pkg_check_modules(EXTRA REQUIRED IMPORTED_TARGET foo>=2.0 bar)\n')
+  }, (_root, res) => {
+    assert.equal(res.status, 1)
+    assert.match(res.stderr, /CMake pkg_check_modules dependency foo@system is not registered/u)
+    assert.match(res.stderr, /CMake pkg_check_modules dependency bar@system is not registered/u)
   })
 })
 

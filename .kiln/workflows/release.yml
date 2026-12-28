@@ -72,13 +72,14 @@ jobs:
             libgtk-4-1 libwebkitgtk-6.0-4 xvfb xauth xdotool x11-utils x11-xserver-utils \
             openjdk-17-jdk-headless zip unzip
           if [ ! -x "$NSH_CACHE_DIR/nsh/bin/nsh" ]; then
-            NSH_INSTALL_DIR="$NSH_CACHE_DIR/nsh" NSH_VERSION=v0.6.1 sh -c 'curl -fsSL https://nsh.dev/install.sh | sh'
+            NSH_INSTALL_DIR="$NSH_CACHE_DIR/nsh" bash scripts/install-nsh.sh
           fi
           export PATH="$NSH_CACHE_DIR/nsh/bin:$PATH"
           if [ ! -d "$ANDROID_HOME/ndk/27.2.12479018" ] || [ ! -d "$ANDROID_HOME/platforms/android-35" ] || [ ! -d "$ANDROID_HOME/build-tools/35.0.0" ]; then
             mkdir -p "$ANDROID_HOME/cmdline-tools"
             if [ ! -x "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" ]; then
               curl -fsSL -o /tmp/cmdline-tools.zip https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip
+              echo "2d2d50857e4eb553af5a6dc3ad507a17adf43d115264b1afc116f95c92e5e258  /tmp/cmdline-tools.zip" | sha256sum -c -
               rm -rf /tmp/cmdline-tools-extract "$ANDROID_HOME/cmdline-tools/latest"
               unzip -q /tmp/cmdline-tools.zip -d /tmp/cmdline-tools-extract
               mv /tmp/cmdline-tools-extract/cmdline-tools "$ANDROID_HOME/cmdline-tools/latest"
@@ -119,9 +120,8 @@ jobs:
           $nshDir = Join-Path $env:NSH_CACHE_DIR 'nsh'
           $nshExe = Join-Path $nshDir 'bin\nsh.exe'
           if (-not (Test-Path $nshExe)) {
-            $env:NSH_VERSION = 'v0.6.1'
             $env:NSH_INSTALL_DIR = $nshDir
-            irm https://nsh.dev/install.ps1 | iex
+            pwsh -NoProfile -File scripts/install-nsh.ps1
           }
           $env:Path = "$(Join-Path $nshDir 'bin');$env:Path"
           pwsh -NoProfile -File scripts/build-windows.ps1
@@ -147,7 +147,7 @@ jobs:
       - name: Build and verify unsigned macOS DMG
         run: |
           if [ ! -x "$NSH_CACHE_DIR/nsh/bin/nsh" ]; then
-            NSH_INSTALL_DIR="$NSH_CACHE_DIR/nsh" NSH_VERSION=v0.6.1 sh -c 'curl -fsSL https://nsh.dev/install.sh | sh'
+            NSH_INSTALL_DIR="$NSH_CACHE_DIR/nsh" bash scripts/install-nsh.sh
           fi
           export PATH="$NSH_CACHE_DIR/nsh/bin:$PATH"
           bash scripts/build-macos.sh
@@ -187,7 +187,7 @@ jobs:
       - name: Build, sign, notarize, staple, and verify macOS DMG
         run: |
           if [ ! -x "$NSH_CACHE_DIR/nsh/bin/nsh" ]; then
-            NSH_INSTALL_DIR="$NSH_CACHE_DIR/nsh" NSH_VERSION=v0.6.1 sh -c 'curl -fsSL https://nsh.dev/install.sh | sh'
+            NSH_INSTALL_DIR="$NSH_CACHE_DIR/nsh" bash scripts/install-nsh.sh
           fi
           export PATH="$NSH_CACHE_DIR/nsh/bin:$PATH"
           bash scripts/build-macos.sh
@@ -222,13 +222,14 @@ jobs:
             build-essential ca-certificates curl git pkg-config \
             openjdk-17-jdk-headless zip unzip
           if [ ! -x "$NSH_CACHE_DIR/nsh/bin/nsh" ]; then
-            NSH_INSTALL_DIR="$NSH_CACHE_DIR/nsh" NSH_VERSION=v0.6.1 sh -c 'curl -fsSL https://nsh.dev/install.sh | sh'
+            NSH_INSTALL_DIR="$NSH_CACHE_DIR/nsh" bash scripts/install-nsh.sh
           fi
           export PATH="$NSH_CACHE_DIR/nsh/bin:$PATH"
           if [ ! -d "$ANDROID_HOME/ndk/27.2.12479018" ] || [ ! -d "$ANDROID_HOME/platforms/android-35" ] || [ ! -d "$ANDROID_HOME/build-tools/35.0.0" ]; then
             mkdir -p "$ANDROID_HOME/cmdline-tools"
             if [ ! -x "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" ]; then
               curl -fsSL -o /tmp/cmdline-tools.zip https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip
+              echo "2d2d50857e4eb553af5a6dc3ad507a17adf43d115264b1afc116f95c92e5e258  /tmp/cmdline-tools.zip" | sha256sum -c -
               rm -rf /tmp/cmdline-tools-extract "$ANDROID_HOME/cmdline-tools/latest"
               unzip -q /tmp/cmdline-tools.zip -d /tmp/cmdline-tools-extract
               mv /tmp/cmdline-tools-extract/cmdline-tools "$ANDROID_HOME/cmdline-tools/latest"

@@ -14,7 +14,11 @@ namespace lighthop {
 
 namespace {
 
-constexpr char kCoreVersion[] = "0.1.0";
+#ifndef LIGHTHOP_CORE_VERSION
+#define LIGHTHOP_CORE_VERSION "0.1.0"
+#endif
+
+constexpr char kCoreVersion[] = LIGHTHOP_CORE_VERSION;
 
 class EngineCallGuard {
 public:

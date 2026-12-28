@@ -8,7 +8,7 @@
 
 ## Docker Compose 部署（推荐）
 
-仓库 [deploy/compose.yml](../../deploy/compose.yml) 与 [deploy/server.json.example](../../deploy/server.json.example) 默认采用 SQLite 单机持久化，内置非 root（`65532:65532`）、只读根文件系统、TLS 证书挂载、`GET /healthz` 健康检查、`unless-stopped` 自动重启与日志轮转压缩（`json-file`、`10m`、`3` 份、`compress=true`）。
+仓库 [deploy/compose.yml](../../deploy/compose.yml) 与 [deploy/server.json.example](../../deploy/server.json.example) 默认采用 SQLite 单机持久化，内置非 root（`65532:65532`）、只读根文件系统、`cap_drop: [ALL]`、TLS 证书挂载、`GET /healthz` 健康检查、`unless-stopped` 自动重启与日志轮转压缩（`json-file`、`10m`、`3` 份、`compress=true`）。
 
 ### 1. 单独部署 Server 或跨机分布式部署
 
@@ -59,7 +59,7 @@ docker run --rm -v "$PWD/server.json:/etc/lighthop/server.json:ro" \
   hewenyulucky/lighthop:latest server --validate-config --config /etc/lighthop/server.json
 
 docker run -d --name lighthop-server --restart unless-stopped \
-  --read-only --security-opt no-new-privileges:true \
+  --read-only --cap-drop ALL --security-opt no-new-privileges:true \
   -p 8443:8443/tcp \
   -v "$PWD/server.json:/etc/lighthop/server.json:ro" \
   -v "$PWD/tls:/etc/lighthop/tls:ro" \
@@ -104,10 +104,10 @@ printf '%s\n' "$NEW_PASSWORD" | ./build/bin/lighthop-server user passwd --config
 
 使用 `--validate-config` 校验 JSON 配置（未知字段会被严格拒绝）。基础 SQLite 配置见 [deploy/server.json.example](../../deploy/server.json.example)。
 
-- **直接终止 TLS**：将 `fullchain.pem` 与 `privkey.pem` 放入 `deploy/tls/`（确保 UID `65532` 可读）或设置 `LIGHTHOP_TLS_DIR`，在 `server.json` 成对配置 `tls_cert_file: "/etc/lighthop/tls/fullchain.pem"` 与 `tls_key_file: "/etc/lighthop/tls/privkey.pem"`，镜像内建健康检查会自动切换为 `https://127.0.0.1:<port>/healthz`。
-- **反向代理终止 TLS**：设置 `LIGHTHOP_SERVER_BIND=127.0.0.1`（或二进制 `listen_addr: "127.0.0.1:8443"`），`public_url` 填外部 `https://` 地址，并在 `auth.trusted_proxies` 中显式列出代理 CIDR。未命中来源拒绝采信 `X-Forwarded-For` / `X-Real-IP`。
+- **直接终止 TLS**：将 `fullchain.pem` 与 `privkey.pem` 放入 `deploy/tls/`（确保 UID `65532` 可读）或设置 `LIGHTHOP_TLS_DIR`，在 `server.json` 成对配置 `tls_cert_file: "/etc/lighthop/tls/fullchain.pem"` 与 `tls_key_file: "/etc/lighthop/tls/privkey.pem"`（运行中按文件 `mtime` 热重载证书），镜像内建健康检查会自动切换为 `https://127.0.0.1:<port>/healthz`。
+- **反向代理终止 TLS 与 fail-closed 校验**：设置 `LIGHTHOP_SERVER_BIND=127.0.0.1`（或二进制 `listen_addr: "127.0.0.1:8443"`），`public_url` 填外部 `https://` 地址，并在 `auth.trusted_proxies` 中显式列出代理 CIDR。非回环 `listen_addr` 配合 `https://` `public_url` 时必须配置 TLS 证书、`auth.trusted_proxies` 或显式 `allow_insecure_http: true`。未命中来源拒绝采信 `X-Forwarded-For` / `X-Real-IP`。
 - **私有中继票据种子**：配置了任意启用的 `private` 中继时必须填写 `ticket_signing_seed_hex`（`openssl rand -hex 32`）。执行 `lighthop-server ticket-pubkey --config /etc/lighthop/server.json` 导出对应 Ed25519 公钥并填入 `lighthop-relay` 的 `ticket_verify_pubkey_hex`。轮换种子或重启 `lighthop-server` 不会中断已建立的端到端加密会话。
-- **即时吊销**：`user disable` 与 `user passwd` 在事务内递增 `auth_version` 并吊销全部活跃会话，`auth_sessions JOIN users` 对旧令牌立即返回 `401`；旧配置中的 `admin` 字段仅作兼容保留并忽略。
+- **即时吊销**：`user disable` 与 `user passwd` 在事务内递增 `auth_version` 并吊销全部活跃会话，`auth_sessions JOIN users` 对旧令牌立即返回 `401`；旧配置中的 `admin` 字段仅作兼容解析并忽略（无 `/run/lighthop` 运行时目录）。
 
 ## 升级、备份与回滚
 

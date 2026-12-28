@@ -60,9 +60,41 @@ if(MSVC OR IOS OR ANDROID OR CMAKE_CROSSCOMPILING)
         target_compile_options(lighthop_sodium PRIVATE /w)
         target_link_libraries(lighthop_sodium PUBLIC advapi32)
     else()
+        set(_sodium_defs
+            NATIVE_LITTLE_ENDIAN=1
+            HAVE_PTHREAD=1
+            HAVE_GETPID=1
+            HAVE_SYS_MMAN_H=1
+            HAVE_MMAP=1
+            HAVE_MPROTECT=1
+            HAVE_MLOCK=1
+            HAVE_MADVISE=1
+            HAVE_POSIX_MEMALIGN=1
+            HAVE_SYSCONF=1
+        )
+        if(APPLE)
+            list(APPEND _sodium_defs
+                HAVE_SYS_RANDOM_H=1
+                HAVE_GETENTROPY=1
+            )
+        elseif(ANDROID)
+            if(DEFINED ANDROID_PLATFORM_LEVEL AND ANDROID_PLATFORM_LEVEL GREATER_EQUAL 28)
+                list(APPEND _sodium_defs
+                    HAVE_SYS_RANDOM_H=1
+                    HAVE_GETRANDOM=1
+                    HAVE_GETENTROPY=1
+                )
+            endif()
+        elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+            list(APPEND _sodium_defs
+                HAVE_SYS_RANDOM_H=1
+                HAVE_GETRANDOM=1
+                HAVE_GETENTROPY=1
+            )
+        endif()
         target_compile_definitions(lighthop_sodium
             PUBLIC SODIUM_STATIC
-            PRIVATE NATIVE_LITTLE_ENDIAN=1 HAVE_PTHREAD=1
+            PRIVATE ${_sodium_defs}
         )
         target_compile_options(lighthop_sodium PRIVATE -w)
     endif()
@@ -83,8 +115,36 @@ else()
     find_program(_lighthop_make_program NAMES gmake make REQUIRED)
 
     set(_sodium_env "CC=${CMAKE_C_COMPILER}")
-    if(APPLE AND CMAKE_OSX_DEPLOYMENT_TARGET)
-        list(APPEND _sodium_env "MACOSX_DEPLOYMENT_TARGET=${CMAKE_OSX_DEPLOYMENT_TARGET}")
+    set(_sodium_configure_args
+        --enable-static
+        --disable-shared
+        --disable-dependency-tracking
+        --with-pic
+        "--prefix=${_sodium_prefix}"
+    )
+    if(APPLE)
+        if(CMAKE_OSX_DEPLOYMENT_TARGET)
+            list(APPEND _sodium_env "MACOSX_DEPLOYMENT_TARGET=${CMAKE_OSX_DEPLOYMENT_TARGET}")
+        endif()
+        if(CMAKE_OSX_ARCHITECTURES)
+            list(LENGTH CMAKE_OSX_ARCHITECTURES _sodium_arch_count)
+            if(_sodium_arch_count GREATER 1)
+                message(FATAL_ERROR "libsodium autotools build supports a single CMAKE_OSX_ARCHITECTURES value, got: ${CMAKE_OSX_ARCHITECTURES}")
+            endif()
+            set(_sodium_arch_flags "-arch ${CMAKE_OSX_ARCHITECTURES}")
+            if(CMAKE_OSX_DEPLOYMENT_TARGET)
+                set(_sodium_arch_flags "${_sodium_arch_flags} -mmacosx-version-min=${CMAKE_OSX_DEPLOYMENT_TARGET}")
+            endif()
+            list(APPEND _sodium_env
+                "CFLAGS=-O2 ${_sodium_arch_flags}"
+                "LDFLAGS=${_sodium_arch_flags}"
+            )
+            if(CMAKE_OSX_ARCHITECTURES STREQUAL "x86_64" AND NOT CMAKE_HOST_SYSTEM_PROCESSOR STREQUAL "x86_64")
+                list(APPEND _sodium_configure_args "--host=x86_64-apple-darwin")
+            elseif(CMAKE_OSX_ARCHITECTURES STREQUAL "arm64" AND NOT CMAKE_HOST_SYSTEM_PROCESSOR MATCHES "^(arm64|aarch64)$")
+                list(APPEND _sodium_configure_args "--host=aarch64-apple-darwin")
+            endif()
+        endif()
     endif()
 
     add_custom_command(
@@ -92,11 +152,7 @@ else()
         COMMAND "${CMAKE_COMMAND}" -E env
             ${_sodium_env}
             "${libsodium_SOURCE_DIR}/configure"
-            --enable-static
-            --disable-shared
-            --disable-dependency-tracking
-            --with-pic
-            "--prefix=${_sodium_prefix}"
+            ${_sodium_configure_args}
         COMMAND "${CMAKE_COMMAND}" -E env
             ${_sodium_env}
             "${_lighthop_make_program}" "-j${_sodium_jobs}"

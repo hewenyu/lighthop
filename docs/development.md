@@ -12,20 +12,19 @@
 | Linux 桌面 | Bash 5.1+、OpenSSL、X11、XTest、Xfixes、OpenH264、libyuv 开发包与 GTK 4、WebKitGTK 6.0 运行库，见[构建指南](cookbook/linux-android.md) |
 | Android 主控 | JDK 17+、Android SDK 平台 35、Build Tools 35+、NDK r27c、`zip` 和 `unzip` |
 
-NSH 安装命令：
+NSH 安装（优先使用仓库内 SHA-256 固定校验的 `scripts/install-nsh.sh` / `scripts/install-nsh.ps1`）：
 
 ```sh
 # macOS / Linux
-curl -fsSL https://nsh.dev/install.sh | NSH_VERSION=v0.6.1 sh
+bash scripts/install-nsh.sh
 ```
 
 ```powershell
 # Windows PowerShell
-$env:NSH_VERSION = "v0.6.1"
-irm https://nsh.dev/install.ps1 | iex
+pwsh -NoProfile -File scripts/install-nsh.ps1
 ```
 
-安装后 `nsh` 位于 `$HOME/.local/bin`（Unix）或 `%LOCALAPPDATA%\nsh\bin`（Windows）。
+默认安装至 `$HOME/.local/nsh`（Unix）或 `$HOME\.local\nsh`（Windows），可通过首参或 `NSH_INSTALL_DIR` 覆盖。`scripts/launch-linux.sh` 未设置运行时目录时回退至 `${HOME}/.cache/lighthop/runtime`。
 
 ## 治理脚本
 
@@ -43,9 +42,9 @@ node --test scripts/governance/verify-boundaries.test.mjs
 - `verify-doc-budgets.mjs`：按 [doc-budgets.manifest.json](../scripts/governance/doc-budgets.manifest.json) 校验常驻文档字数上限；`--list` 打印用量与占比，`--base origin/main` 阻止无理由抬高上限。
 - `verify-agent-notes.mjs`：校验 `.agents/notes/` 的路径、标题与格式；`--base origin/main` 冻结 `archived/` 与 `rejected/` 笔记，`--warn-words 900` 检查超长笔记。
 - `verify-md-links.mjs`：校验仓内 Markdown 相对链接与锚点。
-- `verify-governance-tree.mjs`：校验治理目录约束、只追加迁移目录（`internal/server/store/migrations`）与变更面一致性。
+- `verify-governance-tree.mjs`：校验治理目录约束、只追加迁移目录（`internal/server/store/migrations`）与变更面一致性（支持 `--check-change-face` 及 `DEP_FILES` 笔记耦合 `core/CMakeLists.txt`、`core/cmake/dependencies.cmake`）。
 - `verify-diff-hygiene.mjs`：基于比较基线检查改动文件的注释与卫生问题。
-- `verify-boundaries.mjs`：校验单一根 `go.mod`（Server / Relay / Wire 依赖隔离及 Relay 禁止依赖 `database/sql` / SQL 驱动 / `argon2`）、零业务 Rust（含全仓 `nsh.json`）、自有许可证（`LicenseRef-MITNC-1.0`）及第三方依赖白名单 [dependency-licenses.json](../scripts/governance/dependency-licenses.json)（覆盖 `go.mod`、`FetchContent` 与 `find_package(OpenSSL)`，拒绝非 `package-lock.json` 锁文件及越界符号链接）。回归测试位于 `scripts/governance/verify-boundaries.test.mjs`，取舍见[门禁与多平台 CI 决策笔记](../.agents/notes/implemented/process/2026-12-23-mechanical-boundary-license-gates-and-multi-os-ci.md)。
+- `verify-boundaries.mjs`：校验单一根 `go.mod`（Server / Relay / Wire 依赖隔离及 Relay 禁止依赖 `database/sql` / SQL 驱动 / `argon2`）、零业务 Rust（含全仓 `nsh.json`）、自有许可证（`LicenseRef-MITNC-1.0`）及第三方依赖白名单 [dependency-licenses.json](../scripts/governance/dependency-licenses.json)（覆盖 `go.mod`、npm 依赖台账、`FetchContent` 与 `find_package(OpenSSL)` / `find_library` / `pkg_check_modules`，拒绝非 `package-lock.json` 锁文件及越界符号链接）。回归测试位于 `scripts/governance/verify-boundaries.test.mjs`，取舍见[门禁与多平台 CI 决策笔记](../.agents/notes/implemented/process/2026-12-23-mechanical-boundary-license-gates-and-multi-os-ci.md)。
 
 上述治理脚本均支持 `--root <dir>`（或清单路径）与 `--help`，退出码 `0` 通过、`1` 违规、`2` 用法或环境错误。
 
@@ -73,7 +72,7 @@ cmake --build build/core --config Release
 ctest --test-dir build/core -C Release --output-on-failure --no-tests=error --timeout 120
 ```
 
-Windows 多配置生成器下 `--config Release` 与 `-C Release` 选择 Release 配置。CMake 经 `core/cmake/dependencies.cmake` 通过 `FetchContent` 拉取并校验 `libsodium-1.0.23` 与 `opus-1.6.1` 静态依赖；`wire_test` 经 CTest 参数读取 `protocol/wire-v1-vectors.json`。
+Windows 多配置生成器下 `--config Release` 与 `-C Release` 选择 Release 配置；可通过 `LIGHTHOP_CORE_VERSION` 注入核心版本号（默认 `"0.1.0"`），调试并发或内存问题时可在 Linux/macOS 以 `-DCMAKE_BUILD_TYPE=Debug` 叠加 `-fsanitize=address,undefined` 或 `-fsanitize=thread`（`ASan+UBSan` / `TSan`）运行 CTest。CMake 经 `core/cmake/dependencies.cmake` 通过 `FetchContent` 拉取并校验 `libsodium-1.0.23` 与 `opus-1.6.1` 静态依赖（`OPUS_DISABLE_INTRINSICS` 仅在 `if(IOS OR ANDROID)` 启用）；`wire_test` 经 CTest 参数读取 `protocol/wire-v1-vectors.json`。NSH 安装与嵌入归档、Android cmdline-tools、Windows PostgreSQL 的下载校验统一通过固定 SHA-256 的安装脚本（如 `scripts/install-nsh.sh` / `scripts/install-nsh.ps1`）执行。
 
 ## 纯 TSX NSH 界面与桌面 IPC 端到端验证
 
@@ -141,7 +140,7 @@ node scripts/verify-mobile-isolation.mjs \
   --lib build/mobile-android/cmake-arm64-v8a/liblighthop_jni.so
 ```
 
-详见 [mobile/README.md](../mobile/README.md)。
+`verify-mobile-isolation.mjs` 使用 `nm --defined-only` 校验导出符号并拒绝 `RECORD_AUDIO`/`NSMicrophoneUsageDescription` 等采集权限与符号；详见 [mobile/README.md](../mobile/README.md)。
 
 ## 容器镜像构建与校验
 

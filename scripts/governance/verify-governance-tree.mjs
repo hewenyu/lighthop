@@ -709,11 +709,53 @@ function parseDirectDeps(filePath, text) {
         if (kv && normalizePkgName(kv[1]) !== 'python') deps.add(normalizePkgName(kv[1]))
       }
     }
+  } else if (base === 'CMakeLists.txt' || filePath.endsWith('.cmake')) {
+    const stripped = text
+      .replace(/#\[(=*)\[[\s\S]*?\]\1\]/gu, ' ')
+      .replace(/#.*$/gmu, '')
+    for (const m of stripped.matchAll(/\b(?:FetchContent_Declare|ExternalProject_Add)\s*\(\s*["']?([^\s"')]+)/giu)) {
+      deps.add(m[1])
+    }
+    for (const m of stripped.matchAll(/\bfind_package\s*\(\s*["']?([^\s"')]+)/giu)) {
+      deps.add(m[1])
+    }
+    const findLibKeywords = new Set([
+      'HINTS', 'PATHS', 'PATH_SUFFIXES', 'DOC', 'NO_CACHE', 'REQUIRED', 'NO_DEFAULT_PATH',
+      'NO_PACKAGE_ROOT_PATH', 'NO_CMAKE_PATH', 'NO_CMAKE_ENVIRONMENT_PATH',
+      'NO_SYSTEM_ENVIRONMENT_PATH', 'NO_CMAKE_PACKAGE_REGISTRY', 'NO_CMAKE_BUILDS_PATH',
+      'CMAKE_FIND_ROOT_PATH_BOTH', 'ONLY_CMAKE_FIND_ROOT_PATH', 'NO_CMAKE_FIND_ROOT_PATH',
+      'NAMES_PER_DIR', 'REGISTRY_VIEW',
+    ])
+    for (const m of stripped.matchAll(/\bfind_library\s*\(([\s\S]*?)\)/giu)) {
+      const args = [...m[1].matchAll(/"([^"]*)"|'([^']*)'|([^\s]+)/gu)].map(tok => tok[1] ?? tok[2] ?? tok[3])
+      const namesIdx = args.findIndex((tok, i) => i >= 1 && tok.toUpperCase() === 'NAMES')
+      if (namesIdx !== -1) {
+        for (let i = namesIdx + 1; i < args.length; i++) {
+          if (findLibKeywords.has(args[i].toUpperCase())) break
+          deps.add(args[i])
+        }
+      } else if (args.length >= 2 && !findLibKeywords.has(args[1].toUpperCase())) {
+        deps.add(args[1])
+      }
+    }
+    const pkgOpts = new Set([
+      'REQUIRED', 'QUIET', 'NO_CMAKE_PATH', 'NO_CMAKE_ENVIRONMENT_PATH', 'IMPORTED_TARGET', 'GLOBAL',
+    ])
+    for (const m of stripped.matchAll(/\bpkg_check_modules\s*\(([\s\S]*?)\)/giu)) {
+      const args = [...m[1].matchAll(/"([^"]*)"|'([^']*)'|([^\s]+)/gu)].map(tok => tok[1] ?? tok[2] ?? tok[3])
+      let i = 1
+      while (i < args.length && pkgOpts.has(args[i].toUpperCase())) i++
+      for (; i < args.length; i++) {
+        const mod = args[i].replace(/[<>=!].*$/u, '').trim()
+        if (mod) deps.add(mod)
+      }
+    }
   }
   return deps
 }
 
 const DEP_MANIFEST = /(?:^|\/)(?:package\.json|Cargo\.toml|go\.mod|pyproject\.toml)$/u
+const DEP_FILES = new Set(['core/CMakeLists.txt', 'core/cmake/dependencies.cmake'])
 
 function collectChangedPaths(root, mergeBase) {
   const fields = git(root, ['diff', '--name-status', '-M', '--no-ext-diff', '--relative', '-z', mergeBase, '--']).split('\0')
@@ -738,7 +780,7 @@ function collectChangedPaths(root, mergeBase) {
 }
 
 function checkDepNoteCoupling(root, mergeBase, changed, baseRef, errors) {
-  const manifests = changed.filter(path => DEP_MANIFEST.test(path))
+  const manifests = changed.filter(path => DEP_MANIFEST.test(path) || DEP_FILES.has(path))
   if (manifests.length === 0) return
   const addedDeps = []
   for (const manifest of manifests) {

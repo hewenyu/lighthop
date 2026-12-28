@@ -26,6 +26,7 @@ else()
 endif()
 option(LIGHTHOP_CONTROLLER_ONLY "Build controller-only client without host capture/injection/unattended modules" ${_lh_default_controller_only})
 option(LIGHTHOP_ENABLE_X11 "Build the Linux X11 desktop with OpenH264" OFF)
+set(LIGHTHOP_CORE_VERSION "" CACHE STRING "Override reported core version (defaults to 0.1.0 when empty)")
 
 add_library(lighthop_core STATIC
     src/audio_codec.cpp
@@ -51,6 +52,12 @@ add_library(lighthop_core STATIC
 target_include_directories(lighthop_core PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include
 )
+if(NOT "${LIGHTHOP_CORE_VERSION}" STREQUAL "")
+    if(NOT LIGHTHOP_CORE_VERSION MATCHES "^[0-9]+\\.[0-9]+\\.[0-9]+(-[0-9A-Za-z-]+(\\.[0-9A-Za-z-]+)*)?$")
+        message(FATAL_ERROR "Invalid LIGHTHOP_CORE_VERSION: ${LIGHTHOP_CORE_VERSION}")
+    endif()
+    target_compile_definitions(lighthop_core PRIVATE LIGHTHOP_CORE_VERSION="${LIGHTHOP_CORE_VERSION}")
+endif()
 if(LIGHTHOP_CONTROLLER_ONLY)
     target_compile_definitions(lighthop_core PUBLIC LH_CONTROLLER_ONLY=1)
 endif()

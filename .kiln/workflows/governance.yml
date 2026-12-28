@@ -40,14 +40,14 @@ jobs:
           node scripts/governance/verify-md-links.mjs
           node scripts/governance/verify-governance-tree.mjs --append-only internal/server/store/migrations
           node scripts/governance/verify-boundaries.mjs
-          node --test scripts/governance/verify-boundaries.test.mjs
+          node --test scripts/governance/verify-boundaries.test.mjs scripts/governance/verify-governance-tree.test.mjs
       - name: Run governance gates (pull request)
         if: github.event_name == 'pull_request'
         run: |
           node scripts/governance/verify-doc-budgets.mjs --base "origin/${{ github.base_ref }}"
           node scripts/governance/verify-agent-notes.mjs --warn-words 900 --base "origin/${{ github.base_ref }}"
           node scripts/governance/verify-md-links.mjs
-          node scripts/governance/verify-governance-tree.mjs --append-only internal/server/store/migrations --base "origin/${{ github.base_ref }}"
+          node scripts/governance/verify-governance-tree.mjs --append-only internal/server/store/migrations --base "origin/${{ github.base_ref }}" --check-change-face
           node scripts/governance/verify-diff-hygiene.mjs --base "origin/${{ github.base_ref }}"
           node scripts/governance/verify-boundaries.mjs
-          node --test scripts/governance/verify-boundaries.test.mjs
+          node --test scripts/governance/verify-boundaries.test.mjs scripts/governance/verify-governance-tree.test.mjs

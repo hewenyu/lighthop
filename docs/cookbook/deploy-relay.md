@@ -21,7 +21,7 @@
 
 ## Docker Compose 部署（推荐）
 
-仓库 [deploy/compose.yml](../../deploy/compose.yml) 与 [deploy/relay.json.example](../../deploy/relay.json.example) 默认以非 root（`65532:65532`）、只读根文件系统、TLS 证书挂载、`GET /healthz` 健康检查、`unless-stopped` 自动重启及日志轮转压缩（`json-file`、`10m`、`3` 份、`compress=true`）运行中继容器。
+仓库 [deploy/compose.yml](../../deploy/compose.yml) 与 [deploy/relay.json.example](../../deploy/relay.json.example) 默认以非 root（`65532:65532`）、只读根文件系统、`cap_drop: [ALL]`、`LIGHTHOP_RELAY_BIND=0.0.0.0`、TLS 证书挂载、`GET /healthz` 健康检查、`unless-stopped` 自动重启及日志轮转压缩（`json-file`、`10m`、`3` 份、`compress=true`）运行中继容器。
 
 ### 1. 单独部署 Relay 或分布式中继节点
 
@@ -45,7 +45,7 @@ docker run --rm -v "$PWD/relay.json:/etc/lighthop/relay.json:ro" \
   hewenyulucky/lighthop:latest relay --validate-config --config /etc/lighthop/relay.json
 
 docker run -d --name lighthop-relay --restart unless-stopped \
-  --read-only --security-opt no-new-privileges:true \
+  --read-only --cap-drop ALL --security-opt no-new-privileges:true \
   -p 9443:9443/tcp -p 9444:9444/udp \
   -v "$PWD/relay.json:/etc/lighthop/relay.json:ro" \
   -v "$PWD/tls:/etc/lighthop/tls:ro" \
@@ -69,7 +69,7 @@ CGO_ENABLED=0 go build -o build/bin/lighthop-relay ./cmd/lighthop-relay
 
 ### 公共中继（零放大 `BIND_COOKIE`）
 
-完整示例见 [deploy/relay.json.example](../../deploy/relay.json.example)。启用直接 TLS 时将证书放入 `deploy/tls/`（UID `65532` 可读）并补充 `tls_cert_file: "/etc/lighthop/tls/fullchain.pem"` 与 `tls_key_file: "/etc/lighthop/tls/privkey.pem"`，内建健康检查会自动以 HTTPS 探测 `127.0.0.1:<port>/healthz`。公共模式拒绝小于 `128` 字节的 UDP `BindInit`（静默丢弃不回包），以 `86` 字节 HMAC `BindCookie` 验证源地址可达性后再分配双槽位（放大系数 `< 1`）。
+完整示例见 [deploy/relay.json.example](../../deploy/relay.json.example)。启用直接 TLS 时将证书放入 `deploy/tls/`（UID `65532` 可读）并补充 `tls_cert_file: "/etc/lighthop/tls/fullchain.pem"` 与 `tls_key_file: "/etc/lighthop/tls/privkey.pem"`（运行中按文件 `mtime` 热重载证书），内建健康检查会自动以 HTTPS 探测 `127.0.0.1:<port>/healthz`；非回环 `https` 公网配置须满足 fail-closed 校验。公共模式拒绝小于 `128` 字节的 UDP `BindInit`（静默丢弃不回包），以 `86` 字节 HMAC `BindCookie` 验证源地址可达性后再分配双槽位（放大系数 `< 1`）。
 
 ### 私有中继（离线 `Ed25519` 验票）
 

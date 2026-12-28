@@ -14,10 +14,12 @@ min_macos="14.0"
 
 raw_version="${APP_VERSION:-${RELEASE_TAG:-0.1.0}}"
 app_version="${raw_version#v}"
-if [[ ! "$app_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+semver_re='^([0-9]+\.[0-9]+\.[0-9]+)(-([0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*))?$'
+if [[ ! "$app_version" =~ $semver_re ]]; then
   echo "Invalid macOS APP_VERSION: $app_version" >&2
   exit 1
 fi
+bundle_version="${BASH_REMATCH[1]}"
 
 if [[ "$sign_mode" != "adhoc" && "$sign_mode" != "developer-id" ]]; then
   echo "Invalid MACOS_SIGN_MODE: $sign_mode (expected adhoc or developer-id)" >&2
@@ -46,6 +48,7 @@ cmake_args=(
   -B build/core
   -DCMAKE_BUILD_TYPE=Release
   -DLIGHTHOP_CONTROLLER_ONLY=OFF
+  -DLIGHTHOP_CORE_VERSION="$app_version"
   -DCMAKE_OSX_DEPLOYMENT_TARGET="$min_macos"
 )
 if [[ ! -f build/core/CMakeCache.txt ]]; then
@@ -79,11 +82,18 @@ if [[ ! -s "$app/Contents/Resources/AppIcon.icns" ]]; then
 fi
 
 plist="$app/Contents/Info.plist"
+escape_plist_value() {
+  local s="$1"
+  s="${s//\\/\\\\}"
+  s="${s//\"/\\\"}"
+  printf '%s' "$s"
+}
 set_plist_string() {
   local key="$1"
-  local value="$2"
-  /usr/libexec/PlistBuddy -c "Set :$key $value" "$plist" 2>/dev/null \
-    || /usr/libexec/PlistBuddy -c "Add :$key string $value" "$plist"
+  local value
+  value="$(escape_plist_value "$2")"
+  /usr/libexec/PlistBuddy -c "Set :$key \"$value\"" "$plist" 2>/dev/null \
+    || /usr/libexec/PlistBuddy -c "Add :$key string \"$value\"" "$plist"
 }
 set_plist_bool() {
   local key="$1"
@@ -100,13 +110,12 @@ set_plist_string CFBundlePackageType "APPL"
 set_plist_string CFBundleInfoDictionaryVersion "6.0"
 set_plist_string CFBundleIconFile "AppIcon"
 set_plist_string CFBundleShortVersionString "$app_version"
-set_plist_string CFBundleVersion "$app_version"
+set_plist_string CFBundleVersion "$bundle_version"
 set_plist_string LSMinimumSystemVersion "$min_macos"
 set_plist_string LSApplicationCategoryType "public.app-category.utilities"
 set_plist_bool NSHighResolutionCapable "true"
 set_plist_string NSPrincipalClass "NSApplication"
 set_plist_string NSScreenCaptureUsageDescription "Lighthop 需要屏幕录制权限，以便在您开启远程共享时采集桌面画面并端到端加密传输给您的主控设备。"
-set_plist_string NSAudioCaptureUsageDescription "Lighthop 需要系统音频采集权限，以便在远程桌面会话中同步传输桌面音频。"
 set_plist_string NSAccessibilityUsageDescription "Lighthop 需要辅助功能权限，以便在您允许远程控制时响应主控设备的键盘与鼠标操作。"
 plutil -lint "$plist"
 
@@ -120,6 +129,7 @@ bundle = os.path.abspath(sys.argv[1])
 max_minos = tuple(int(p) for p in sys.argv[2].split("."))
 magics = {b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe", b"\xca\xfe\xba\xbe"}
 frameworks_dir = os.path.join(bundle, "Contents", "Frameworks")
+allowed_bundled_dylibs: set[str] = set()
 
 
 def is_macho(path: str) -> bool:
@@ -217,6 +227,8 @@ while queue:
                 raise RuntimeError(f"Missing bundled framework dylib {dep} referenced by {target}")
             continue
         src = resolve_dep(dep, rpaths, target)
+        if os.path.basename(src) not in allowed_bundled_dylibs:
+            raise RuntimeError(f"Unapproved non-system dylib {dep} ({src}) referenced by {target}")
         os.makedirs(frameworks_dir, exist_ok=True)
         dst = os.path.join(frameworks_dir, os.path.basename(src))
         if not os.path.exists(dst):

@@ -7,9 +7,15 @@ const FORBIDDEN_DEFINED_SYMBOLS = [
   'create_platform_screen_capturer',
   'create_platform_input_injector',
   'MacScreenAudioCapture',
+  'MacScreenCapturer',
   'MacInputInjector',
   'WinScreenAudioCapture',
+  'WinScreenCapturer',
   'WinInputInjector',
+  'X11ScreenCapturer',
+  'X11InputInjector',
+  'XTestFake',
+  'XShmGetImage',
   'SyntheticScreenCapturer',
   'NullInputInjector',
 ]
@@ -20,6 +26,10 @@ const FORBIDDEN_MOBILE_SOURCE_TOKENS = [
   'BIND_ACCESSIBILITY_SERVICE',
   'AccessibilityService',
   'RPBroadcastSampleHandler',
+  'RECORD_AUDIO',
+  'FOREGROUND_SERVICE_MICROPHONE',
+  'AudioPlaybackCaptureConfiguration',
+  'NSMicrophoneUsageDescription',
 ]
 
 function parseArgs(argv) {
@@ -79,9 +89,9 @@ function findForbiddenDefinedSymbols(nmTool, artifactPath) {
     throw new Error(`Artifact not found: ${abs}`)
   }
   const flagSets = [
-    ['-g', '--defined-only', abs],
-    ['-g', '-U', abs],
-    ['-g', abs],
+    ['--defined-only', abs],
+    ['-U', abs],
+    [abs],
   ]
   let lastErr = ''
   for (const args of flagSets) {
@@ -130,6 +140,7 @@ function scanMobileSources(root) {
   const violations = []
   const mobileDir = join(root, 'mobile')
   for (const file of walkMobileFiles(mobileDir)) {
+    if (file.toLowerCase().endsWith('.md')) continue
     const st = statSync(file)
     if (st.size > 2 * 1024 * 1024) continue
     const text = readFileSync(file, 'utf8')

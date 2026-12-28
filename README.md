@@ -27,16 +27,16 @@ Android 在直连、UDP 中继和 WebSocket 中继下都可以用触控板移动
 
 - **P2P 优先 + 盲中继兜底**：打洞直连优先；中继节点（`Relay`）与控制服务端（`Server`）独立部署，公共与私有中继仅盲转发端到端加密密文。
 - **私有化控制面**：自托管 `Server` 管理个人账号与在线设备列表，支持免设备码直连。
-- **跨平台角色**：Linux（X11）、Windows 与 macOS 支持交互式桌面主控端与被控端；iOS / Android 仅支持主控端（触控板指针模式与触屏直点模式切换）。
-- **办公与娱乐兼顾**：面向清晰文字显示、高帧率低延迟画面与纯文本剪贴板同步，并在 `core/` 内保留 `libopus` 48kHz 低延迟音频编解码基础以供后续音频管线接入。
+- **跨平台角色**：Linux（X11）、Windows 与 macOS 支持交互式桌面主控端与被控端（含纯文本剪贴板双向同步）；iOS / Android 仅支持主控端（触控板指针模式与触屏直点模式切换）。
+- **办公与娱乐兼顾**：面向清晰文字显示、高帧率低延迟画面与纯文本剪贴板同步，并在 `core/` 内保留 `libopus` 48kHz `OPUS_APPLICATION_AUDIO` + Float32 + PLC 编解码基础以供后续音频管线接入。
 
 ## 仓库模块
 
 - **外层盲路由线协议（`protocol/`、`internal/wire`）**：固定 32 字节大端 `WireHeaderV1`、1200 字节整帧上限、同端口 STUN 分流及 Go / C++ 共享测试向量（[protocol/README.md](protocol/README.md)）。
-- **C++20 客户端核心（`core/`）**：静态库 `lighthop_core` 与守护进程 `lighthop_ipc_daemon`，覆盖 E2EE 握手/TOFU/重协商、4096-bit 防重放、P2P 打洞与盲中继热迁移、多路复用、反卡键账本、纯文本剪贴板同步、音画同步双档位、Linux、macOS 与 Windows 原生平台适配器与 `LIGHTHOP_CONTROLLER_ONLY` 裁剪（[core/README.md](core/README.md)）。
-- **控制服务端 & 独立中继节点（`cmd/lighthop-server`、`cmd/lighthop-relay`）**：两个双向依赖隔离的 Go 独立入口；`lighthop-server` 提供 SQLite/PostgreSQL 双库持久化、Argon2id 鉴权、设备持钥注册、CAS 在线状态机、信令与无状态签票（[internal/server/README.md](internal/server/README.md)）；`lighthop-relay` 提供公共零放大与私有离线验票双模式盲转发与 WSS 兜底（[internal/relay/README.md](internal/relay/README.md)）。
-- **纯 TSX NSH 控制面与移动端薄宿主（`app/`、`mobile/`）**：基于 [NSH (Native Shell)](https://github.com/longbridge/nsh) 的纯 TSX 界面，支持自适应深浅色主题、桌面会话状态、移动端触控和虚拟键盘组合键。iOS 和 Android 使用主控专用薄宿主，零业务 Rust（[app/README.md](app/README.md)、[mobile/README.md](mobile/README.md)）。
-- **工程治理与端到端门禁（`scripts/`）**：文档预算、决策笔记、相对链接、模块隔离/零 Rust/许可证台账门禁，以及桌面 IPC、独立 X11 会话间的画面与输入回归、全链路故障安全 E2E 与移动端符号隔离审计。
+- **C++20 客户端核心（`core/`）**：静态库 `lighthop_core` 与守护进程 `lighthop_ipc_daemon`，覆盖 `"LHS2"` 密钥封装、`lh-hs1-v2`/`lh-hs2-v2` E2EE 握手/TOFU/重协商、4096-bit 防重放、P2P 打洞与签名 `BindProof` 盲中继热迁移、多路复用、反卡键账本、纯文本剪贴板同步、音画同步双档位、非阻塞 TLS HTTP/WS、Linux/macOS/Windows 原生平台适配器与 `LIGHTHOP_CONTROLLER_ONLY` 裁剪（[core/README.md](core/README.md)）。
+- **控制服务端 & 独立中继节点（`cmd/lighthop-server`、`cmd/lighthop-relay`）**：两个双向依赖隔离的 Go 独立入口；`lighthop-server` 提供 SQLite 读写分离 / PostgreSQL 双库持久化、Argon2id 鉴权、设备持钥注册、CAS 在线状态机、fail-closed TLS 热重载、信令与无状态签票（[internal/server/README.md](internal/server/README.md)）；`lighthop-relay` 提供公共零放大与私有离线验票双模式、Ed25519 槽位证明钉扎与 WSS 兜底（[internal/relay/README.md](internal/relay/README.md)）。
+- **纯 TSX NSH 控制面与移动端薄宿主（`app/`、`mobile/`）**：基于 [NSH (Native Shell)](https://github.com/longbridge/nsh) 的纯 TSX 界面（含 `sessionSync.ts` 单调序列与域 epoch 守卫），支持自适应深浅色主题、桌面会话状态、移动端触控和虚拟键盘组合键。iOS 和 Android 使用主控专用薄宿主，零业务 Rust（[app/README.md](app/README.md)、[mobile/README.md](mobile/README.md)）。
+- **工程治理与端到端门禁（`scripts/`）**：文档预算、决策笔记、相对链接、变更面、模块隔离/零 Rust/依赖与许可证台账门禁，以及桌面 IPC、独立 X11 会话回归、全链路故障安全 E2E 与移动端 `--defined-only` 符号及采集权限隔离审计。
 
 ## 开发与部署
 

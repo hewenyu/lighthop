@@ -422,7 +422,6 @@ async function main() {
       listen_addr: `127.0.0.1:${serverPort}`,
       database: { driver: 'sqlite', path: join(tempDir, 'server.db') },
       auth: { allow_registration: true },
-      admin: { runtime_dir: join(tempDir, 'admin-run') },
       relays: [{
         id: 'r1',
         name: 'Relay 1',
