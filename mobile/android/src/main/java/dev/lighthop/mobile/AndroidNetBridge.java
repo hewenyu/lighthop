@@ -6,6 +6,7 @@ import java.io.ByteArrayOutputStream;
 import java.io.EOFException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.lang.reflect.Method;
 import java.net.HttpURLConnection;
 import java.net.InetSocketAddress;
 import java.net.Socket;
@@ -18,14 +19,17 @@ import java.security.MessageDigest;
 import java.security.SecureRandom;
 import java.security.cert.Certificate;
 import java.security.cert.CertificateFactory;
+import java.util.ArrayDeque;
 import java.util.Base64;
 import java.util.Collection;
-import java.util.concurrent.ArrayBlockingQueue;
+import java.util.Locale;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Predicate;
 import javax.net.ssl.HttpsURLConnection;
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLParameters;
@@ -42,12 +46,107 @@ public final class AndroidNetBridge {
     private static final String WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
     private static final int MAX_WS_PAYLOAD = 256 * 1024;
     private static final int MAX_WS_MESSAGE = 512 * 1024;
+    private static final int MAX_WRITER_THREADS = 16;
+    private static final int MAX_WRITE_QUEUE_PER_CONN = 64;
 
     private static final SecureRandom RNG = new SecureRandom();
     private static final AtomicLong NEXT_ID = new AtomicLong(1L);
     private static final ConcurrentHashMap<Long, WsConn> WS_CONNS = new ConcurrentHashMap<>();
+    private static final ThreadPoolExecutor SHARED_WRITERS = createWriterPool();
 
     private AndroidNetBridge() {}
+
+    private static ThreadPoolExecutor createWriterPool() {
+        ThreadPoolExecutor pool = new ThreadPoolExecutor(
+            MAX_WRITER_THREADS, MAX_WRITER_THREADS, 30L, TimeUnit.SECONDS,
+            new LinkedBlockingQueue<>(MAX_WRITER_THREADS * 4),
+            task -> {
+                Thread t = new Thread(task, "lighthop-ws-writer");
+                t.setDaemon(true);
+                return t;
+            });
+        pool.allowCoreThreadTimeOut(true);
+        return pool;
+    }
+
+    static String stripIpv6Brackets(String host) {
+        if (host == null) return "";
+        if (host.length() >= 2 && host.charAt(0) == '[' && host.charAt(host.length() - 1) == ']') {
+            return host.substring(1, host.length() - 1);
+        }
+        return host;
+    }
+
+    static boolean isLoopbackHost(String host) {
+        String h = stripIpv6Brackets(host).toLowerCase(Locale.ROOT);
+        return "127.0.0.1".equals(h) || "::1".equals(h) || "0:0:0:0:0:0:0:1".equals(h) || "localhost".equals(h);
+    }
+
+    static boolean isCleartextPermitted(String host, Predicate<String> policy) {
+        String stripped = stripIpv6Brackets(host);
+        if (stripped.isEmpty()) return false;
+        if (isLoopbackHost(stripped)) return true;
+        return policy != null && policy.test(stripped);
+    }
+
+    private static boolean platformCleartextPermitted(String host) {
+        try {
+            Class<?> cls = Class.forName("android.security.NetworkSecurityPolicy");
+            Object instance = cls.getMethod("getInstance").invoke(null);
+            Method check = cls.getMethod("isCleartextTrafficPermitted", String.class);
+            Object res = check.invoke(instance, host);
+            return Boolean.TRUE.equals(res);
+        } catch (ReflectiveOperationException unavailable) {
+            return false;
+        }
+    }
+
+    private static boolean hasHeaderToken(String headerValue, String expectedLower) {
+        if (headerValue == null) return false;
+        for (String part : headerValue.split(",")) {
+            if (part.trim().toLowerCase(Locale.ROOT).equals(expectedLower)) return true;
+        }
+        return false;
+    }
+
+    static int parseWsHandshakeResponse(String head, String acceptExpected) {
+        if (head == null || !head.endsWith("\r\n\r\n")) return LH_ERR_IO;
+        int firstEnd = head.indexOf("\r\n");
+        if (firstEnd < 0) return LH_ERR_IO;
+        String statusLine = head.substring(0, firstEnd);
+        if (!statusLine.startsWith("HTTP/1.1 ") || statusLine.length() < 12) return LH_ERR_IO;
+        char d0 = statusLine.charAt(9);
+        char d1 = statusLine.charAt(10);
+        char d2 = statusLine.charAt(11);
+        if (d0 < '0' || d0 > '9' || d1 < '0' || d1 > '9' || d2 < '0' || d2 > '9') return LH_ERR_IO;
+        if (statusLine.length() > 12 && statusLine.charAt(12) != ' ') return LH_ERR_IO;
+        int code = (d0 - '0') * 100 + (d1 - '0') * 10 + (d2 - '0');
+        if (code == 401 || code == 403) return LH_ERR_AUTH_FAILED;
+        if (code != 101) return LH_ERR_IO;
+
+        boolean hasUpgrade = false;
+        boolean hasConnection = false;
+        String accept = null;
+        if (firstEnd + 2 >= head.length() - 4) return LH_ERR_IO;
+        String[] lines = head.substring(firstEnd + 2, head.length() - 4).split("\r\n");
+        for (String line : lines) {
+            int colon = line.indexOf(':');
+            if (colon <= 0) continue;
+            String name = line.substring(0, colon).trim().toLowerCase(Locale.ROOT);
+            String val = line.substring(colon + 1).trim();
+            if ("upgrade".equals(name)) {
+                hasUpgrade = hasUpgrade || hasHeaderToken(val, "websocket");
+            } else if ("connection".equals(name)) {
+                hasConnection = hasConnection || hasHeaderToken(val, "upgrade");
+            } else if ("sec-websocket-accept".equals(name)) {
+                accept = val;
+            }
+        }
+        if (!hasUpgrade || !hasConnection || accept == null || !accept.equals(acceptExpected)) {
+            return LH_ERR_IO;
+        }
+        return LH_OK;
+    }
 
     private static boolean hasCtl(String s) {
         if (s == null) return false;
@@ -70,15 +169,27 @@ public final class AndroidNetBridge {
         return true;
     }
 
+    private static final class WriteTask {
+        final int opcode;
+        final byte[] payload;
+
+        WriteTask(int opcode, byte[] payload) {
+            this.opcode = opcode;
+            this.payload = payload;
+        }
+    }
+
     private static final class WsConn {
         final long id = NEXT_ID.getAndIncrement();
         final Socket socket;
         final BufferedInputStream in;
         final OutputStream out;
         final Object readLock = new Object();
-        final ThreadPoolExecutor writer = new ThreadPoolExecutor(
-            1, 1, 0L, TimeUnit.MILLISECONDS, new ArrayBlockingQueue<>(64),
-            task -> new Thread(task, "lighthop-ws-writer"));
+        final Object writeLock = new Object();
+        final ArrayDeque<WriteTask> writeQueue = new ArrayDeque<>();
+        boolean drainScheduled;
+        boolean acceptingWrites = true;
+        boolean closeSent;
         int fragOpcode;
         ByteArrayOutputStream fragBuf;
         volatile boolean open = true;
@@ -93,29 +204,96 @@ public final class AndroidNetBridge {
             if (!open) return LH_ERR_IO;
             if (data != null && data.length > MAX_WS_PAYLOAD) return LH_ERR_INVALID_ARG;
             byte[] payload = data == null ? new byte[0] : data.clone();
-            try {
-                writer.execute(() -> writeFrame(this, opcode, payload));
+            return enqueue(opcode, payload, false);
+        }
+
+        private int enqueue(int opcode, byte[] payload, boolean isClose) {
+            synchronized (writeLock) {
+                if (isClose) {
+                    if (closeSent) return LH_OK;
+                    closeSent = true;
+                    acceptingWrites = false;
+                    open = false;
+                } else if (!open || !acceptingWrites || writeQueue.size() >= MAX_WRITE_QUEUE_PER_CONN) {
+                    return LH_ERR_IO;
+                }
+                writeQueue.addLast(new WriteTask(opcode, payload));
+                if (!drainScheduled) {
+                    drainScheduled = true;
+                    try {
+                        SHARED_WRITERS.execute(this::drainWrites);
+                    } catch (RejectedExecutionException full) {
+                        drainScheduled = false;
+                        writeQueue.removeLast();
+                        return LH_ERR_IO;
+                    }
+                }
                 return LH_OK;
-            } catch (RejectedExecutionException fullOrClosed) {
-                return LH_ERR_IO;
             }
         }
 
-        void finish() {
-            writer.shutdown();
+        private void drainWrites() {
+            boolean failed = false;
             try {
-                writer.awaitTermination(250, TimeUnit.MILLISECONDS);
-            } catch (InterruptedException interrupted) {
-                Thread.currentThread().interrupt();
+                for (;;) {
+                    WriteTask task;
+                    synchronized (writeLock) {
+                        task = writeQueue.pollFirst();
+                        if (task == null) {
+                            drainScheduled = false;
+                            writeLock.notifyAll();
+                            return;
+                        }
+                    }
+                    if (!writeFrame(this, task.opcode, task.payload)) {
+                        failed = true;
+                        break;
+                    }
+                }
             } finally {
-                close();
+                if (failed) {
+                    close();
+                }
+                synchronized (writeLock) {
+                    if (failed) writeQueue.clear();
+                    drainScheduled = false;
+                    writeLock.notifyAll();
+                }
             }
+        }
+
+        void sendCloseAndFinish(byte[] closePayload) {
+            enqueue(0x8, closePayload == null ? new byte[0] : closePayload, true);
+            finish();
+        }
+
+        void finish() {
+            synchronized (writeLock) {
+                acceptingWrites = false;
+                open = false;
+                long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(250);
+                while (drainScheduled) {
+                    long remainingMs = TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime());
+                    if (remainingMs <= 0) break;
+                    try {
+                        writeLock.wait(remainingMs);
+                    } catch (InterruptedException interrupted) {
+                        Thread.currentThread().interrupt();
+                        break;
+                    }
+                }
+            }
+            close();
         }
 
         void close() {
             open = false;
             WS_CONNS.remove(id, this);
-            writer.shutdownNow();
+            synchronized (writeLock) {
+                acceptingWrites = false;
+                writeQueue.clear();
+                writeLock.notifyAll();
+            }
             try {
                 socket.close();
             } catch (Exception ignored) {
@@ -181,14 +359,21 @@ public final class AndroidNetBridge {
     ) {
         HttpURLConnection conn = null;
         try {
-            URL url = new URL(urlStr);
-            String scheme = url.getProtocol().toLowerCase();
-            boolean isTls = "https".equals(scheme);
-            if (!isTls && !allowInsecure) {
-                return packHttpResult(LH_ERR_AUTH_FAILED, null);
+            if (!headersValid(headerPairs)) {
+                return packHttpResult(LH_ERR_INVALID_ARG, null);
             }
+            URL url = new URL(urlStr);
+            String scheme = url.getProtocol().toLowerCase(Locale.ROOT);
+            boolean isTls = "https".equals(scheme);
             if (!isTls && !"http".equals(scheme)) {
                 return packHttpResult(LH_ERR_INVALID_ARG, null);
+            }
+            String host = stripIpv6Brackets(url.getHost());
+            if (host.isEmpty()) {
+                return packHttpResult(LH_ERR_INVALID_ARG, null);
+            }
+            if (!isTls && (!allowInsecure || !isCleartextPermitted(host, AndroidNetBridge::platformCleartextPermitted))) {
+                return packHttpResult(LH_ERR_AUTH_FAILED, null);
             }
             int effTimeout = timeoutMs > 0 ? timeoutMs : 5000;
             conn = (HttpURLConnection) url.openConnection();
@@ -201,9 +386,6 @@ public final class AndroidNetBridge {
                 if (caCertPem != null && !caCertPem.trim().isEmpty()) {
                     https.setSSLSocketFactory(buildSslSocketFactory(caCertPem));
                 }
-            }
-            if (!headersValid(headerPairs)) {
-                return packHttpResult(LH_ERR_INVALID_ARG, null);
             }
             if (headerPairs != null) {
                 for (int i = 0; i + 1 < headerPairs.length; i += 2) {
@@ -247,17 +429,17 @@ public final class AndroidNetBridge {
                 return LH_ERR_INVALID_ARG;
             }
             URI uri = URI.create(urlStr);
-            String scheme = uri.getScheme() == null ? "" : uri.getScheme().toLowerCase();
+            String scheme = uri.getScheme() == null ? "" : uri.getScheme().toLowerCase(Locale.ROOT);
             boolean isTls = "wss".equals(scheme);
             if (!isTls && !"ws".equals(scheme)) {
                 return LH_ERR_INVALID_ARG;
             }
-            if (!isTls && !allowInsecure) {
-                return LH_ERR_AUTH_FAILED;
-            }
-            String host = uri.getHost();
-            if (host == null || host.isEmpty()) {
+            String connectHost = stripIpv6Brackets(uri.getHost());
+            if (connectHost.isEmpty()) {
                 return LH_ERR_INVALID_ARG;
+            }
+            if (!isTls && (!allowInsecure || !isCleartextPermitted(connectHost, AndroidNetBridge::platformCleartextPermitted))) {
+                return LH_ERR_AUTH_FAILED;
             }
             int port = uri.getPort();
             if (port <= 0) port = isTls ? 443 : 80;
@@ -269,11 +451,11 @@ public final class AndroidNetBridge {
             int effTimeout = timeoutMs > 0 ? timeoutMs : 5000;
 
             Socket raw = new Socket();
-            raw.connect(new InetSocketAddress(host, port), effTimeout);
+            raw.connect(new InetSocketAddress(connectHost, port), effTimeout);
             raw.setSoTimeout(effTimeout);
             if (isTls) {
                 SSLSocketFactory factory = buildSslSocketFactory(caCertPem);
-                SSLSocket ssl = (SSLSocket) factory.createSocket(raw, host, port, true);
+                SSLSocket ssl = (SSLSocket) factory.createSocket(raw, connectHost, port, true);
                 SSLParameters params = ssl.getSSLParameters();
                 params.setEndpointIdentificationAlgorithm("HTTPS");
                 ssl.setSSLParameters(params);
@@ -290,9 +472,10 @@ public final class AndroidNetBridge {
             String acceptExpected = Base64.getEncoder().encodeToString(
                 sha1.digest((secKey + WS_GUID).getBytes(StandardCharsets.US_ASCII)));
 
+            String hostHeader = connectHost.indexOf(':') >= 0 ? "[" + connectHost + "]" : connectHost;
             StringBuilder req = new StringBuilder();
             req.append("GET ").append(target).append(" HTTP/1.1\r\n");
-            req.append("Host: ").append(host);
+            req.append("Host: ").append(hostHeader);
             if ((isTls && port != 443) || (!isTls && port != 80)) {
                 req.append(':').append(port);
             }
@@ -301,7 +484,7 @@ public final class AndroidNetBridge {
             if (headerPairs != null) {
                 for (int i = 0; i + 1 < headerPairs.length; i += 2) {
                     String k = headerPairs[i];
-                    String lk = k.toLowerCase();
+                    String lk = k.toLowerCase(Locale.ROOT);
                     if ("host".equals(lk) || "upgrade".equals(lk) || "connection".equals(lk)
                         || "sec-websocket-version".equals(lk) || "sec-websocket-key".equals(lk)) {
                         continue;
@@ -329,13 +512,10 @@ public final class AndroidNetBridge {
                 else state = (b == '\r') ? 1 : 0;
             }
             String head = hdrBuf.toString(StandardCharsets.ISO_8859_1.name());
-            if (!head.contains(" 101 ")) {
+            int hs = parseWsHandshakeResponse(head, acceptExpected);
+            if (hs != LH_OK) {
                 sock.close();
-                return (head.contains(" 401 ") || head.contains(" 403 ")) ? LH_ERR_AUTH_FAILED : LH_ERR_IO;
-            }
-            if (!head.contains(acceptExpected)) {
-                sock.close();
-                return LH_ERR_IO;
+                return hs;
             }
             WsConn conn = new WsConn(sock, bis, os);
             WS_CONNS.put(conn.id, conn);
@@ -352,8 +532,8 @@ public final class AndroidNetBridge {
         }
     }
 
-    private static void writeFrame(WsConn conn, int opcode, byte[] data) {
-        if (!conn.open) return;
+    private static boolean writeFrame(WsConn conn, int opcode, byte[] data) {
+        if (conn.socket.isClosed()) return false;
         int n = data.length;
         byte[] mask = new byte[4];
         RNG.nextBytes(mask);
@@ -379,8 +559,9 @@ public final class AndroidNetBridge {
         try {
             conn.out.write(frame.toByteArray());
             conn.out.flush();
+            return true;
         } catch (Exception e) {
-            conn.close();
+            return false;
         }
     }
 
@@ -413,6 +594,10 @@ public final class AndroidNetBridge {
                     }
                     int b1 = conn.in.read();
                     if (b1 < 0) {
+                        conn.close();
+                        return null;
+                    }
+                    if ((b0 & 0x70) != 0) {
                         conn.close();
                         return null;
                     }
@@ -457,7 +642,8 @@ public final class AndroidNetBridge {
                     }
                     if (op == 0xA) continue;
                     if (op == 0x8) {
-                        conn.close();
+                        byte[] closeReply = payload.length >= 2 ? new byte[]{payload[0], payload[1]} : new byte[0];
+                        conn.sendCloseAndFinish(closeReply);
                         return null;
                     }
                     if (op == 0x0) {
@@ -497,6 +683,8 @@ public final class AndroidNetBridge {
                         conn.fragBuf.write(payload);
                         continue;
                     }
+                    conn.close();
+                    return null;
                 }
                 return null;
             } catch (SocketTimeoutException e) {

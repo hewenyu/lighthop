@@ -89,7 +89,7 @@ elseif(APPLE)
             list(APPEND _lh_macos_sources
                 src/platform/macos/macos_capture.mm
             )
-            target_link_libraries(lighthop_core PRIVATE "-weak_framework ScreenCaptureKit" "-framework IOKit")
+            target_link_libraries(lighthop_core PRIVATE "-weak_framework ScreenCaptureKit")
         endif()
         target_sources(lighthop_core PRIVATE ${_lh_macos_sources})
         set_source_files_properties(${_lh_macos_sources} PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
@@ -100,7 +100,6 @@ elseif(APPLE)
             "-framework VideoToolbox"
             "-framework CoreMedia"
             "-framework CoreVideo"
-            "-framework AudioToolbox"
             "-framework ApplicationServices"
         )
     endif()
@@ -108,8 +107,8 @@ elseif(NOT ANDROID)
     find_package(OpenSSL REQUIRED)
     target_compile_definitions(lighthop_core PRIVATE LIGHTHOP_HAS_OPENSSL=1)
     target_link_libraries(lighthop_core PRIVATE OpenSSL::SSL OpenSSL::Crypto)
-    if(LIGHTHOP_ENABLE_X11 AND NOT LIGHTHOP_CONTROLLER_ONLY AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
-        find_package(X11 REQUIRED COMPONENTS Xtst Xfixes)
+    if(LIGHTHOP_ENABLE_X11 AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        find_package(X11 REQUIRED)
         find_path(OPENH264_INCLUDE_DIR wels/codec_api.h REQUIRED)
         find_library(OPENH264_LIBRARY openh264 REQUIRED)
         find_path(YUV_INCLUDE_DIR libyuv.h REQUIRED)
@@ -118,10 +117,17 @@ elseif(NOT ANDROID)
         target_sources(lighthop_core PRIVATE
             src/platform/linux/openh264.cpp
             src/platform/linux/x11_viewer.cpp
-            src/platform/linux/x11_desktop.cpp)
+            src/platform/linux/x11_clipboard.cpp)
         target_include_directories(lighthop_core PRIVATE ${OPENH264_INCLUDE_DIR} ${YUV_INCLUDE_DIR})
         target_link_libraries(lighthop_core PRIVATE
-            X11::X11 X11::Xtst X11::Xfixes ${OPENH264_LIBRARY} ${YUV_LIBRARY})
+            X11::X11 ${OPENH264_LIBRARY} ${YUV_LIBRARY})
+        if(NOT LIGHTHOP_CONTROLLER_ONLY)
+            find_package(X11 REQUIRED COMPONENTS Xtst Xfixes Xext)
+            target_sources(lighthop_core PRIVATE
+                src/platform/linux/x11_desktop.cpp)
+            target_link_libraries(lighthop_core PRIVATE
+                X11::Xtst X11::Xfixes X11::Xext)
+        endif()
     endif()
 endif()
 

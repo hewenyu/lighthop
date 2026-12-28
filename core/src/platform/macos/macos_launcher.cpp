@@ -91,7 +91,20 @@ void cleanup_daemon(pid_t daemon_pid, int& stdin_write_fd) noexcept {
         ::usleep(20000);
     }
     (void)::kill(daemon_pid, SIGKILL);
-    (void)::waitpid(daemon_pid, &status, 0);
+    while (::waitpid(daemon_pid, &status, 0) < 0 && errno == EINTR) {}
+}
+
+void cleanup_ui_process(pid_t ui_pid, int& ui_status) noexcept {
+    if (ui_pid <= 0) return;
+    (void)::kill(ui_pid, SIGTERM);
+    const auto ui_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (std::chrono::steady_clock::now() < ui_deadline) {
+        const pid_t r = ::waitpid(ui_pid, &ui_status, WNOHANG);
+        if (r == ui_pid || (r < 0 && errno == ECHILD)) return;
+        ::usleep(20000);
+    }
+    (void)::kill(ui_pid, SIGKILL);
+    while (::waitpid(ui_pid, &ui_status, 0) < 0 && errno == EINTR) {}
 }
 
 void cleanup_runtime_dir(const std::string& endpoint_file, const std::string& runtime_dir) noexcept {
@@ -206,6 +219,7 @@ int main(int argc, char** argv) {
 
     struct sigaction sa{};
     sa.sa_handler = handle_signal;
+    sa.sa_flags = 0;
     sigemptyset(&sa.sa_mask);
     (void)::sigaction(SIGINT, &sa, nullptr);
     (void)::sigaction(SIGTERM, &sa, nullptr);
@@ -243,37 +257,29 @@ int main(int argc, char** argv) {
     int ui_status = 0;
     bool ui_exited = false;
     bool daemon_exited = false;
-    while (!ui_exited) {
-        if (g_stop_signal != 0) (void)::kill(ui_pid, SIGTERM);
-        const pid_t ur = ::waitpid(ui_pid, &ui_status, WNOHANG);
-        if (ur == ui_pid || (ur < 0 && errno == ECHILD)) {
+    while (!ui_exited && !daemon_exited) {
+        if (g_stop_signal != 0) {
+            cleanup_ui_process(ui_pid, ui_status);
             ui_exited = true;
             break;
         }
-        if (!daemon_exited) {
-            int dstatus = 0;
-            const pid_t dr = ::waitpid(daemon_pid, &dstatus, WNOHANG);
-            if (dr == daemon_pid || (dr < 0 && errno == ECHILD)) {
-                daemon_exited = true;
-                (void)::kill(ui_pid, SIGTERM);
-                const auto ui_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
-                while (std::chrono::steady_clock::now() < ui_deadline) {
-                    const pid_t r = ::waitpid(ui_pid, &ui_status, WNOHANG);
-                    if (r == ui_pid || (r < 0 && errno == ECHILD)) {
-                        ui_exited = true;
-                        break;
-                    }
-                    ::usleep(30000);
-                }
-                if (!ui_exited) {
-                    (void)::kill(ui_pid, SIGKILL);
-                    (void)::waitpid(ui_pid, &ui_status, 0);
-                    ui_exited = true;
-                }
+        int status = 0;
+        const pid_t r = ::waitpid(-1, &status, 0);
+        if (r == ui_pid) {
+            ui_status = status;
+            ui_exited = true;
+        } else if (r == daemon_pid) {
+            daemon_exited = true;
+            cleanup_ui_process(ui_pid, ui_status);
+            ui_exited = true;
+        } else if (r < 0) {
+            if (errno == EINTR) continue;
+            if (errno == ECHILD) {
+                ui_exited = true;
                 break;
             }
+            break;
         }
-        ::usleep(30000);
     }
     g_ui_pid = 0;
 

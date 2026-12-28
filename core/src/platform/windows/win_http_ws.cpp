@@ -7,6 +7,7 @@
 #include <winhttp.h>
 #include <wincrypt.h>
 
+#include <algorithm>
 #include <chrono>
 #include <condition_variable>
 #include <cstring>
@@ -18,6 +19,8 @@
 namespace lighthop::net {
 
 namespace {
+
+constexpr std::size_t kMaxHttpBodyBytes = 4u << 20;
 
 std::wstring utf8_to_wide(std::string_view s) {
     if (s.empty()) return {};
@@ -119,6 +122,14 @@ public:
         ParsedUrl parsed{};
         if (!parse_url(url, parsed)) return LH_ERR_INVALID_ARG;
         if (!parsed.is_tls && !tls.allow_insecure_http) return LH_ERR_AUTH_FAILED;
+        auto has_ctl = [](std::string_view sv) noexcept {
+            for (char ch : sv) {
+                const auto c = static_cast<unsigned char>(ch);
+                if (c < 0x20u || c == 0x7Fu) return true;
+            }
+            return false;
+        };
+        if (method.empty() || has_ctl(method)) return LH_ERR_INVALID_ARG;
 
         HINTERNET session = ::WinHttpOpen(L"Lighthop/1.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, nullptr, nullptr, 0);
         if (!session) return LH_ERR_IO;
@@ -135,6 +146,9 @@ public:
         HINTERNET req = ::WinHttpOpenRequest(conn, wmethod.c_str(), wtarget.c_str(), nullptr, nullptr, nullptr, flags);
         if (!req) { ::WinHttpCloseHandle(conn); ::WinHttpCloseHandle(session); return LH_ERR_IO; }
 
+        DWORD disable_features = WINHTTP_DISABLE_REDIRECTS;
+        (void)::WinHttpSetOption(req, WINHTTP_OPTION_DISABLE_FEATURE, &disable_features, sizeof(disable_features));
+
         CustomCaContext ca_ctx{};
         if (parsed.is_tls && !tls.ca_cert_pem.empty()) {
             DWORD sec_flags = SECURITY_FLAG_IGNORE_UNKNOWN_CA;
@@ -143,16 +157,12 @@ public:
             (void)::WinHttpSetStatusCallback(req, custom_ca_status_cb, WINHTTP_CALLBACK_FLAG_SEND_REQUEST, 0);
         }
 
-        auto has_ctl = [](std::string_view sv) noexcept {
-            for (char ch : sv) {
-                const auto c = static_cast<unsigned char>(ch);
-                if (c < 0x20u || c == 0x7Fu) return true;
-            }
-            return false;
-        };
         std::wstring hdrs;
         for (const auto& [k, v] : headers) {
-            if (k.empty() || has_ctl(k) || has_ctl(v)) {
+            if (k.empty() || k.find(':') != std::string::npos || has_ctl(k) || has_ctl(v)) {
+                if (!ca_ctx.closed_in_cb && parsed.is_tls && !tls.ca_cert_pem.empty()) {
+                    (void)::WinHttpSetStatusCallback(req, nullptr, 0, 0);
+                }
                 ::WinHttpCloseHandle(req); ::WinHttpCloseHandle(conn); ::WinHttpCloseHandle(session);
                 return LH_ERR_INVALID_ARG;
             }
@@ -166,6 +176,8 @@ public:
             static_cast<DWORD>(body.size()),
             static_cast<DWORD>(body.size()),
             parsed.is_tls && !tls.ca_cert_pem.empty() ? reinterpret_cast<DWORD_PTR>(&ca_ctx) : 0);
+        BOOL received = (!ca_ctx.failed && sent) ? ::WinHttpReceiveResponse(req, nullptr) : FALSE;
+        const DWORD gle = received ? ERROR_SUCCESS : ::GetLastError();
         if (!ca_ctx.closed_in_cb && parsed.is_tls && !tls.ca_cert_pem.empty()) {
             (void)::WinHttpSetStatusCallback(req, nullptr, 0, 0);
         }
@@ -174,8 +186,7 @@ public:
             ::WinHttpCloseHandle(conn); ::WinHttpCloseHandle(session);
             return LH_ERR_AUTH_FAILED;
         }
-        if (!sent || !::WinHttpReceiveResponse(req, nullptr)) {
-            const DWORD gle = ::GetLastError();
+        if (!received) {
             ::WinHttpCloseHandle(req); ::WinHttpCloseHandle(conn); ::WinHttpCloseHandle(session);
             return (gle == ERROR_WINHTTP_TIMEOUT) ? LH_ERR_TIMEOUT : LH_ERR_IO;
         }
@@ -190,19 +201,33 @@ public:
             WINHTTP_HEADER_NAME_BY_INDEX, &status, &status_sz, WINHTTP_NO_HEADER_INDEX);
         out.status = static_cast<int>(status);
 
+        lh_error_t read_rc = LH_OK;
         while (true) {
             DWORD avail = 0;
-            if (!::WinHttpQueryDataAvailable(req, &avail) || avail == 0u) break;
-            std::vector<char> chunk(avail);
+            if (!::WinHttpQueryDataAvailable(req, &avail)) {
+                read_rc = (::GetLastError() == ERROR_WINHTTP_TIMEOUT) ? LH_ERR_TIMEOUT : LH_ERR_IO;
+                break;
+            }
+            if (avail == 0u) break;
+            const DWORD to_read = std::min<DWORD>(avail, 65536u);
+            std::vector<char> chunk(to_read);
             DWORD read = 0;
-            if (!::WinHttpReadData(req, chunk.data(), avail, &read) || read == 0u) break;
+            if (!::WinHttpReadData(req, chunk.data(), to_read, &read)) {
+                read_rc = (::GetLastError() == ERROR_WINHTTP_TIMEOUT) ? LH_ERR_TIMEOUT : LH_ERR_IO;
+                break;
+            }
+            if (read == 0u) break;
+            if (out.body.size() + read > kMaxHttpBodyBytes) {
+                read_rc = LH_ERR_IO;
+                break;
+            }
             out.body.append(chunk.data(), read);
         }
 
         ::WinHttpCloseHandle(req);
         ::WinHttpCloseHandle(conn);
         ::WinHttpCloseHandle(session);
-        return LH_OK;
+        return read_rc;
     }
 };
 
@@ -241,6 +266,9 @@ public:
         }
         (void)::WinHttpSetTimeouts(req, connect_tmo, connect_tmo, connect_tmo, connect_tmo);
 
+        DWORD disable_features = WINHTTP_DISABLE_REDIRECTS;
+        (void)::WinHttpSetOption(req, WINHTTP_OPTION_DISABLE_FEATURE, &disable_features, sizeof(disable_features));
+
         CustomCaContext ca_ctx{};
         if (parsed.is_tls && !tls.ca_cert_pem.empty()) {
             DWORD sec_flags = SECURITY_FLAG_IGNORE_UNKNOWN_CA;
@@ -259,7 +287,10 @@ public:
         };
         std::wstring hdrs;
         for (const auto& [k, v] : headers) {
-            if (k.empty() || has_ctl(k) || has_ctl(v)) {
+            if (k.empty() || k.find(':') != std::string::npos || has_ctl(k) || has_ctl(v)) {
+                if (!ca_ctx.closed_in_cb && parsed.is_tls && !tls.ca_cert_pem.empty()) {
+                    (void)::WinHttpSetStatusCallback(req, nullptr, 0, 0);
+                }
                 ::WinHttpCloseHandle(req);
                 ::WinHttpCloseHandle(conn);
                 ::WinHttpCloseHandle(sess);
@@ -273,6 +304,8 @@ public:
             static_cast<DWORD>(hdrs.size()),
             WINHTTP_NO_REQUEST_DATA, 0, 0,
             parsed.is_tls && !tls.ca_cert_pem.empty() ? reinterpret_cast<DWORD_PTR>(&ca_ctx) : 0);
+        BOOL received = (!ca_ctx.failed && sent) ? ::WinHttpReceiveResponse(req, nullptr) : FALSE;
+        const DWORD gle = received ? ERROR_SUCCESS : ::GetLastError();
         if (!ca_ctx.closed_in_cb && parsed.is_tls && !tls.ca_cert_pem.empty()) {
             (void)::WinHttpSetStatusCallback(req, nullptr, 0, 0);
         }
@@ -282,8 +315,7 @@ public:
             ::WinHttpCloseHandle(sess);
             return LH_ERR_AUTH_FAILED;
         }
-        if (!sent || !::WinHttpReceiveResponse(req, nullptr)) {
-            const DWORD gle = ::GetLastError();
+        if (!received) {
             ::WinHttpCloseHandle(req);
             ::WinHttpCloseHandle(conn);
             ::WinHttpCloseHandle(sess);
@@ -349,7 +381,8 @@ public:
         out = {};
         std::unique_lock<std::mutex> lock(mu_);
         if (inbox_.empty() && open_ && !failed_) {
-            const auto wait = std::chrono::milliseconds(timeout_ms > 0 ? timeout_ms : 100);
+            if (timeout_ms == 0) return LH_ERR_TIMEOUT;
+            const auto wait = std::chrono::milliseconds(timeout_ms > 0 ? timeout_ms : 500);
             if (!cv_.wait_for(lock, wait, [this]() { return !inbox_.empty() || !open_ || failed_; })) {
                 return LH_ERR_TIMEOUT;
             }

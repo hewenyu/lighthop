@@ -18,6 +18,7 @@ namespace {
 constexpr std::uint64_t kPliMinIntervalUs = 120000u;
 constexpr std::uint64_t kKeepaliveRequestUs = 500000u;
 constexpr std::size_t kMaxNackBatch = 64u;
+#if LH_HAS_DESKTOP_HOST
 constexpr std::size_t kMaxCachedFrameDims = 64u;
 constexpr std::size_t kBurstPaceInterval = 24u;
 constexpr auto kBurstPaceSleep = std::chrono::microseconds(150);
@@ -45,6 +46,7 @@ std::uint64_t hash_frame_strided(const platform::VideoFrameRaw& raw) noexcept {
     }
     return h;
 }
+#endif
 
 void write_u32_be(std::uint8_t* dst, std::uint32_t v) noexcept {
     dst[0] = static_cast<std::uint8_t>((v >> 24) & 0xFFu);
@@ -58,6 +60,7 @@ void write_u16_be(std::uint8_t* dst, std::uint16_t v) noexcept {
     dst[1] = static_cast<std::uint8_t>(v & 0xFFu);
 }
 
+#if LH_HAS_DESKTOP_HOST
 std::uint32_t read_u32_be(const std::uint8_t* src) noexcept {
     return (static_cast<std::uint32_t>(src[0]) << 24)
         | (static_cast<std::uint32_t>(src[1]) << 16)
@@ -68,6 +71,7 @@ std::uint32_t read_u32_be(const std::uint8_t* src) noexcept {
 std::uint16_t read_u16_be(const std::uint8_t* src) noexcept {
     return static_cast<std::uint16_t>((static_cast<std::uint16_t>(src[0]) << 8) | src[1]);
 }
+#endif
 
 }
 
@@ -109,6 +113,8 @@ void VideoSink::deliver(const av::VideoFrame& frame, std::uint32_t width, std::u
 struct DesktopStream::Sender {
     std::unique_ptr<platform::IScreenCapturer> screen = platform::create_platform_screen_capturer();
     std::unique_ptr<platform::IVideoEncoder> codec = platform::create_platform_video_encoder();
+    // Lock order: encode_mu_ is always released before acquiring fragment_mu or calling send_app_data.
+    std::mutex encode_mu_;
     std::mutex fragment_mu;
     av::VideoFragmenter fragmenter{2048};
     std::map<std::uint32_t, std::array<std::uint8_t, 4>> frame_dims;
@@ -126,10 +132,13 @@ struct DesktopStream::Sender {
     void stop() {
         screen->stop();
         running = false;
-        width = height = 0;
-        has_prev = false;
-        prev_hash = 0;
-        prev_width = prev_height = 0;
+        {
+            std::lock_guard lock(encode_mu_);
+            width = height = 0;
+            has_prev = false;
+            prev_hash = 0;
+            prev_width = prev_height = 0;
+        }
         std::lock_guard lock(fragment_mu);
         frame_dims.clear();
     }
@@ -170,35 +179,38 @@ struct DesktopStream::Sender {
         const std::uint32_t bitrate_bps = fast ? 6000000u : 2500000u;
         keyframe.store(true);
         running = screen->start("", fps, [this, &stream, fps, bitrate_bps](const platform::VideoFrameRaw& raw) {
-            if (raw.width != width || raw.height != height) {
-                if (codec->configure(av::VideoCodec::H264_420, raw.width, raw.height, bitrate_bps, fps) != LH_OK) return;
-                width = raw.width;
-                height = raw.height;
-                has_prev = false;
-                keyframe.store(true);
-            }
-            const bool force = keyframe.exchange(false) || raw.pts_us - keyframe_at >= 2000000u;
-            const std::uint64_t frame_hash = hash_frame_strided(raw);
-            if (!force && has_prev && raw.pts_us - sent_at < 500000u &&
-                raw.width == prev_width && raw.height == prev_height && frame_hash == prev_hash) {
-                return;
-            }
             av::VideoFrame frame;
-            if (codec->encode(raw, force, frame) != LH_OK || frame.bitstream.empty()) {
-                if (force) keyframe.store(true);
-                return;
+            std::array<std::uint8_t, 4> dimensions{};
+            {
+                std::lock_guard enc_lock(encode_mu_);
+                if (raw.width != width || raw.height != height) {
+                    if (codec->configure(av::VideoCodec::H264_420, raw.width, raw.height, bitrate_bps, fps) != LH_OK) return;
+                    width = raw.width;
+                    height = raw.height;
+                    has_prev = false;
+                    keyframe.store(true);
+                }
+                const bool force = keyframe.exchange(false) || raw.pts_us - keyframe_at >= 2000000u;
+                const std::uint64_t frame_hash = hash_frame_strided(raw);
+                if (!force && has_prev && raw.pts_us - sent_at < 500000u &&
+                    raw.width == prev_width && raw.height == prev_height && frame_hash == prev_hash) {
+                    return;
+                }
+                if (codec->encode(raw, force, frame) != LH_OK || frame.bitstream.empty()) {
+                    if (force) keyframe.store(true);
+                    return;
+                }
+                has_prev = true;
+                prev_hash = frame_hash;
+                prev_width = raw.width;
+                prev_height = raw.height;
+                sent_at = raw.pts_us;
+                if (frame.keyframe) keyframe_at = sent_at;
+                dimensions = {
+                    static_cast<std::uint8_t>(width >> 8), static_cast<std::uint8_t>(width),
+                    static_cast<std::uint8_t>(height >> 8), static_cast<std::uint8_t>(height),
+                };
             }
-            has_prev = true;
-            prev_hash = frame_hash;
-            prev_width = raw.width;
-            prev_height = raw.height;
-            sent_at = raw.pts_us;
-            if (frame.keyframe) keyframe_at = sent_at;
-
-            const std::array<std::uint8_t, 4> dimensions{
-                static_cast<std::uint8_t>(width >> 8), static_cast<std::uint8_t>(width),
-                static_cast<std::uint8_t>(height >> 8), static_cast<std::uint8_t>(height),
-            };
             std::vector<std::vector<std::uint8_t>> packets;
             {
                 std::lock_guard lock(fragment_mu);

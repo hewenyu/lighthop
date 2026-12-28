@@ -13,6 +13,14 @@ namespace {
 #if !defined(LH_CONTROLLER_ONLY) || !LH_CONTROLLER_ONLY
 class MacInputInjector final : public IInputInjector {
 public:
+    MacInputInjector() : event_source_(CGEventSourceCreate(kCGEventSourceStatePrivate)) {}
+    ~MacInputInjector() override {
+        if (event_source_ != NULL) {
+            CFRelease(event_source_);
+            event_source_ = NULL;
+        }
+    }
+
     PermissionDiagnostic check_permissions() const override {
         PermissionDiagnostic d{};
         d.screen_capture_ok = CGPreflightScreenCaptureAccess();
@@ -27,7 +35,7 @@ public:
         if (!AXIsProcessTrusted()) return LH_ERR_PERMISSION_DENIED;
         const auto kc = hid_to_macos_keycode(hid_usage);
         if (!kc.has_value()) return LH_ERR_INVALID_ARG;
-        CGEventRef ev = CGEventCreateKeyboardEvent(NULL, static_cast<CGKeyCode>(*kc), pressed);
+        CGEventRef ev = CGEventCreateKeyboardEvent(event_source_, static_cast<CGKeyCode>(*kc), pressed);
         if (ev == NULL) return LH_ERR_IO;
         CGEventPost(kCGHIDEventTap, ev);
         CFRelease(ev);
@@ -36,7 +44,7 @@ public:
 
     lh_error_t inject_mouse_button(std::uint8_t button_bit, bool pressed) override {
         if (!AXIsProcessTrusted()) return LH_ERR_PERMISSION_DENIED;
-        CGEventRef current = CGEventCreate(NULL);
+        CGEventRef current = CGEventCreate(event_source_);
         const CGPoint loc = current != NULL ? CGEventGetLocation(current) : CGPointZero;
         if (current != NULL) CFRelease(current);
 
@@ -62,7 +70,7 @@ public:
         }
         if (pressed) pressed_buttons_.fetch_or(tracked, std::memory_order_relaxed);
         else pressed_buttons_.fetch_and(static_cast<std::uint8_t>(~tracked), std::memory_order_relaxed);
-        CGEventRef ev = CGEventCreateMouseEvent(NULL, type, loc, btn);
+        CGEventRef ev = CGEventCreateMouseEvent(event_source_, type, loc, btn);
         if (ev == NULL) return LH_ERR_IO;
         if (button_bit == input::kMouseBack || button_bit == input::kMouseFwd) {
             CGEventSetIntegerValueField(ev, kCGMouseEventButtonNumber, static_cast<int64_t>(btn));
@@ -77,10 +85,13 @@ public:
         CGPoint loc = CGPointZero;
         if (is_absolute) {
             const CGRect bounds = CGDisplayBounds(CGMainDisplayID());
-            loc.x = bounds.origin.x + (static_cast<double>(abs_x) / 65535.0) * bounds.size.width;
-            loc.y = bounds.origin.y + (static_cast<double>(abs_y) / 65535.0) * bounds.size.height;
+            if (bounds.size.width <= 0.0 || bounds.size.height <= 0.0) return LH_ERR_IO;
+            const double max_dx = bounds.size.width > 1.0 ? bounds.size.width - 1.0 : 0.0;
+            const double max_dy = bounds.size.height > 1.0 ? bounds.size.height - 1.0 : 0.0;
+            loc.x = bounds.origin.x + (static_cast<double>(abs_x) / 65535.0) * max_dx;
+            loc.y = bounds.origin.y + (static_cast<double>(abs_y) / 65535.0) * max_dy;
         } else {
-            CGEventRef cur = CGEventCreate(NULL);
+            CGEventRef cur = CGEventCreate(event_source_);
             loc = cur != NULL ? CGEventGetLocation(cur) : CGPointZero;
             if (cur != NULL) CFRelease(cur);
             loc.x += static_cast<double>(dx);
@@ -105,7 +116,7 @@ public:
             type = kCGEventOtherMouseDragged;
             btn = static_cast<CGMouseButton>(4);
         }
-        CGEventRef ev = CGEventCreateMouseEvent(NULL, type, loc, btn);
+        CGEventRef ev = CGEventCreateMouseEvent(event_source_, type, loc, btn);
         if (ev == NULL) return LH_ERR_IO;
         if (type == kCGEventOtherMouseDragged) {
             CGEventSetIntegerValueField(ev, kCGMouseEventButtonNumber, static_cast<int64_t>(btn));
@@ -121,7 +132,7 @@ public:
 
     lh_error_t inject_scroll(std::int32_t wheel_x, std::int32_t wheel_y) override {
         if (!AXIsProcessTrusted()) return LH_ERR_PERMISSION_DENIED;
-        CGEventRef ev = CGEventCreateScrollWheelEvent2(NULL, kCGScrollEventUnitLine, 2, wheel_y, wheel_x, 0);
+        CGEventRef ev = CGEventCreateScrollWheelEvent2(event_source_, kCGScrollEventUnitLine, 2, wheel_y, wheel_x, 0);
         if (ev == NULL) return LH_ERR_IO;
         CGEventPost(kCGHIDEventTap, ev);
         CFRelease(ev);
@@ -129,6 +140,7 @@ public:
     }
 
 private:
+    CGEventSourceRef event_source_ = NULL;
     std::atomic<std::uint8_t> pressed_buttons_{0};
 };
 #endif

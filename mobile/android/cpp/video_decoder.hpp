@@ -4,12 +4,15 @@
 #include <media/NdkMediaCodec.h>
 #include <media/NdkMediaFormat.h>
 
+#include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <cstring>
 #include <deque>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -40,28 +43,25 @@ public:
 
     static void receive(void* user, const std::uint8_t* data, std::uint32_t length,
                         std::uint32_t width, std::uint32_t height, std::uint64_t pts, std::uint32_t keyframe) {
+        if (!user || !data || length == 0u) return;
         auto& self = *static_cast<VideoDecoder*>(user);
-        bool notify_idr = false;
-        {
-            std::lock_guard lock(self.mu_);
-            if (self.pending_.size() >= 4) {
-                self.pending_.clear();
-                self.need_keyframe_ = true;
-                notify_idr = true;
-            }
-            if (keyframe) {
-                self.need_keyframe_ = false;
-                self.pending_.clear();
-            }
-            if (self.need_keyframe_) {
-                if (!notify_idr) return;
-            } else {
-                self.pending_.push_back({{data, data + length}, static_cast<int>(width),
-                                         static_cast<int>(height), pts, keyframe != 0});
-                self.ready_.notify_one();
-            }
+        std::lock_guard lock(self.mu_);
+        if (keyframe != 0u) {
+            self.need_keyframe_ = false;
+            self.pending_.clear();
+        } else if (self.pending_.size() >= 4u) {
+            // Defer PLI to worker_ so we never re-enter lh_engine from the on_video callback thread.
+            self.pending_.clear();
+            self.need_keyframe_ = true;
+            self.pending_pli_.store(true, std::memory_order_release);
+            self.ready_.notify_one();
+            return;
+        } else if (self.need_keyframe_) {
+            return;
         }
-        if (notify_idr && self.request_keyframe_) self.request_keyframe_();
+        self.pending_.push_back({{data, data + length}, static_cast<int>(width),
+                                 static_cast<int>(height), pts, keyframe != 0u});
+        self.ready_.notify_one();
     }
 
 private:
@@ -75,6 +75,22 @@ private:
     static void destroy_codec(AMediaCodec* codec) {
         AMediaCodec_stop(codec);
         AMediaCodec_delete(codec);
+    }
+
+    static std::size_t compute_max_input_size(std::size_t frame_size) {
+        constexpr std::size_t kMinInputSize = 2u * 1024u * 1024u;
+        constexpr std::size_t kInt32Max = static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max());
+        if (frame_size > kInt32Max) return 0u;
+        const std::size_t doubled = (frame_size > kInt32Max / 2u) ? kInt32Max : (frame_size * 2u);
+        return std::max(kMinInputSize, doubled);
+    }
+
+    void reset_codec() {
+        codec_.reset();
+        width_ = 0;
+        height_ = 0;
+        max_input_size_ = 0;
+        announced_ = false;
     }
 
     static void extract_h264_csd(const std::vector<std::uint8_t>& data,
@@ -120,25 +136,36 @@ private:
     }
 
     bool configure(const Frame& frame) {
-        codec_.reset(AMediaCodec_createDecoderByType("video/avc"));
-        if (!codec_) return false;
+        if (frame.width <= 0 || frame.height <= 0) return false;
+        const std::size_t max_input = compute_max_input_size(frame.data.size());
+        if (max_input == 0u) return false;
+        AMediaCodec* raw = AMediaCodec_createDecoderByType("video/avc");
+        if (!raw) return false;
         auto* format = AMediaFormat_new();
-        if (!format) return false;
+        if (!format) {
+            AMediaCodec_delete(raw);
+            return false;
+        }
         AMediaFormat_setString(format, AMEDIAFORMAT_KEY_MIME, "video/avc");
         AMediaFormat_setInt32(format, AMEDIAFORMAT_KEY_WIDTH, frame.width);
         AMediaFormat_setInt32(format, AMEDIAFORMAT_KEY_HEIGHT, frame.height);
-        AMediaFormat_setInt32(format, AMEDIAFORMAT_KEY_MAX_INPUT_SIZE, 1024 * 1024);
+        AMediaFormat_setInt32(format, AMEDIAFORMAT_KEY_MAX_INPUT_SIZE, static_cast<std::int32_t>(max_input));
         AMediaFormat_setInt32(format, "low-latency", 1);
         std::vector<std::uint8_t> sps;
         std::vector<std::uint8_t> pps;
         extract_h264_csd(frame.data, sps, pps);
         if (!sps.empty()) AMediaFormat_setBuffer(format, "csd-0", sps.data(), sps.size());
         if (!pps.empty()) AMediaFormat_setBuffer(format, "csd-1", pps.data(), pps.size());
-        const auto result = AMediaCodec_configure(codec_.get(), format, window_.get(), nullptr, 0);
+        const auto result = AMediaCodec_configure(raw, format, window_.get(), nullptr, 0);
         AMediaFormat_delete(format);
-        if (result != AMEDIA_OK || AMediaCodec_start(codec_.get()) != AMEDIA_OK) return false;
+        if (result != AMEDIA_OK || AMediaCodec_start(raw) != AMEDIA_OK) {
+            AMediaCodec_delete(raw);
+            return false;
+        }
+        codec_.reset(raw);
         width_ = frame.width;
         height_ = frame.height;
+        max_input_size_ = max_input;
         announced_ = false;
         return true;
     }
@@ -158,9 +185,18 @@ private:
     }
 
     bool decode(const Frame& frame) {
-        if (!codec_ || frame.width != width_ || frame.height != height_) {
-            if (!frame.keyframe) return true;
-            codec_.reset();
+        const bool exceeds_limit = frame.data.size() > max_input_size_;
+        if (!codec_ || frame.width != width_ || frame.height != height_ || exceeds_limit) {
+            if (!frame.keyframe) {
+                if (codec_ && exceeds_limit) {
+                    std::lock_guard lock(mu_);
+                    need_keyframe_ = true;
+                    pending_.clear();
+                    pending_pli_.store(true, std::memory_order_release);
+                }
+                return true;
+            }
+            reset_codec();
             if (!configure(frame)) return false;
         }
         auto index = AMediaCodec_dequeueInputBuffer(codec_.get(), 10000);
@@ -193,20 +229,25 @@ private:
     void run() {
         for (;;) {
             Frame frame{};
+            bool send_pli = false;
             {
                 std::unique_lock lock(mu_);
-                auto available = [this]() { return stopped_ || !pending_.empty(); };
+                auto available = [this]() {
+                    return stopped_ || !pending_.empty() || pending_pli_.load(std::memory_order_acquire);
+                };
                 if (!codec_) ready_.wait(lock, available);
                 else ready_.wait_for(lock, std::chrono::milliseconds(8), available);
                 if (stopped_) break;
+                send_pli = pending_pli_.exchange(false, std::memory_order_acq_rel);
                 if (!pending_.empty()) {
                     frame = std::move(pending_.front());
                     pending_.pop_front();
                 }
             }
+            if (send_pli && request_keyframe_) request_keyframe_();
             drain();
             if (!frame.data.empty() && !decode(frame)) {
-                codec_.reset();
+                reset_codec();
                 {
                     std::lock_guard lock(mu_);
                     need_keyframe_ = true;
@@ -217,7 +258,7 @@ private:
             }
             drain();
         }
-        codec_.reset();
+        reset_codec();
     }
 
     std::unique_ptr<ANativeWindow, decltype(&ANativeWindow_release)> window_;
@@ -225,10 +266,12 @@ private:
     NeedKeyframeCallback request_keyframe_;
     std::unique_ptr<AMediaCodec, decltype(&destroy_codec)> codec_{nullptr, destroy_codec};
     int width_ = 0, height_ = 0;
+    std::size_t max_input_size_ = 0;
     bool announced_ = false;
     std::mutex mu_;
     std::condition_variable ready_;
     std::deque<Frame> pending_;
+    std::atomic<bool> pending_pli_{false};
     bool need_keyframe_ = true;
     bool stopped_ = false;
     std::thread worker_;

@@ -4,6 +4,8 @@ import { Devices, TrustPrompt } from "./Devices";
 import { missingPermissionsSummary } from "./HostPermissionGuide";
 import { Login } from "./Login";
 import { MobileSessionView } from "./MobileSessionView";
+import { modifierMaskOf } from "./MobileTouchController";
+import { resolveMainRoute, SessionSyncGuard } from "./sessionSync";
 import { Settings } from "./Settings";
 import {
   IpcRpcError,
@@ -94,7 +96,7 @@ function App() {
     !androidDebugAddress.test(server().trim());
   const saved = signal(server());
   const insecure = signal(false);
-  const sharing = signal(!mobile && !explicitDesktop);
+  const sharing = signal(false);
   const hostPermissions = signal<HostPermissionStatus>(noHostPermissions);
   const canShare = () => hostPermissions().canShareDesktop;
   const username = signal("");
@@ -107,11 +109,13 @@ function App() {
   const profile = signal<QualityProfile>("office");
   const relay = signal<RelayPolicy>("public_fallback");
   const backgroundToken = signal(0);
+  const inputResetToken = signal(0);
 
+  const sync = new SessionSyncGuard();
   let disposed = false;
   let editedServer = false;
   let editedQuality = false;
-  let latestRefresh = 0;
+  let connectAttempt = 0;
   let presenceRefreshTimer: ReturnType<typeof setTimeout> | null = null;
   let changingSharing = false;
   let refreshingPermissions = false;
@@ -146,7 +150,7 @@ function App() {
   });
   host.on("app.backgrounded", () => backgroundToken.update((n) => n + 1));
   if (platform.os === "android") BackHandler.on("press", () => {
-    if (!settings()) return false;
+    if (alert() || !settings()) return false;
     settings.set(false);
     return true;
   });
@@ -160,7 +164,12 @@ function App() {
     if (!next.canShareDesktop && sharing()) {
       sharing.set(false);
       if (account()) {
-        void core()?.setHostEnabled(false).then(() => refresh()).catch(() => {});
+        const hostToken = sync.beginHostUpdate();
+        void core()?.setHostEnabled(false)
+          .then(() => {
+            if (!disposed && sync.isLatestHostEpoch(hostToken)) void refresh();
+          })
+          .catch(() => {});
       }
     }
   }
@@ -210,38 +219,51 @@ function App() {
   });
 
   function signOut() {
-    latestRefresh++;
+    sync.invalidateAuth();
+    sync.invalidateHostUpdate();
+    sync.invalidateRefresh();
+    sync.beginSessionAttempt();
+    sync.recordMetricsUpdate();
     clearPresenceTimer();
     account.set(null);
     devices.set(null);
     syncError.set("");
+    connecting.set("");
     metrics.set(idle);
     alert.set(null);
     settings.set(false);
-    sharing.set(!mobile && !explicitDesktop);
+    sharing.set(false);
   }
 
   async function refresh() {
     const client = core();
     const user = account();
     if (!client || !user) return;
-    const request = ++latestRefresh;
+    const request = sync.beginRefresh();
     try {
       const result = await client.listDevices();
-      if (request !== latestRefresh || client !== core() || user !== account()) return;
+      if (!sync.isLatestRefresh(request) || client !== core() || user !== account()) return;
       devices.set(result.devices);
       syncError.set("");
     } catch (e) {
-      if (request === latestRefresh && client === core() && user === account()) {
+      if (sync.isLatestRefresh(request) && client === core() && user === account()) {
         syncError.set(messageFor(e, "设备列表刷新失败，请重试"));
       }
     }
   }
 
   function onEvent(event: SessionEvent) {
+    if (!sync.acceptEventSeq(event.seq)) return;
     switch (event.event) {
       case "presence.updated":
-        if ((event.online && !event.busy) || !devices()?.some((d) => d.id === event.deviceId)) {
+        // Invalidate any in-flight devices.list snapshot so it cannot revert pushed state.
+        sync.invalidateRefresh();
+        if (
+          devices() === null ||
+          !!syncError() ||
+          (event.online && !event.busy) ||
+          !devices()?.some((d) => d.id === event.deviceId)
+        ) {
           clearPresenceTimer();
           presenceRefreshTimer = setTimeout(() => {
             presenceRefreshTimer = null;
@@ -260,9 +282,13 @@ function App() {
         alert.set(event);
         return;
       case "session.metrics":
+        sync.recordMetricsUpdate();
         if (!event.active && metrics().active && !changingSharing) void refresh();
         if (event.active && !metrics().active) settings.set(false);
         metrics.set(event);
+        return;
+      case "session.input_reset":
+        inputResetToken.update((n) => n + 1);
         return;
       case "clipboard.received":
         return;
@@ -282,17 +308,21 @@ function App() {
     notice.set("");
     let client: SessionBridge | null = null;
     try {
-      client = await SessionBridge.connect(endpoint, { requestTimeoutMs: 12000 });
-      const version = await client.engineStatus();
-      const state = await client.authStatus();
-      if (disposed) {
+      const attempt = ++connectAttempt;
+      const startAuthEpoch = sync.currentAuthEpoch();
+      const startHostEpoch = sync.currentHostEpoch();
+      sync.resetForConnection();
+      client = await SessionBridge.connect(endpoint, {
+        requestTimeoutMs: 12000,
+        onEvent: (event) => {
+          if (disposed || attempt !== connectAttempt) return;
+          onEvent(event);
+        },
+      });
+      if (disposed || attempt !== connectAttempt) {
         await client.close();
         return;
       }
-      core.set(client);
-      if (explicitDesktop) applyPermissionSnapshot(normalizePermissions(version));
-      status.set("核心已连接 v" + version.coreVersion);
-      client.onEvent(onEvent);
       client.onClosed(() => {
         if (disposed || client !== core()) return;
         core.set(null);
@@ -301,15 +331,26 @@ function App() {
         signOut();
         notice.set("与本机核心的连接已断开，请重试");
       });
+      const version = await client.engineStatus();
+      const state = await client.authStatus();
+      if (disposed || attempt !== connectAttempt) {
+        await client.close();
+        return;
+      }
+      core.set(client);
+      if (explicitDesktop) applyPermissionSnapshot(normalizePermissions(version));
+      status.set("核心已连接 v" + version.coreVersion);
       if (state.configured && state.serverUrl) {
         editedServer = true;
         server.set(state.serverUrl);
         saved.set(state.serverUrl);
         insecure.set(state.insecureHttp);
-        sharing.set(canShare() && state.canHost);
+        if (sync.isLatestHostEpoch(startHostEpoch)) {
+          sharing.set(canShare() && state.canHost);
+        }
       }
       relay.set(state.relayPolicy);
-      if (state.loggedIn) {
+      if (state.loggedIn && sync.isLatestAuthEpoch(startAuthEpoch)) {
         account.set(state.username);
         username.set(state.username);
         await refresh();
@@ -379,8 +420,11 @@ function App() {
     let ok = false;
     await run(async (client) => {
       if (!(await configure(client))) return;
+      const hostToken = sync.beginHostUpdate();
       const state = register ? await client.authRegister(name, password) : await client.authLogin(name, password);
-      sharing.set(canShare() && state.canHost);
+      if (sync.isLatestHostEpoch(hostToken)) {
+        sharing.set(canShare() && state.canHost);
+      }
       account.set(state.username);
       ok = true;
       await refresh();
@@ -401,8 +445,13 @@ function App() {
 
   function controls(change: { profile?: QualityProfile; relativeMouse?: boolean }) {
     void run(async (client) => {
+      const attempt = sync.currentSessionAttempt();
+      const metricsAtStart = sync.currentMetricsVersion();
       const updated = await client.setSessionControls(change);
-      metrics.set(updated);
+      if (disposed || client !== core() || !sync.isLatestSessionAttempt(attempt)) return;
+      if (sync.isLatestMetricsVersion(metricsAtStart)) {
+        metrics.set(updated);
+      }
       if (change.profile) selectProfile(updated.profile);
     }, "会话设置更新失败");
   }
@@ -416,11 +465,23 @@ function App() {
   function connect(device: DeviceEntry) {
     if (!device.online || device.isSelf || device.busy || !device.canHost || metrics().active) return;
     void run(async (client) => {
+      const attempt = sync.beginSessionAttempt();
+      const metricsAtStart = sync.currentMetricsVersion();
       connecting.set(device.id);
       try {
-        metrics.set(await client.connectDevice(device.id, profile()));
+        const next = await client.connectDevice(device.id, profile());
+        if (
+          !disposed &&
+          client === core() &&
+          sync.isLatestSessionAttempt(attempt) &&
+          sync.isLatestMetricsVersion(metricsAtStart)
+        ) {
+          metrics.set(next);
+        }
       } finally {
-        connecting.set("");
+        if (!disposed && sync.isLatestSessionAttempt(attempt)) {
+          connecting.set("");
+        }
       }
     }, "无法连接目标设备，请刷新后重试");
   }
@@ -431,12 +492,16 @@ function App() {
       notice.set(missingCoreMessage);
       return;
     }
+    const attempt = sync.beginSessionAttempt();
     notice.set("");
     void client.disconnectRemoteSession().then(() => {
+      if (disposed || client !== core() || !sync.isLatestSessionAttempt(attempt)) return;
+      sync.recordMetricsUpdate();
       connecting.set("");
       metrics.set(idle);
       void refresh();
     }).catch((e) => {
+      if (disposed || client !== core() || !sync.isLatestSessionAttempt(attempt)) return;
       notice.set(messageFor(e, "断开远控失败"));
     });
   }
@@ -479,12 +544,19 @@ function App() {
         }
       }
       changingSharing = true;
+      const hostToken = sync.beginHostUpdate();
       try {
-        sharing.set((await client.setHostEnabled(enable)).enabled);
+        const res = await client.setHostEnabled(enable);
+        if (!disposed && client === core() && sync.isLatestHostEpoch(hostToken)) {
+          sharing.set(res.enabled);
+        }
       } catch (error) {
         const latest = await queryLatestPermissions(client).catch(() => null);
-        if (latest) applyPermissionSnapshot(latest);
-        sharing.set((await client.authStatus()).canHost);
+        if (latest && !disposed && client === core()) applyPermissionSnapshot(latest);
+        const auth = await client.authStatus();
+        if (!disposed && client === core() && sync.isLatestHostEpoch(hostToken)) {
+          sharing.set(auth.canHost);
+        }
         if (error instanceof IpcRpcError && error.code === -16 && !canShare()) {
           notice.set(missingPermissionsSummary(hostPermissions()));
           return;
@@ -518,10 +590,64 @@ function App() {
 
   if (endpoint) void connectCore();
   const inSession = () => mobile && metrics().active;
+  const mainRoute = () => resolveMainRoute({
+    alert: !!alert(),
+    settings: settings(),
+    inSession: inSession(),
+  });
   const retryCore = endpoint ? connectCore : undefined;
   return (
     <View class="flex-1 bg-background pl-[env(safe-area-inset-left)] pr-[env(safe-area-inset-right)]">
-      <If when={!account() && !settings()}>
+      <If when={!account() && !settings()} else={
+        <View class="flex-1 bg-[#102044] pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)]">
+          <View class="flex-1 bg-background">
+            <If when={mainRoute() === "tofu"} else={
+              <If when={mainRoute() === "settings"} else={
+                <If when={mainRoute() === "session"} else={
+                  <Devices username={account() ?? ""} devices={devices()} busy={busy()} metrics={metrics()}
+                    sharing={sharing()} hostPermissions={hostPermissions()}
+                    toggleHost={explicitDesktop && hostPermissions().hostSupported ? toggleHost : undefined}
+                    openPermissionSettings={openPermission}
+                    recheckPermissions={() => { void refreshPermissions(false); }}
+                    connecting={connecting()} notice={notice()} syncError={syncError()} refresh={() => run(refresh, "刷新失败")}
+                    connect={connect} disconnect={disconnect} openSettings={() => settings.set(true)}
+                    profile={cycleProfile} mouse={() => controls({ relativeMouse: !metrics().relativeMouse })} />
+                }>
+                  <MobileSessionView sessionId={metrics().peerDeviceId} profile={metrics().profile}
+                    name={devices()?.find((d) => d.id === metrics().peerDeviceId)?.name}
+                    network={metrics().path + " · " + metrics().rttMs + " ms · " + metrics().fps + " fps"}
+                    notice={notice()} onProfile={cycleProfile}
+                    backgroundToken={backgroundToken} inputResetToken={inputResetToken} onDisconnect={disconnect}
+                    onInputReset={() => { void core()?.resetInputState().catch(() => {}); }}
+                    onCtrlAltDel={() => { void core()?.sendCtrlAltDel().catch(() => {}); }}
+                    onSendText={(text) => { void core()?.sendClipboard(text).catch(() => {}); }}
+                    onSpecialKey={(_label, key, modifiers) => {
+                      void core()?.tapKey(key, modifierMaskOf(modifiers)).catch(() => {});
+                    }} />
+                </If>
+              }>
+                <Settings back={() => settings.set(false)} username={account()} server={saved()}
+                  deviceName={devices()?.find(d => d.isSelf)?.name} rename={renameDevice}
+                  status={status()} online={!!core()} retry={retryCore} busy={busy()} notice={notice()}
+                  logout={() => run(async (client) => {
+                    await client.authLogout();
+                    signOut();
+                  }, "退出登录失败")}
+                  profile={profile()} policy={relay()} cycleProfile={cycleProfile} cyclePolicy={cyclePolicy} />
+              </If>
+            }>
+              <TrustPrompt alert={alert()!} disabled={busy()} notice={notice()}
+                resolve={(trust) => run(async (client) => {
+                  const changed = alert();
+                  if (!changed) return;
+                  await client.resolveTofu(changed.targetDeviceId, trust, changed.receivedPubkeyHex);
+                  alert.set(null);
+                  notice.set(trust ? "已更新设备指纹，请重新连接" : "已取消连接");
+                }, "处理设备指纹变更失败")} />
+            </If>
+          </View>
+        </View>
+      }>
         <Login server={server()} saved={saved()} online={!!core()} status={status()} retry={retryCore}
           updateServer={(s) => {
             if (s === server()) return;
@@ -541,56 +667,6 @@ function App() {
           toggleHttp={() => { insecure.set(!insecure()); notice.set(""); }}
           username={username()} updateUser={username.set} submit={submit}
           settings={() => settings.set(true)} notice={notice()} clearNotice={() => notice.set("")} busy={busy()} />
-      </If>
-      <If when={!!account() || settings()}>
-        <View class="flex-1 bg-[#102044] pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)]">
-          <View class="flex-1 bg-background">
-            <If when={settings()}>
-              <Settings back={() => settings.set(false)} username={account()} server={saved()}
-                deviceName={devices()?.find(d => d.isSelf)?.name} rename={renameDevice}
-                status={status()} online={!!core()} retry={retryCore} busy={busy()} notice={notice()}
-                logout={() => run(async (client) => {
-                  await client.authLogout();
-                  signOut();
-                }, "退出登录失败")}
-                profile={profile()} policy={relay()} cycleProfile={cycleProfile} cyclePolicy={cyclePolicy} />
-            </If>
-            <If when={alert()}>
-              <TrustPrompt alert={alert()!} disabled={busy()} notice={notice()}
-                resolve={(trust) => run(async (client) => {
-                  const changed = alert();
-                  if (!changed) return;
-                  await client.resolveTofu(changed.targetDeviceId, trust, changed.receivedPubkeyHex);
-                  alert.set(null);
-                  notice.set(trust ? "已更新设备指纹，请重新连接" : "已取消连接");
-                }, "处理设备指纹变更失败")} />
-            </If>
-            <If when={!alert() && !settings() && !inSession()}>
-              <Devices username={account() ?? ""} devices={devices()} busy={busy()} metrics={metrics()}
-                sharing={sharing()} hostPermissions={hostPermissions()}
-                toggleHost={explicitDesktop && hostPermissions().hostSupported ? toggleHost : undefined}
-                openPermissionSettings={openPermission}
-                recheckPermissions={() => { void refreshPermissions(false); }}
-                connecting={connecting()} notice={notice()} syncError={syncError()} refresh={() => run(refresh, "刷新失败")}
-                connect={connect} disconnect={disconnect} openSettings={() => settings.set(true)}
-                profile={cycleProfile} mouse={() => controls({ relativeMouse: !metrics().relativeMouse })} />
-            </If>
-            <If when={inSession()}>
-              <MobileSessionView sessionId={metrics().peerDeviceId} profile={metrics().profile}
-                name={devices()?.find((d) => d.id === metrics().peerDeviceId)?.name}
-                network={metrics().path + " · " + metrics().rttMs + " ms · " + metrics().fps + " fps"}
-                notice={notice()} onProfile={cycleProfile}
-                backgroundToken={backgroundToken} onDisconnect={disconnect}
-                onInputReset={() => { void core()?.resetInputState().catch(() => {}); }}
-                onCtrlAltDel={() => { void core()?.sendCtrlAltDel().catch(() => {}); }}
-                onSpecialKey={(_label, key, modifiers) => {
-                  const flags = { ctrl: 1, shift: 2, alt: 4, meta: 8 };
-                  const mask = modifiers.reduce((m, key) => m | flags[key], 0);
-                  void core()?.tapKey(key, mask).catch(() => {});
-                }} />
-            </If>
-          </View>
-        </View>
       </If>
     </View>
   );

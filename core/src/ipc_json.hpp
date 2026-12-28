@@ -6,7 +6,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <locale>
 #include <optional>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -390,8 +392,14 @@ private:
             }
         }
         double dval = 0.0;
+#if !defined(__ANDROID__) && !defined(__APPLE__)
         const auto res = std::from_chars(token.data(), token.data() + token.size(), dval);
         if (res.ec != std::errc{} || res.ptr != token.data() + token.size() || !std::isfinite(dval)) fail();
+#else
+        std::istringstream iss{std::string(token)};
+        iss.imbue(std::locale::classic());
+        if (!(iss >> dval) || !iss.eof() || !std::isfinite(dval)) fail();
+#endif
         return Value(dval, std::string(token));
     }
 

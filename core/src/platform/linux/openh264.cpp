@@ -24,7 +24,7 @@ public:
     lh_error_t configure(av::VideoCodec codec, std::uint32_t width, std::uint32_t height,
                          std::uint32_t bitrate, std::uint32_t fps) override {
         if (codec != av::VideoCodec::H264_420 || width < 16 || height < 16 ||
-            width > 1920 || height > 1080 || (width | height) % 2 || fps == 0 || fps > 60 ||
+            width > 3840 || height > 2160 || (width | height) % 2 || fps == 0 || fps > 60 ||
             bitrate < 64000 || bitrate > 50000000) return LH_ERR_INVALID_ARG;
         ISVCEncoder* enc = nullptr;
         if (WelsCreateSVCEncoder(&enc) != 0 || !enc) return LH_ERR_CODEC;
@@ -36,6 +36,7 @@ public:
         params.iPicHeight = static_cast<int>(height);
         params.fMaxFrameRate = static_cast<float>(fps);
         params.iTargetBitrate = static_cast<int>(bitrate);
+        params.iMaxBitrate = static_cast<int>(bitrate);
         params.iRCMode = RC_TIMESTAMP_MODE;
         params.bEnableFrameSkip = true;
         params.bEnableAdaptiveQuant = false;
@@ -49,6 +50,7 @@ public:
         layer.iVideoHeight = params.iPicHeight;
         layer.fFrameRate = params.fMaxFrameRate;
         layer.iSpatialBitrate = params.iTargetBitrate;
+        layer.iMaxSpatialBitrate = params.iMaxBitrate;
         layer.uiProfileIdc = PRO_BASELINE;
         if (enc->InitializeExt(&params) != cmResultSuccess) {
             codec_.reset();
@@ -56,26 +58,43 @@ public:
         }
         width_ = width;
         height_ = height;
+        target_bitrate_ = bitrate;
         start_us_ = 0;
-        yuv_.resize(width * height * 3u / 2u);
+        yuv_.resize(static_cast<std::size_t>(width) * height * 3u / 2u);
         return LH_OK;
     }
 
     lh_error_t update_bitrate(std::uint32_t bitrate) override {
         if (!codec_) return LH_ERR_INVALID_STATE;
         if (bitrate < 64000 || bitrate > 50000000) return LH_ERR_INVALID_ARG;
-        SBitrateInfo info{SPATIAL_LAYER_ALL, static_cast<int>(bitrate)};
-        return codec_->SetOption(ENCODER_OPTION_BITRATE, &info) == cmResultSuccess ? LH_OK : LH_ERR_CODEC;
+        SBitrateInfo layer_info{SPATIAL_LAYER_0, static_cast<int>(bitrate)};
+        SBitrateInfo all_info{SPATIAL_LAYER_ALL, static_cast<int>(bitrate)};
+        // Raise max before target when increasing, and lower target before max when decreasing.
+        if (bitrate >= target_bitrate_) {
+            if (codec_->SetOption(ENCODER_OPTION_MAX_BITRATE, &layer_info) != cmResultSuccess) return LH_ERR_CODEC;
+            if (codec_->SetOption(ENCODER_OPTION_MAX_BITRATE, &all_info) != cmResultSuccess) return LH_ERR_CODEC;
+            if (codec_->SetOption(ENCODER_OPTION_BITRATE, &layer_info) != cmResultSuccess) return LH_ERR_CODEC;
+            if (codec_->SetOption(ENCODER_OPTION_BITRATE, &all_info) != cmResultSuccess) return LH_ERR_CODEC;
+        } else {
+            if (codec_->SetOption(ENCODER_OPTION_BITRATE, &layer_info) != cmResultSuccess) return LH_ERR_CODEC;
+            if (codec_->SetOption(ENCODER_OPTION_BITRATE, &all_info) != cmResultSuccess) return LH_ERR_CODEC;
+            if (codec_->SetOption(ENCODER_OPTION_MAX_BITRATE, &layer_info) != cmResultSuccess) return LH_ERR_CODEC;
+            if (codec_->SetOption(ENCODER_OPTION_MAX_BITRATE, &all_info) != cmResultSuccess) return LH_ERR_CODEC;
+        }
+        target_bitrate_ = bitrate;
+        return LH_OK;
     }
 
     lh_error_t encode(const VideoFrameRaw& raw, bool force, av::VideoFrame& out) override {
         if (!codec_) return LH_ERR_INVALID_STATE;
-        if (raw.width != width_ || raw.height != height_ || raw.bgra.size() != width_ * height_ * 4u) {
+        if (raw.width != width_ || raw.height != height_ ||
+            raw.bgra.size() != static_cast<std::size_t>(width_) * height_ * 4u) {
             return LH_ERR_INVALID_ARG;
         }
         out = {};
         const int w = static_cast<int>(width_);
         const int h = static_cast<int>(height_);
+        const std::size_t y_bytes = static_cast<std::size_t>(width_) * static_cast<std::size_t>(height_);
         SSourcePicture pic{};
         pic.iPicWidth = w;
         pic.iPicHeight = h;
@@ -85,8 +104,8 @@ public:
         pic.iStride[0] = w;
         pic.iStride[1] = pic.iStride[2] = w / 2;
         pic.pData[0] = yuv_.data();
-        pic.pData[1] = yuv_.data() + w * h;
-        pic.pData[2] = pic.pData[1] + w * h / 4;
+        pic.pData[1] = yuv_.data() + y_bytes;
+        pic.pData[2] = pic.pData[1] + y_bytes / 4u;
         if (libyuv::ARGBToI420(raw.bgra.data(), w * 4, pic.pData[0], w, pic.pData[1], w / 2,
                                pic.pData[2], w / 2, w, h) != 0) return LH_ERR_CODEC;
         if (force) codec_->ForceIntraFrame(true);
@@ -107,7 +126,7 @@ public:
 
 private:
     std::unique_ptr<ISVCEncoder, decltype(&release_encoder)> codec_{nullptr, release_encoder};
-    std::uint32_t width_ = 0, height_ = 0, frame_id_ = 0;
+    std::uint32_t width_ = 0, height_ = 0, frame_id_ = 0, target_bitrate_ = 0;
     std::uint64_t start_us_ = 0;
     std::vector<std::uint8_t> yuv_;
 };
@@ -141,11 +160,11 @@ public:
         const auto& buffer = info.UsrData.sSystemBuffer;
         const int w = buffer.iWidth;
         const int h = buffer.iHeight;
-        if (w < 16 || h < 16 || w > 1920 || h > 1080) return LH_ERR_CODEC;
+        if (w < 16 || h < 16 || w > 3840 || h > 2160) return LH_ERR_CODEC;
         raw.width = static_cast<unsigned>(w);
         raw.height = static_cast<unsigned>(h);
         raw.pts_us = frame.pts_us;
-        raw.bgra.resize(raw.width * raw.height * 4u);
+        raw.bgra.resize(static_cast<std::size_t>(raw.width) * raw.height * 4u);
         const int result = libyuv::I420ToARGB(data[0], buffer.iStride[0], data[1], buffer.iStride[1],
             data[2], buffer.iStride[1], raw.bgra.data(), w * 4, w, h);
         return result == 0 ? LH_OK : LH_ERR_CODEC;

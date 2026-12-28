@@ -209,12 +209,19 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR cmd_line, int) {
     (void)::SetHandleInformation(stdout_read, HANDLE_FLAG_INHERIT, 0u);
 
     std::wstring daemon_cmd = L"\"" + daemon_exe + L"\" --endpoint-file \"" + endpoint_path + L"\" --until-stdin-closes";
+    HANDLE stderr_handle = ::GetStdHandle(STD_ERROR_HANDLE);
+    HANDLE nul_handle = INVALID_HANDLE_VALUE;
+    if (stderr_handle == nullptr || stderr_handle == INVALID_HANDLE_VALUE) {
+        nul_handle = ::CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+            &pipe_sa, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (nul_handle != INVALID_HANDLE_VALUE) stderr_handle = nul_handle;
+    }
     STARTUPINFOW dsi{};
     dsi.cb = sizeof(dsi);
     dsi.dwFlags = STARTF_USESTDHANDLES;
     dsi.hStdInput = stdin_read;
     dsi.hStdOutput = stdout_write;
-    dsi.hStdError = ::GetStdHandle(STD_ERROR_HANDLE);
+    dsi.hStdError = (stderr_handle != INVALID_HANDLE_VALUE) ? stderr_handle : nullptr;
     PROCESS_INFORMATION dpi{};
     const BOOL d_ok = ::CreateProcessW(
         daemon_exe.c_str(),
@@ -222,13 +229,14 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR cmd_line, int) {
         nullptr,
         nullptr,
         TRUE,
-        CREATE_NO_WINDOW,
+        CREATE_NO_WINDOW | CREATE_SUSPENDED,
         nullptr,
         daemon_dir.c_str(),
         &dsi,
         &dpi);
     ::CloseHandle(stdin_read);
     ::CloseHandle(stdout_write);
+    if (nul_handle != INVALID_HANDLE_VALUE) ::CloseHandle(nul_handle);
     if (!d_ok) {
         ::CloseHandle(stdin_write);
         ::CloseHandle(stdout_read);
@@ -237,6 +245,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR cmd_line, int) {
         return 1;
     }
     if (job) (void)::AssignProcessToJobObject(job, dpi.hProcess);
+    (void)::ResumeThread(dpi.hThread);
 
     std::wstring endpoint_json;
     const bool ready = wait_for_ready_line(stdout_read, dpi.hProcess, endpoint_path, endpoint_json);
@@ -269,7 +278,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR cmd_line, int) {
         nullptr,
         nullptr,
         FALSE,
-        0u,
+        CREATE_SUSPENDED,
         nullptr,
         ui_dir.c_str(),
         &usi,
@@ -287,6 +296,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR cmd_line, int) {
         return 1;
     }
     if (job) (void)::AssignProcessToJobObject(job, upi.hProcess);
+    (void)::ResumeThread(upi.hThread);
 
     HANDLE handles[2]{upi.hProcess, dpi.hProcess};
     const DWORD waited = ::WaitForMultipleObjects(2u, handles, FALSE, INFINITE);

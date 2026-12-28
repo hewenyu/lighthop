@@ -44,7 +44,7 @@ constexpr auto kMacKeyMap = std::to_array<MacKeyPair>({
     {0x4F, 0x7C}, {0x50, 0x7B}, {0x51, 0x7D}, {0x52, 0x7E},
     {0x53, 0x47}, {0x54, 0x4B}, {0x55, 0x43}, {0x56, 0x4E}, {0x57, 0x45}, {0x58, 0x4C},
     {0x59, 0x53}, {0x5A, 0x54}, {0x5B, 0x55}, {0x5C, 0x56}, {0x5D, 0x57}, {0x5E, 0x58},
-    {0x5F, 0x59}, {0x60, 0x5B}, {0x61, 0x5C}, {0x62, 0x52}, {0x63, 0x41},
+    {0x5F, 0x59}, {0x60, 0x5B}, {0x61, 0x5C}, {0x62, 0x52}, {0x63, 0x41}, {0x64, 0x0A},
     {0xE0, 0x3B}, {0xE1, 0x38}, {0xE2, 0x3A}, {0xE3, 0x37},
     {0xE4, 0x3E}, {0xE5, 0x3C}, {0xE6, 0x3D},
 });
@@ -81,7 +81,7 @@ constexpr auto kWinKeyMap = std::to_array<WinKeyPair>({
     {0x57, 0x4E, false}, {0x58, 0x1C, true},  {0x59, 0x4F, false}, {0x5A, 0x50, false},
     {0x5B, 0x51, false}, {0x5C, 0x4B, false}, {0x5D, 0x4C, false}, {0x5E, 0x4D, false},
     {0x5F, 0x47, false}, {0x60, 0x48, false}, {0x61, 0x49, false}, {0x62, 0x52, false},
-    {0x63, 0x53, false},
+    {0x63, 0x53, false}, {0x64, 0x56, false},
     {0xE0, 0x1D, false}, {0xE1, 0x2A, false}, {0xE2, 0x38, false}, {0xE3, 0x5B, true},
     {0xE4, 0x1D, true},  {0xE5, 0x36, false}, {0xE6, 0x38, true},  {0xE7, 0x5C, true},
 });
@@ -136,8 +136,104 @@ MappedPoint map_view_point_to_remote(
     return out;
 }
 
+namespace h264 {
+
+namespace {
+
+bool find_start_code(
+    std::span<const std::uint8_t> data,
+    std::size_t from,
+    std::size_t& out_pos,
+    std::size_t& out_len
+) noexcept {
+    if (from + 3u > data.size()) return false;
+    for (std::size_t i = from; i + 3u <= data.size(); ++i) {
+        if (data[i] == 0u && data[i + 1u] == 0u) {
+            if (data[i + 2u] == 1u) {
+                out_pos = i;
+                out_len = 3u;
+                return true;
+            }
+            if (i + 4u <= data.size() && data[i + 2u] == 0u && data[i + 3u] == 1u) {
+                out_pos = i;
+                out_len = 4u;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+void append_u32_be(std::vector<std::uint8_t>& out, std::uint32_t v) {
+    out.push_back(static_cast<std::uint8_t>((v >> 24) & 0xFFu));
+    out.push_back(static_cast<std::uint8_t>((v >> 16) & 0xFFu));
+    out.push_back(static_cast<std::uint8_t>((v >> 8) & 0xFFu));
+    out.push_back(static_cast<std::uint8_t>(v & 0xFFu));
+}
+
+}
+
+AnnexBExtracted extract_annexb_avcc(std::span<const std::uint8_t> annexb) {
+    AnnexBExtracted out{};
+    std::size_t pos = 0;
+    std::size_t sc_len = 0;
+    if (!find_start_code(annexb, 0u, pos, sc_len)) return out;
+    while (pos < annexb.size()) {
+        const std::size_t nal_start = pos + sc_len;
+        std::size_t next_pos = annexb.size();
+        std::size_t next_sc_len = 0;
+        const bool has_next = find_start_code(annexb, nal_start, next_pos, next_sc_len);
+        std::size_t nal_end = has_next ? next_pos : annexb.size();
+        while (nal_end > nal_start && annexb[nal_end - 1u] == 0u) --nal_end;
+        if (nal_end > nal_start) {
+            const std::uint8_t nal_type = static_cast<std::uint8_t>(annexb[nal_start] & 0x1Fu);
+            const auto nal = annexb.subspan(nal_start, nal_end - nal_start);
+            if (nal_type == 7u) {
+                out.sps.emplace_back(nal.begin(), nal.end());
+            } else if (nal_type == 8u) {
+                out.pps.emplace_back(nal.begin(), nal.end());
+            } else if (nal_type != 9u) {
+                if (nal_type == 5u) out.has_idr = true;
+                append_u32_be(out.avcc, static_cast<std::uint32_t>(nal.size()));
+                out.avcc.insert(out.avcc.end(), nal.begin(), nal.end());
+            }
+        }
+        if (!has_next) break;
+        pos = next_pos;
+        sc_len = next_sc_len;
+    }
+    return out;
+}
+
+}
+
+void ViewerInputTracker::accumulate_scroll(
+    double dx,
+    double dy,
+    double step,
+    std::int32_t& out_x,
+    std::int32_t& out_y
+) noexcept {
+    out_x = 0;
+    out_y = 0;
+    if (step <= 0.0 || !std::isfinite(dx) || !std::isfinite(dy)) return;
+    scroll_rem_x_ += dx;
+    scroll_rem_y_ += dy;
+    const double wx = std::trunc(scroll_rem_x_ / step);
+    const double wy = std::trunc(scroll_rem_y_ / step);
+    if (wx != 0.0) {
+        out_x = static_cast<std::int32_t>(std::clamp(wx, -120.0, 120.0));
+        scroll_rem_x_ -= wx * step;
+    }
+    if (wy != 0.0) {
+        out_y = static_cast<std::int32_t>(std::clamp(wy, -120.0, 120.0));
+        scroll_rem_y_ -= wy * step;
+    }
+}
+
 std::optional<std::uint16_t> hid_to_macos_keycode(std::uint16_t hid_usage) noexcept {
-    if (hid_usage == 0xE7) return static_cast<std::uint16_t>(0x36);
+    if (hid_usage == 0xE7u) return static_cast<std::uint16_t>(0x36u);
+    if (hid_usage == 0x32u) return static_cast<std::uint16_t>(0x2Au);
     for (const auto& p : kMacKeyMap) {
         if (p.hid == hid_usage) return p.keycode;
     }
@@ -153,6 +249,10 @@ std::uint16_t macos_keycode_to_hid(std::uint16_t mac_keycode) noexcept {
 }
 
 std::optional<std::uint16_t> hid_to_win_scancode(std::uint16_t hid_usage, bool& out_extended) noexcept {
+    if (hid_usage == 0x32u) {
+        out_extended = false;
+        return static_cast<std::uint16_t>(0x2Bu);
+    }
     for (const auto& p : kWinKeyMap) {
         if (p.hid == hid_usage) {
             out_extended = p.extended;
@@ -247,6 +347,7 @@ private:
 };
 
 #endif
+#ifndef LH_X11
 class InMemoryClipboard final : public IClipboardProvider {
 public:
     lh_error_t read_text(std::string& out_utf8, std::uint64_t& out_seq, bool& out_sensitive) override {
@@ -259,6 +360,7 @@ private:
     std::string text_;
     std::uint64_t seq_ = 0;
 };
+#endif
 
 #if !defined(LH_CONTROLLER_ONLY) || !LH_CONTROLLER_ONLY
 #ifndef LH_X11
@@ -296,9 +398,10 @@ std::unique_ptr<IVideoDecoder> create_platform_video_decoder() { return std::mak
 #endif
 #ifndef LH_X11
 std::unique_ptr<ViewerWindow> create_viewer_window() { return std::make_unique<NullSessionWindow>(); }
-std::unique_ptr<ISessionWindow> create_platform_session_window() { return create_viewer_window(); }
 #endif
+#ifndef LH_X11
 std::unique_ptr<IClipboardProvider> create_platform_clipboard_provider() { return std::make_unique<InMemoryClipboard>(); }
+#endif
 #endif
 
 }

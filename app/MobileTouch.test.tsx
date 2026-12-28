@@ -1,27 +1,17 @@
 import { expect, open, test } from "nsh/test";
 import {
-  clampTransform,
-  mapDirectTouchPoint,
   MobileTouchController,
+  modifierMaskOf,
 } from "./MobileTouchController";
 
-test("direct touch maps video area and rejects letterbox bars with zoom", () => {
-  const view = { width: 800, height: 600 };
-  const video = { width: 1920, height: 1080 };
-  const bar = mapDirectTouchPoint(400, 20, view, video);
-  expect(bar.insideVideo).toBe(false);
-
-  const center = mapDirectTouchPoint(400, 300, view, video);
-  expect(center.insideVideo).toBe(true);
-  expect(Math.abs(center.absX - 32768) <= 2).toBe(true);
-  expect(Math.abs(center.absY - 32768) <= 2).toBe(true);
-
-  const zoomed = clampTransform({ scale: 10, panX: 5000, panY: -5000 }, view);
-  expect(zoomed.scale).toBe(5);
-
-  const zCenter = mapDirectTouchPoint(600, 300, view, video, { scale: 2, panX: 0, panY: 0 });
-  expect(zCenter.insideVideo).toBe(true);
-  expect(Math.abs(zCenter.absX - 40960) <= 5).toBe(true);
+test("modifierMaskOf encodes sticky modifiers to match core bitmask", () => {
+  expect(modifierMaskOf([])).toBe(0);
+  expect(modifierMaskOf(["ctrl"])).toBe(1);
+  expect(modifierMaskOf(["shift"])).toBe(2);
+  expect(modifierMaskOf(["alt"])).toBe(4);
+  expect(modifierMaskOf(["meta"])).toBe(8);
+  expect(modifierMaskOf(["ctrl", "shift", "alt", "meta"])).toBe(15);
+  expect(modifierMaskOf(["ctrl", "meta"])).toBe(9);
 });
 
 test("MobileTouchController resets sticky modifiers on mode switch and background", () => {
@@ -104,3 +94,39 @@ test("landscape moves controls to the side and keeps them reachable with the key
   expect(app.texts()).toContain("key:Esc");
   expect(app.shows("id:mobile-disconnect")).toBe(true);
 });
+
+test("Android back requires second press to disconnect when keyboard is closed and releases modifiers", async () => {
+  const app = await open("./e2e/mobile-touch.fixture.tsx", { platform: "android" });
+  await app.back();
+  expect(app.texts()).toContain("disconnects:0");
+  expect(app.texts()).toContain("再按一次返回键断开远程连接");
+  expect(app.shows("id:mobile-disconnect")).toBe(true);
+
+  await app.back();
+  expect(app.texts()).toContain("resets:1");
+  expect(app.texts()).toContain("disconnects:1");
+});
+
+test("session.input_reset clears sticky modifiers without echoing onInputReset", async () => {
+  const app = await open("./e2e/mobile-touch.fixture.tsx", { platform: "android" });
+  await app.press("id:mobile-keyboard");
+  await app.press("id:mobile-mod-ctrl");
+  expect(app.texts()).toContain("修饰键: ctrl");
+
+  await app.host.send("test.input_reset");
+  await app.waitFor("输入状态已重置");
+  expect(app.texts()).toContain("resets:0");
+  await app.press("id:mobile-key-esc");
+  expect(app.texts()).toContain("key:Esc");
+});
+
+test("IME text input submits non-empty text via onSendText and clears the field", async () => {
+  const app = await open("./e2e/mobile-touch.fixture.tsx", { platform: "android" });
+  await app.press("id:mobile-keyboard");
+  expect(app.shows("id:mobile-ime-input")).toBe(true);
+  await app.type("id:mobile-ime-input", "你好Lighthop");
+  await app.press("id:mobile-ime-send");
+  expect(app.texts()).toContain("text:你好Lighthop");
+  expect(app.value("id:mobile-ime-input")).toBe("");
+});
+

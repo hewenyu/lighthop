@@ -1,8 +1,10 @@
-import { cleanup, effect, nativeComponent, platform, Scroll, signal, Text, View, windowSize } from "nsh";
+import { cleanup, effect, nativeComponent, platform, Scroll, signal, Text, View, windowSize, type KeyEvent } from "nsh";
+import { Input } from "nsh/base";
 import { BackHandler } from "nsh/mobile";
 import { Icon, type SymbolName } from "./Design";
 import {
   MobileTouchController,
+  modifierMaskOf,
   SPECIAL_KEYS,
   STICKY_MODIFIERS,
   type StickyModifier,
@@ -14,6 +16,7 @@ export interface LighthopVideoProps {
   profile?: string;
   mode?: TouchMode;
   zoomReset?: number;
+  modifierMask?: number;
 }
 
 export interface LighthopVideoEvents {
@@ -23,7 +26,7 @@ export interface LighthopVideoEvents {
 export const LighthopVideoSurface = nativeComponent<LighthopVideoProps, LighthopVideoEvents>(
   "lighthop.video",
   {
-    props: ["sessionId", "profile", "mode", "zoomReset"],
+    props: ["sessionId", "profile", "mode", "zoomReset", "modifierMask"],
     events: ["videoSize"],
   },
 );
@@ -39,7 +42,9 @@ export interface MobileSessionViewProps {
   onDisconnect?: () => void;
   onSpecialKey?: (label: string, hidUsage: number, modifiers: readonly StickyModifier[]) => void;
   onCtrlAltDel?: () => void;
+  onSendText?: (text: string) => void;
   backgroundToken?: () => number;
+  inputResetToken?: () => number;
 }
 
 const editing = [
@@ -72,6 +77,24 @@ const symbols = [
   { id: "period", label: ".", hidUsage: 0x37 },
   { id: "slash", label: "/", hidUsage: 0x38 },
 ];
+
+const keyMap = new Map<string, { label: string; hidUsage: number }>([
+  ["escape", { label: "Esc", hidUsage: 0x29 }],
+  ["tab", { label: "Tab", hidUsage: 0x2b }],
+  ["enter", { label: "Enter", hidUsage: 40 }],
+  ["backspace", { label: "退格", hidUsage: 42 }],
+  ["delete", { label: "Del", hidUsage: 76 }],
+  [" ", { label: "空格", hidUsage: 44 }],
+  ["arrowleft", { label: "←", hidUsage: 0x50 }],
+  ["arrowup", { label: "↑", hidUsage: 0x52 }],
+  ["arrowdown", { label: "↓", hidUsage: 0x51 }],
+  ["arrowright", { label: "→", hidUsage: 0x4f }],
+  ...functions.map((k): [string, { label: string; hidUsage: number }] => [k.id, { label: k.label, hidUsage: k.hidUsage }]),
+  ...letters.map((k): [string, { label: string; hidUsage: number }] => [k.id, { label: k.label, hidUsage: k.hidUsage }]),
+  ...symbols.map((k): [string, { label: string; hidUsage: number }] => [k.label, { label: k.label, hidUsage: k.hidUsage }]),
+]);
+
+const EXIT_CONFIRM_WINDOW_MS = 2000;
 
 function Key(props: { id: string; label: string; press: () => void; selected?: boolean }) {
   return (
@@ -115,6 +138,28 @@ export function MobileSessionView(props: MobileSessionViewProps) {
   const keyboard = signal(false);
   const tab = signal<"edit" | "function" | "letters" | "symbols">("edit");
   const video = signal<"waiting" | "playing" | "error">("waiting");
+  const exitConfirm = signal(false);
+  const imeText = signal("");
+  let exitTimer: number | null = null;
+  let composing = false;
+  let suppressImeValue: string | null = null;
+
+  function clearExitConfirm() {
+    if (exitTimer !== null) {
+      clearTimeout(exitTimer);
+      exitTimer = null;
+    }
+    if (exitConfirm()) exitConfirm.set(false);
+  }
+
+  function armExitConfirm() {
+    clearExitConfirm();
+    exitConfirm.set(true);
+    exitTimer = setTimeout(() => {
+      exitTimer = null;
+      exitConfirm.set(false);
+    }, EXIT_CONFIRM_WINDOW_MS);
+  }
 
   function release() {
     latched.set(controller.resetInput().stickyModifiers);
@@ -122,18 +167,33 @@ export function MobileSessionView(props: MobileSessionViewProps) {
   }
 
   function toggleKeyboard() {
+    clearExitConfirm();
     if (keyboard() && latched().length) release();
     keyboard.set(!keyboard());
   }
 
+  function disconnect() {
+    clearExitConfirm();
+    release();
+    props.onDisconnect?.();
+  }
+
   const removeBackHandler = platform.os === "android"
     ? BackHandler.on("press", () => {
-      if (!keyboard()) return false;
-      toggleKeyboard();
+      if (keyboard()) {
+        toggleKeyboard();
+        return true;
+      }
+      if (!exitConfirm()) {
+        armExitConfirm();
+        return true;
+      }
+      disconnect();
       return true;
     })
     : undefined;
   cleanup(() => {
+    clearExitConfirm();
     if (typeof removeBackHandler === "function") removeBackHandler();
     if (latched().length) props.onInputReset?.();
   });
@@ -143,12 +203,26 @@ export function MobileSessionView(props: MobileSessionViewProps) {
     const token = props.backgroundToken?.() ?? 0;
     if (token !== background) {
       background = token;
+      clearExitConfirm();
       release();
       lastAction.set("后台已释放按键");
     }
   });
 
+  let lastInputReset = props.inputResetToken?.() ?? 0;
+  effect(() => {
+    const token = props.inputResetToken?.() ?? 0;
+    if (token !== lastInputReset) {
+      lastInputReset = token;
+      // Core already reset remote state; do not call onInputReset to avoid echoing input.reset.
+      controller.resetInput();
+      latched.set([]);
+      lastAction.set("输入状态已重置");
+    }
+  });
+
   function switchMode() {
+    clearExitConfirm();
     const next = mode() === "trackpad" ? "direct" : "trackpad";
     latched.set(controller.setMode(next).stickyModifiers);
     mode.set(next);
@@ -156,19 +230,53 @@ export function MobileSessionView(props: MobileSessionViewProps) {
     props.onInputReset?.();
   }
 
-  function pressKey(label: string, hid: number) {
-    const mods = controller.consumeModifiersForKey();
+  function pressKey(label: string, hid: number, extraMods: readonly StickyModifier[] = []) {
+    const consumed = controller.consumeModifiersForKey();
+    const mods = extraMods.length
+      ? [...new Set<StickyModifier>([...consumed, ...extraMods])]
+      : consumed;
     latched.set([]);
     lastAction.set([...mods, label].join(" + "));
     props.onSpecialKey?.(label, hid, mods);
   }
 
+  function sendImeText() {
+    if (composing) return;
+    const text = imeText();
+    if (!text) return;
+    imeText.set("");
+    lastAction.set("已发送文本");
+    props.onSendText?.(text);
+  }
+
+  function handleImeKeyPress(e: { key: string }) {
+    if (composing || !latched().length) return;
+    const mapped = keyMap.get(e.key.toLowerCase());
+    if (!mapped) return;
+    if (e.key.length === 1) {
+      suppressImeValue = imeText();
+    }
+    pressKey(mapped.label, mapped.hidUsage);
+  }
+
+  function handleHardwareKeyDown(e: KeyEvent) {
+    if (e.key === "Control" || e.key === "Shift" || e.key === "Alt" || e.key === "Meta") return;
+    const mapped = keyMap.get(e.key.toLowerCase());
+    if (!mapped) return;
+    const hwMods: StickyModifier[] = [];
+    if (e.modifiers.control) hwMods.push("ctrl");
+    if (e.modifiers.shift) hwMods.push("shift");
+    if (e.modifiers.alt) hwMods.push("alt");
+    if (e.modifiers.platform) hwMods.push("meta");
+    pressKey(mapped.label, mapped.hidUsage, hwMods);
+  }
+
   const keys = () => tab() === "edit" ? editing : tab() === "function" ? functions : tab() === "symbols" ? symbols : letters;
   const rail = () => windowSize().width > windowSize().height && windowSize().width >= 520;
-  const disconnect = () => { release(); props.onDisconnect?.(); };
   const quality = () => props.profile === "office" ? "清晰" : "流畅";
   return (
-    <View testID="mobile-session-view" class={rail() ? "flex-1 flex-row bg-[#070f1f]" : "flex-1 bg-[#070f1f]"}>
+    <View testID="mobile-session-view" onKeyDown={handleHardwareKeyDown}
+      class={rail() ? "flex-1 flex-row bg-[#070f1f]" : "flex-1 bg-[#070f1f]"}>
       <If when={!rail()}>
         <View class="h-14 flex-row gap-3 items-center px-4 bg-[#101e35]">
           <Icon name="bars" size={20} color="#72e6ed" />
@@ -199,8 +307,14 @@ export function MobileSessionView(props: MobileSessionViewProps) {
           </If>
           <LighthopVideoSurface testID="mobile-video-surface" class="absolute inset-0 w-full h-full"
             sessionId={props.sessionId} profile={props.profile} mode={mode()} zoomReset={zoomReset()}
+            modifierMask={modifierMaskOf(latched())}
             onVideoSize={(size) => video.set(size.width && size.height ? "playing" : "error")} />
         </View>
+        <If when={exitConfirm()}>
+          <Text testID="mobile-exit-confirm" class="text-[#ffe2a8] bg-[#2a2212] text-center px-4 py-2 text-sm">
+            再按一次返回键断开远程连接
+          </Text>
+        </If>
         <If when={!!props.notice}>
           <Text class="text-[#ffafba] text-center px-4 py-2 text-sm">{props.notice}</Text>
         </If>
@@ -224,8 +338,26 @@ export function MobileSessionView(props: MobileSessionViewProps) {
         </View>
         <If when={keyboard()}>
           <Scroll style={rail() ? { width: Math.min(352, windowSize().width * 0.46) }
-            : { height: Math.min(284, windowSize().height * 0.42) }}
+            : { height: Math.min(320, windowSize().height * 0.46) }}
             contentClass="gap-2 p-2">
+            <View class="flex-row gap-1.5 items-center">
+              <Input testID="mobile-ime-input" value={imeText()} placeholder="输入文本（发送到远端剪贴板）"
+                class="flex-1 h-10 rounded-lg bg-[#22334e] text-white text-sm px-3"
+                submitBehavior="submit"
+                onCompositionChange={(e) => { composing = e.composing; }}
+                onKeyPress={handleImeKeyPress}
+                onChange={(e) => {
+                  if (suppressImeValue !== null) {
+                    const keep = suppressImeValue;
+                    suppressImeValue = null;
+                    imeText.set(keep);
+                    return;
+                  }
+                  imeText.set(e.value);
+                }}
+                onSubmit={sendImeText} />
+              <Key id="mobile-ime-send" label="发送" press={sendImeText} />
+            </View>
             <View class="flex-row gap-1.5">
               <Key id="mobile-edit" label="常用" selected={tab() === "edit"} press={() => tab.set("edit")} />
               <Key id="mobile-letters" label="字母 / 数字" selected={tab() === "letters"} press={() => tab.set("letters")} />

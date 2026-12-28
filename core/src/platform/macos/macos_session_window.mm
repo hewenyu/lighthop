@@ -147,11 +147,17 @@
 @end
 
 @interface LHSessionWindowDelegate : NSObject <NSWindowDelegate>
+@property (nonatomic, copy) void (^onBecomeKey)(void);
 @property (nonatomic, copy) void (^onResignKey)(void);
 @property (nonatomic, copy) void (^onCloseRequest)(void);
 @end
 
 @implementation LHSessionWindowDelegate
+
+- (void)windowDidBecomeKey:(NSNotification*)notification {
+    (void)notification;
+    if (self.onBecomeKey) self.onBecomeKey();
+}
 
 - (void)windowDidResignKey:(NSNotification*)notification {
     (void)notification;
@@ -205,13 +211,6 @@ void macos_pump_daemon_app_loop(int timeout_ms) noexcept {
 
 namespace {
 
-int scroll_steps(double delta) noexcept {
-    if (delta == 0.0) return 0;
-    const long rounded = std::lround(delta);
-    if (rounded != 0) return static_cast<int>(rounded);
-    return delta > 0.0 ? 1 : -1;
-}
-
 bool modifier_flag_for_keycode(std::uint16_t keycode, NSEventModifierFlags& out_flag) noexcept {
     switch (keycode) {
         case 0x38u:
@@ -254,13 +253,11 @@ public:
             if (device_ == nil) return LH_ERR_IO;
             queue_ = [device_ newCommandQueue];
             if (queue_ == nil) return LH_ERR_IO;
-            CVMetalTextureCacheRef cache = NULL;
-            (void)CVMetalTextureCacheCreate(kCFAllocatorDefault, NULL, device_, NULL, &cache);
-            tex_cache_ = cache;
 
             closed_.store(false, std::memory_order_release);
             locked_.store(false, std::memory_order_release);
-            unlocking_ = false;
+            has_window_.store(false, std::memory_order_release);
+            is_key_window_.store(false, std::memory_order_release);
             modifiers_ = 0u;
             {
                 std::lock_guard<std::mutex> lock(event_mu_);
@@ -274,6 +271,7 @@ public:
 
             dispatch_block_t createBlock = ^{
                 macos_init_daemon_app_loop();
+                input_tracker_.on_focus_loss();
                 double max_w = 1280.0;
                 double max_h = 720.0;
                 NSScreen* screen = [NSScreen mainScreen];
@@ -337,6 +335,9 @@ public:
                 window_.contentView = view_;
 
                 delegate_ = [[LHSessionWindowDelegate alloc] init];
+                delegate_.onBecomeKey = ^{
+                    self->is_key_window_.store(true, std::memory_order_release);
+                };
                 delegate_.onResignKey = ^{
                     self->handle_resign_key();
                 };
@@ -347,10 +348,12 @@ public:
                 [window_ center];
                 [window_ makeFirstResponder:view_];
                 [window_ makeKeyAndOrderFront:nil];
+                is_key_window_.store(window_.isKeyWindow == YES, std::memory_order_release);
+                has_window_.store(window_ != nil, std::memory_order_release);
             };
             if ([NSThread isMainThread]) createBlock();
             else dispatch_sync(dispatch_get_main_queue(), createBlock);
-            return window_ != nil ? LH_OK : LH_ERR_IO;
+            return has_window_.load(std::memory_order_acquire) ? LH_OK : LH_ERR_IO;
         }
     }
 
@@ -401,7 +404,7 @@ public:
     }
 
     bool process_events(const ViewerInput& input) override {
-        if (window_ == nil || closed_.load(std::memory_order_acquire)) return false;
+        if (!has_window_.load(std::memory_order_acquire) || closed_.load(std::memory_order_acquire)) return false;
         if ([NSThread isMainThread]) {
             macos_pump_daemon_app_loop(0);
         }
@@ -410,6 +413,7 @@ public:
             std::lock_guard<std::mutex> lock(event_mu_);
             batch.swap(events_);
         }
+        bool unlocked_in_batch = false;
         for (const auto& ev : batch) {
             switch (ev.kind) {
                 case QueuedEvent::Kind::Pointer:
@@ -419,6 +423,7 @@ public:
                     if (input.key) input.key(ev.key);
                     break;
                 case QueuedEvent::Kind::Unlock:
+                    unlocked_in_batch = true;
                     if (input.unlock) input.unlock();
                     break;
                 case QueuedEvent::Kind::Reset:
@@ -426,24 +431,29 @@ public:
                     break;
             }
         }
-        return !closed_.load(std::memory_order_acquire) && window_ != nil;
+        if (unlocked_in_batch) {
+            apply_mouse_lock(false);
+        }
+        return !closed_.load(std::memory_order_acquire) && has_window_.load(std::memory_order_acquire);
     }
 
     lh_error_t set_relative_mouse_lock(bool locked) override {
         if (locked) {
-            if (window_ == nil) return LH_ERR_INVALID_STATE;
-            __block BOOL is_key = NO;
-            NSWindow* w = window_;
-            if ([NSThread isMainThread]) is_key = w.isKeyWindow;
-            else dispatch_sync(dispatch_get_main_queue(), ^{ is_key = w.isKeyWindow; });
-            if (!is_key) locked = false;
+            if (!has_window_.load(std::memory_order_acquire)) return LH_ERR_INVALID_STATE;
+            if (!is_key_window_.load(std::memory_order_acquire)) {
+                locked = false;
+            } else {
+                // Do not re-lock the pointer while an Escape/focus-loss Unlock is still queued.
+                std::lock_guard<std::mutex> lock(event_mu_);
+                for (const auto& ev : events_) {
+                    if (ev.kind == QueuedEvent::Kind::Unlock) {
+                        locked = false;
+                        break;
+                    }
+                }
+            }
         }
-        if (locked_.load(std::memory_order_acquire) == locked) return LH_OK;
-        locked_.store(locked, std::memory_order_release);
-        const CGError err = CGAssociateMouseAndMouseCursorPosition(!locked);
-        if (locked) CGDisplayHideCursor(CGMainDisplayID());
-        else CGDisplayShowCursor(CGMainDisplayID());
-        return err == kCGErrorSuccess ? LH_OK : LH_ERR_IO;
+        return apply_mouse_lock(locked);
     }
 
     void set_on_input_reset(std::function<void()> cb) override {
@@ -457,10 +467,14 @@ public:
             CGDisplayShowCursor(CGMainDisplayID());
         }
         closed_.store(true, std::memory_order_release);
+        has_window_.store(false, std::memory_order_release);
+        is_key_window_.store(false, std::memory_order_release);
         trigger_input_reset();
         if (window_ != nil) {
+            // Capture ARC handles strongly by value so async teardown never dereferences `this`.
             NSWindow* w = window_;
             LHViewerContentView* v = view_;
+            LHSessionWindowDelegate* d = delegate_;
             window_ = nil;
             view_ = nil;
             delegate_ = nil;
@@ -471,15 +485,18 @@ public:
                 v.onScroll = nil;
                 v.onKey = nil;
                 v.onFlagsChanged = nil;
+                d.onBecomeKey = nil;
+                d.onResignKey = nil;
+                d.onCloseRequest = nil;
                 w.delegate = nil;
                 [w close];
             };
-            if ([NSThread isMainThread]) closeBlock();
-            else dispatch_sync(dispatch_get_main_queue(), closeBlock);
-        }
-        if (tex_cache_ != NULL) {
-            CFRelease(tex_cache_);
-            tex_cache_ = NULL;
+            if ([NSThread isMainThread]) {
+                input_tracker_.on_focus_loss();
+                closeBlock();
+            } else {
+                dispatch_async(dispatch_get_main_queue(), closeBlock);
+            }
         }
         queue_ = nil;
         device_ = nil;
@@ -488,6 +505,14 @@ public:
     }
 
 private:
+    lh_error_t apply_mouse_lock(bool locked) noexcept {
+        if (locked_.exchange(locked, std::memory_order_acq_rel) == locked) return LH_OK;
+        const CGError err = CGAssociateMouseAndMouseCursorPosition(!locked);
+        if (locked) CGDisplayHideCursor(CGMainDisplayID());
+        else CGDisplayShowCursor(CGMainDisplayID());
+        return err == kCGErrorSuccess ? LH_OK : LH_ERR_IO;
+    }
+
     void push_event(QueuedEvent ev) {
         std::lock_guard<std::mutex> lock(event_mu_);
         events_.push_back(std::move(ev));
@@ -537,8 +562,9 @@ private:
     }
 
     void handle_scroll(double dx, double dy) {
-        const int sx = scroll_steps(dx);
-        const int sy = scroll_steps(dy);
+        std::int32_t sx = 0;
+        std::int32_t sy = 0;
+        input_tracker_.accumulate_scroll(dx, dy, 1.0, sx, sy);
         if (sx == 0 && sy == 0) return;
         QueuedEvent ev{};
         ev.kind = QueuedEvent::Kind::Pointer;
@@ -549,10 +575,10 @@ private:
     void handle_key(std::uint16_t keycode, bool down) {
         const std::uint16_t hid = macos_keycode_to_hid(keycode);
         if (hid == 0u) return;
-        if (hid == 41u && ((down && locked_.load(std::memory_order_acquire)) || (!down && unlocking_))) {
-            unlocking_ = down;
+        if (hid == 41u && ((down && locked_.load(std::memory_order_acquire)) || (!down && input_tracker_.unlocking()))) {
+            input_tracker_.set_unlocking(down);
             if (down) {
-                (void)set_relative_mouse_lock(false);
+                (void)apply_mouse_lock(false);
                 push_event(QueuedEvent{QueuedEvent::Kind::Unlock, {}, {}});
                 push_event(QueuedEvent{QueuedEvent::Kind::Reset, {}, {}});
             }
@@ -577,14 +603,15 @@ private:
     }
 
     void handle_resign_key() {
+        is_key_window_.store(false, std::memory_order_release);
         modifiers_ = 0u;
-        unlocking_ = false;
+        input_tracker_.on_focus_loss();
         if (locked_.load(std::memory_order_acquire)) {
-            (void)set_relative_mouse_lock(false);
+            (void)apply_mouse_lock(false);
             push_event(QueuedEvent{QueuedEvent::Kind::Unlock, {}, {}});
         }
+        // Keep reset queued so AppKit main thread never locks session_mu_.
         push_event(QueuedEvent{QueuedEvent::Kind::Reset, {}, {}});
-        trigger_input_reset();
     }
 
     void trigger_input_reset() noexcept {
@@ -598,14 +625,16 @@ private:
 
     id<MTLDevice> device_ = nil;
     id<MTLCommandQueue> queue_ = nil;
-    CVMetalTextureCacheRef tex_cache_ = NULL;
     NSWindow* window_ = nil;
     LHViewerContentView* view_ = nil;
     CAMetalLayer* layer_ = nil;
     LHSessionWindowDelegate* delegate_ = nil;
+    std::atomic<bool> has_window_{false};
+    std::atomic<bool> is_key_window_{false};
     std::atomic<bool> locked_{false};
     std::atomic<bool> closed_{false};
-    bool unlocking_ = false;
+    // Accessed exclusively on the AppKit main thread.
+    ViewerInputTracker input_tracker_;
     std::uint8_t modifiers_ = 0u;
     std::mutex mu_;
     std::function<void()> on_reset_;
@@ -620,10 +649,6 @@ private:
 
 std::unique_ptr<ViewerWindow> create_viewer_window() {
     return std::make_unique<MacSessionWindow>();
-}
-
-std::unique_ptr<ISessionWindow> create_platform_session_window() {
-    return create_viewer_window();
 }
 
 }

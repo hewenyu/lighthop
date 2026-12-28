@@ -9,6 +9,7 @@ import {
 class MemoryTransport implements WebSocketTransport {
   readonly sent: string[] = [];
   closed = false;
+  dispose?: () => void;
   private readonly incoming: Array<string | null> = [];
   private waiter: ((value: string | null) => void) | null = null;
   private failWaiter: ((error: Error) => void) | null = null;
@@ -281,3 +282,141 @@ test("forwards control-plane, TOFU, metrics, and clipboard events", async () => 
   expect(events[1].event).toBe("clipboard.received");
   await bridge.close();
 });
+
+test("connect times out on stalled handshakes and closes late transport", async () => {
+  const deferred: { resolve: ((t: WebSocketTransport) => void) | null } = { resolve: null };
+  let closeCalls = 0;
+  let disposeCalls = 0;
+  const lateTransport = new MemoryTransport();
+  const origClose = lateTransport.close.bind(lateTransport);
+  lateTransport.close = async () => {
+    closeCalls += 1;
+    await origClose();
+  };
+  lateTransport.dispose = () => {
+    disposeCalls += 1;
+  };
+
+  let caught: Error | null = null;
+  try {
+    await SessionBridge.connect(
+      { url: "ws://127.0.0.1:4246/ipc", token: "a".repeat(64) },
+      {
+        connectTimeoutMs: 25,
+        connector: () => new Promise<WebSocketTransport>((resolve) => {
+          deferred.resolve = resolve;
+        }),
+      },
+    );
+  } catch (err) {
+    caught = err instanceof Error ? err : new Error(String(err));
+  }
+
+  expect(caught).not.toBeNull();
+  expect(caught?.message.toLowerCase().includes("timeout") || caught?.message.toLowerCase().includes("timed out")).toBe(true);
+  deferred.resolve?.(lateTransport);
+  await new Promise<void>((resolve) => setTimeout(resolve, 20));
+  expect(closeCalls).toBe(1);
+  expect(disposeCalls).toBe(1);
+});
+
+test("readLoop failure closes and disposes transport once and isolates throwing listeners", async () => {
+  const transport = new MemoryTransport();
+  let closeCalls = 0;
+  let disposeCalls = 0;
+  const origClose = transport.close.bind(transport);
+  transport.close = async () => {
+    closeCalls += 1;
+    await origClose();
+  };
+  transport.dispose = () => {
+    disposeCalls += 1;
+  };
+
+  const earlyEvents: SessionEvent[] = [];
+  transport.pushServerMessage(
+    JSON.stringify({ v: 1, event: "session.input_reset", seq: "1", reason: "early" }),
+  );
+  const bridge = await SessionBridge.connect(
+    { url: "ws://127.0.0.1:4247/ipc", token: "b".repeat(64) },
+    {
+      connector: async () => transport,
+      onEvent: (event: SessionEvent) => {
+        earlyEvents.push(event);
+      },
+    },
+  );
+
+  const seen: string[] = [];
+  bridge.onEvent(() => {
+    throw new Error("boom listener");
+  });
+  bridge.onEvent((event) => {
+    seen.push(event.seq);
+  });
+
+  transport.pushServerMessage(
+    JSON.stringify({ v: 1, event: "session.input_reset", seq: "2", reason: "after_throw" }),
+  );
+  transport.pushServerMessage(
+    JSON.stringify({ v: 1, event: "session.input_reset", seq: "3", reason: "still_alive" }),
+  );
+  await new Promise<void>((resolve) => setTimeout(resolve, 10));
+  expect(earlyEvents.length).toBeGreaterThanOrEqual(1);
+  expect(seen).toEqual(["2", "3"]);
+
+  transport.disconnect(new Error("read failed"));
+  await new Promise<void>((resolve) => setTimeout(resolve, 10));
+  expect(bridge.isClosed).toBe(true);
+  expect(closeCalls).toBe(1);
+  expect(disposeCalls).toBe(1);
+
+  await bridge.close();
+  expect(closeCalls).toBe(1);
+  expect(disposeCalls).toBe(1);
+});
+
+test("connectDevice uses 15000ms timeout and sends session.disconnect on timeout", async () => {
+  const transport = new MemoryTransport();
+  const bridge = await SessionBridge.connect(
+    { url: "ws://127.0.0.1:4248/ipc", token: "c".repeat(64) },
+    { connector: async () => transport },
+  );
+
+  const realSetTimeout = globalThis.setTimeout;
+  const realClearTimeout = globalThis.clearTimeout;
+  const timerState: { delay: number; fire: (() => void) | null } = { delay: -1, fire: null };
+  globalThis.setTimeout = ((fn: (...args: any[]) => void, delay?: number) => {
+    if (delay !== undefined && delay >= 5000) {
+      timerState.delay = delay;
+      timerState.fire = () => fn();
+      return 999999;
+    }
+    return realSetTimeout(fn, delay);
+  }) as typeof setTimeout;
+  globalThis.clearTimeout = ((id: number | undefined) => {
+    if (id !== 999999) realClearTimeout(id);
+  }) as typeof clearTimeout;
+
+  let caught: Error | null = null;
+  try {
+    const connectPromise = bridge.connectDevice("dev-host-1", "office");
+    expect(timerState.delay).toBe(15000);
+    expect(timerState.fire).not.toBeNull();
+    timerState.fire?.();
+    await connectPromise;
+  } catch (err) {
+    caught = err instanceof Error ? err : new Error(String(err));
+  } finally {
+    globalThis.setTimeout = realSetTimeout;
+    globalThis.clearTimeout = realClearTimeout;
+  }
+
+  expect(caught).not.toBeNull();
+  expect(caught?.message).toBe("IPC request timed out: devices.connect");
+  const methods = transport.sent.map((raw) => (JSON.parse(raw) as { method: string }).method);
+  expect(methods).toContain("devices.connect");
+  expect(methods).toContain("session.disconnect");
+  await bridge.close();
+});
+

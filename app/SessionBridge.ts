@@ -141,7 +141,12 @@ export type WebSocketConnector = (
 export interface SessionBridgeOptions {
   connector?: WebSocketConnector;
   requestTimeoutMs?: number;
+  connectTimeoutMs?: number;
+  onEvent?: (event: SessionEvent) => void;
 }
+
+const DEFAULT_CONNECT_TIMEOUT_MS = 5000;
+const CONNECT_DEVICE_TIMEOUT_MS = 15000;
 
 export class IpcRpcError extends Error {
   readonly code: number;
@@ -198,6 +203,21 @@ export function readEndpointFromEnv(): IpcEndpointConfig | null {
   }
 }
 
+function disposeTransportQuietly(transport: WebSocketTransport): Promise<void> {
+  return (async () => {
+    try {
+      await transport.close(1000, "client close");
+    } catch {
+      void 0;
+    }
+    try {
+      transport.dispose?.();
+    } catch {
+      void 0;
+    }
+  })();
+}
+
 interface PendingRequest {
   resolve: (value: unknown) => void;
   reject: (error: Error) => void;
@@ -211,11 +231,19 @@ export class SessionBridge {
   private readonly listeners = new Set<(event: SessionEvent) => void>();
   private nextId = 1;
   private closed = false;
+  private closePromise: Promise<void> | null = null;
   private readonly closedListeners = new Set<() => void>();
 
-  private constructor(transport: WebSocketTransport, defaultTimeoutMs: number) {
+  private constructor(
+    transport: WebSocketTransport,
+    defaultTimeoutMs: number,
+    onEvent?: (event: SessionEvent) => void,
+  ) {
     this.transport = transport;
     this.defaultTimeoutMs = defaultTimeoutMs;
+    if (onEvent) {
+      this.listeners.add(onEvent);
+    }
     void this.readLoop();
   }
 
@@ -227,12 +255,38 @@ export class SessionBridge {
     const connector: WebSocketConnector =
       options?.connector ??
       ((url, connectOptions) => connectWebSocket(url, connectOptions));
-    const transport = await connector(endpoint.url, {
-      headers: {
-        Authorization: `Bearer ${endpoint.token}`,
-      },
+    const connectTimeoutMs = options?.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS;
+    const transport = await new Promise<WebSocketTransport>((resolve, reject) => {
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        reject(new Error("SessionBridge connect timed out"));
+      }, connectTimeoutMs);
+
+      connector(endpoint.url, {
+        headers: {
+          Authorization: `Bearer ${endpoint.token}`,
+        },
+      }).then(
+        (opened) => {
+          if (settled) {
+            void disposeTransportQuietly(opened);
+            return;
+          }
+          settled = true;
+          clearTimeout(timer);
+          resolve(opened);
+        },
+        (err: unknown) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          reject(err instanceof Error ? err : new Error(String(err)));
+        },
+      );
     });
-    return new SessionBridge(transport, options?.requestTimeoutMs ?? 5000);
+    return new SessionBridge(transport, options?.requestTimeoutMs ?? 5000, options?.onEvent);
   }
 
   get isClosed(): boolean {
@@ -370,7 +424,19 @@ export class SessionBridge {
     if (options?.disableP2p !== undefined) {
       params.disableP2p = options.disableP2p;
     }
-    return this.request<SessionMetricsSnapshot>("devices.connect", params, 10000);
+    const timeoutMs = Math.max(CONNECT_DEVICE_TIMEOUT_MS, this.defaultTimeoutMs);
+    return this.request<SessionMetricsSnapshot>("devices.connect", params, timeoutMs).catch(
+      (err: unknown) => {
+        if (
+          !this.closed &&
+          err instanceof Error &&
+          err.message === "IPC request timed out: devices.connect"
+        ) {
+          void this.disconnectRemoteSession().catch(() => {});
+        }
+        throw err;
+      },
+    );
   }
 
   sendClipboard(text: string): Promise<{ sent: boolean }> {
@@ -433,20 +499,15 @@ export class SessionBridge {
   }
 
   async close(): Promise<void> {
-    if (this.closed) {
-      return;
-    }
     this.failAllAndClear(new Error("SessionBridge closed"));
-    try {
-      await this.transport.close(1000, "client close");
-    } catch {
-      void 0;
+    await this.cleanupTransport();
+  }
+
+  private cleanupTransport(): Promise<void> {
+    if (!this.closePromise) {
+      this.closePromise = disposeTransportQuietly(this.transport);
     }
-    try {
-      this.transport.dispose?.();
-    } catch {
-      void 0;
-    }
+    return this.closePromise;
   }
 
   private async readLoop(): Promise<void> {
@@ -502,12 +563,19 @@ export class SessionBridge {
     if (message.v === 1 && typeof message.event === "string") {
       const event = message as unknown as SessionEvent;
       for (const listener of [...this.listeners]) {
-        listener(event);
+        try {
+          listener(event);
+        } catch {
+          void 0;
+        }
       }
     }
   }
 
   private failAllAndClear(error: Error): void {
+    if (this.closed) {
+      return;
+    }
     this.closed = true;
     for (const [id, entry] of this.pending.entries()) {
       clearTimeout(entry.timer);
@@ -515,7 +583,15 @@ export class SessionBridge {
       entry.reject(error);
     }
     this.listeners.clear();
-    for (const listener of this.closedListeners) listener();
+    const onClose = [...this.closedListeners];
     this.closedListeners.clear();
+    for (const listener of onClose) {
+      try {
+        listener();
+      } catch {
+        void 0;
+      }
+    }
+    void this.cleanupTransport();
   }
 }

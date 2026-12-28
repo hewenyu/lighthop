@@ -200,6 +200,13 @@ int main() {
         vi.unlock = [&]() { ++unlocks; };
         viewer->set_on_input_reset(vi.reset);
 
+        auto pump_until = [&](auto pred) {
+            for (int i = 0; i < 100 && !pred(); ++i) {
+                (void)viewer->process_events(vi);
+                if (!pred()) ::Sleep(5u);
+            }
+        };
+
         (void)::PostMessageW(hwnd, WM_SETFOCUS, 0u, 0);
         const LPARAM mid_lp = MAKELPARAM(cw / 2, ch / 2);
         (void)::PostMessageW(hwnd, WM_MOUSEMOVE, 0u, mid_lp);
@@ -208,6 +215,7 @@ int main() {
         (void)::PostMessageW(hwnd, WM_MOUSEWHEEL, MAKEWPARAM(0, WHEEL_DELTA), 0);
         (void)::PostMessageW(hwnd, WM_KEYDOWN, 'C', static_cast<LPARAM>(0x2Eu << 16));
         (void)::PostMessageW(hwnd, WM_KEYUP, 'C', static_cast<LPARAM>((0x2Eu << 16) | (1u << 31)));
+        pump_until([&]() { return ptr_events.size() >= 4u && key_events.size() >= 2u; });
         CHECK(viewer->process_events(vi));
         CHECK(ptr_events.size() >= 4u);
         CHECK(key_events.size() == 2u && key_events[0].hid_usage == 6u && key_events[0].pressed && !key_events[1].pressed);
@@ -215,16 +223,23 @@ int main() {
         CHECK(viewer->set_relative_mouse_lock(true) == LH_OK);
         (void)::PostMessageW(hwnd, WM_KEYDOWN, VK_ESCAPE, static_cast<LPARAM>(0x01u << 16));
         (void)::PostMessageW(hwnd, WM_KEYUP, VK_ESCAPE, static_cast<LPARAM>((0x01u << 16) | (1u << 31)));
+        pump_until([&]() { return unlocks >= 1 && resets >= 1; });
         CHECK(viewer->process_events(vi));
         CHECK(unlocks == 1 && resets >= 1);
 
         const int resets_before_blur = resets;
         (void)::PostMessageW(hwnd, WM_KILLFOCUS, 0u, 0);
+        pump_until([&]() { return resets > resets_before_blur; });
         CHECK(viewer->process_events(vi));
         CHECK(resets > resets_before_blur);
 
         (void)::PostMessageW(hwnd, WM_CLOSE, 0u, 0);
-        CHECK(!viewer->process_events(vi));
+        bool still_open = true;
+        for (int i = 0; i < 100 && still_open; ++i) {
+            still_open = viewer->process_events(vi);
+            if (still_open) ::Sleep(5u);
+        }
+        CHECK(!still_open);
         viewer->close();
     }
 

@@ -1,4 +1,5 @@
 import { expect, open, test } from "nsh/test";
+import { parseEventSeq, resolveMainRoute, SessionSyncGuard } from "./sessionSync";
 
 test("compact sign-in keeps diagnostics out of the way and cannot save to a missing core", async () => {
   const app = await open("./App.tsx", { width: 360, height: 720 });
@@ -221,3 +222,91 @@ test("macOS host permission guide covers all 3 missing permission combinations a
   expect(ctrlOnlyApp.shows("id:host-permission-guide")).toBe(false);
   expect(ctrlOnlyApp.texts()).toContain("仅作为主控端");
 });
+
+test("SessionSyncGuard enforces monotonic BigInt seq ordering and epoch guards", () => {
+  const sync = new SessionSyncGuard();
+  expect(parseEventSeq("9007199254740993")).toBe(9007199254740993n);
+  expect(parseEventSeq("bad")).toBeNull();
+
+  expect(sync.acceptEventSeq("9007199254740993")).toBe(true);
+  expect(sync.acceptEventSeq("9007199254740993")).toBe(false);
+  expect(sync.acceptEventSeq("9007199254740992")).toBe(false);
+  expect(sync.acceptEventSeq("9007199254740994")).toBe(true);
+  expect(sync.acceptEventSeq(undefined)).toBe(true);
+
+  sync.resetForConnection();
+  expect(sync.acceptEventSeq("1")).toBe(true);
+
+  const refresh = sync.beginRefresh();
+  sync.invalidateRefresh();
+  expect(sync.isLatestRefresh(refresh)).toBe(false);
+
+  const host = sync.beginHostUpdate();
+  sync.invalidateHostUpdate();
+  expect(sync.isLatestHostEpoch(host)).toBe(false);
+
+  const auth = sync.currentAuthEpoch();
+  sync.invalidateAuth();
+  expect(sync.isLatestAuthEpoch(auth)).toBe(false);
+
+  const attempt = sync.beginSessionAttempt();
+  const metricsVer = sync.currentMetricsVersion();
+  sync.recordMetricsUpdate();
+  expect(sync.isLatestMetricsVersion(metricsVer)).toBe(false);
+  sync.beginSessionAttempt();
+  expect(sync.isLatestSessionAttempt(attempt)).toBe(false);
+});
+
+test("resolveMainRoute returns one mutually exclusive route with TOFU alert highest priority", () => {
+  expect(resolveMainRoute({ alert: true, settings: true, inSession: true })).toBe("tofu");
+  expect(resolveMainRoute({ alert: false, settings: true, inSession: true })).toBe("settings");
+  expect(resolveMainRoute({ alert: false, settings: false, inSession: true })).toBe("session");
+  expect(resolveMainRoute({ alert: false, settings: false, inSession: false })).toBe("devices");
+});
+
+test("TrustPrompt resets confirmation checkbox when fingerprint changes for the same deviceId", async () => {
+  const app = await open("./e2e/tofu-prompt.fixture.tsx", {
+    platform: "android",
+    width: 390,
+    height: 844,
+  });
+  expect(app.shows("id:tofu-modal")).toBe(true);
+  expect(app.enabled("id:tofu-accept")).toBe(false);
+  await app.press("id:tofu-confirm-checkbox");
+  expect(app.enabled("id:tofu-accept")).toBe(true);
+
+  const rotatedReceived = "cc".repeat(32);
+  await app.host.send("test.tofu", {
+    v: 1,
+    event: "session.tofu_mismatch",
+    seq: "2",
+    targetDeviceId: "dev-host-1",
+    expectedPubkeyHex: "aa".repeat(32),
+    receivedPubkeyHex: rotatedReceived,
+  });
+  await app.waitFor(rotatedReceived);
+  expect(app.enabled("id:tofu-accept")).toBe(false);
+  expect(app.texts()).toContain("resolved:none");
+
+  await app.press("id:tofu-confirm-checkbox");
+  expect(app.enabled("id:tofu-accept")).toBe(true);
+  const rotatedExpected = "dd".repeat(32);
+  await app.host.send("test.tofu", {
+    v: 1,
+    event: "session.tofu_mismatch",
+    seq: "3",
+    targetDeviceId: "dev-host-1",
+    expectedPubkeyHex: rotatedExpected,
+    receivedPubkeyHex: rotatedReceived,
+  });
+  await app.waitFor(rotatedExpected);
+  expect(app.enabled("id:tofu-accept")).toBe(false);
+  expect(app.texts()).toContain("resolved:none");
+
+  await app.press("id:tofu-confirm-checkbox");
+  expect(app.enabled("id:tofu-accept")).toBe(true);
+  await app.press("id:tofu-accept");
+  await app.waitFor(`text:resolved:accept:${rotatedReceived}`);
+});
+
+
