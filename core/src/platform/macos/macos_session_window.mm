@@ -347,6 +347,7 @@ public:
                 window_.delegate = delegate_;
                 [window_ center];
                 [window_ makeFirstResponder:view_];
+                [NSApp activate];
                 [window_ makeKeyAndOrderFront:nil];
                 is_key_window_.store(window_.isKeyWindow == YES, std::memory_order_release);
                 has_window_.store(window_ != nil, std::memory_order_release);

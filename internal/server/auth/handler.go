@@ -453,7 +453,8 @@ func (s *Service) handleRefresh(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	familyID, famErr := s.store.GetRefreshTokenFamily(r.Context(), refreshHash)
-	if famErr == nil {
+	knownToken := famErr == nil
+	if knownToken {
 		if allowed, retryAfter := s.rateLimiter.CheckRefreshFamily(familyID, now); !allowed {
 			w.Header().Set("Retry-After", strconv.Itoa(retryAfter))
 			writeError(w, http.StatusTooManyRequests, "rate_limited", "too many token rotations")
@@ -500,7 +501,9 @@ func (s *Service) handleRefresh(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if errors.Is(err, store.ErrNotFound) {
-			s.rateLimiter.RecordRefreshFailure(clientKey, refreshHash, s.clock().UTC())
+			if !knownToken {
+				s.rateLimiter.RecordRefreshFailure(clientKey, refreshHash, s.clock().UTC())
+			}
 			writeError(w, http.StatusUnauthorized, "invalid_token", "invalid or expired token")
 			return
 		}

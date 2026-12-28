@@ -89,9 +89,18 @@ bool is_valid_relay_policy(std::string_view policy) noexcept {
     return policy == "p2p_only" || policy == "public_fallback" || policy == "private_relay";
 }
 
-void send_session_bye(control::ControlClient& client, std::string_view session_id, std::string_view peer_id) {
-    const std::string bye = "{\"type\":\"signal.bye\",\"session_id\":" + ipc_json::escape_string(session_id)
-        + ",\"target_device_id\":" + ipc_json::escape_string(peer_id) + "}";
+void send_session_bye(
+    control::ControlClient& client,
+    std::string_view session_id,
+    std::string_view peer_id,
+    std::string_view reason = {}
+) {
+    std::string bye = "{\"type\":\"signal.bye\",\"session_id\":" + ipc_json::escape_string(session_id)
+        + ",\"target_device_id\":" + ipc_json::escape_string(peer_id);
+    if (!reason.empty()) {
+        bye += ",\"reason\":" + ipc_json::escape_string(reason);
+    }
+    bye.push_back('}');
     (void)client.send_signal_json(bye);
 }
 
@@ -302,8 +311,12 @@ void ControlRuntime::ensure_keystore_and_identity_locked() {
         keystore_ = std::make_shared<crypto::SealedFileKeyStore>(state_dir_, use_keychain);
     }
     if (!identity_loaded_) {
-        if (keystore_->load_or_create_device_identity(kDeviceSlot, identity_) == LH_OK) {
+        const lh_error_t id_rc = keystore_->load_or_create_device_identity(kDeviceSlot, identity_);
+        if (id_rc == LH_OK) {
             identity_loaded_ = true;
+            identity_error_ = LH_OK;
+        } else {
+            identity_error_ = id_rc;
         }
         std::vector<std::uint8_t> raw_id;
         bool found = false;
@@ -396,6 +409,7 @@ lh_error_t ControlRuntime::configure_server(const ControlRuntimeConfig& cfg, Run
         client_.reset();
         keystore_.reset();
         identity_loaded_ = false;
+        identity_error_ = LH_OK;
         device_id_.clear();
         state_dir_ = cfg.state_dir;
     }
@@ -407,6 +421,7 @@ lh_error_t ControlRuntime::configure_server(const ControlRuntimeConfig& cfg, Run
     can_host_ = cfg.can_host.value_or(cfg.desktop);
 #endif
     ensure_keystore_and_identity_locked();
+    if (!identity_loaded_) return identity_error_ != LH_OK ? identity_error_ : LH_ERR_CRYPTO;
     const lh_error_t rc = client_->configure_server(cfg.server_url, tls);
     if (rc != LH_OK) return rc;
     server_url_ = client_->server_url();
@@ -759,10 +774,19 @@ void ControlRuntime::handle_signal_event(const control::SignalEvent& ev) {
                 && (ev.from_device_id.empty() || pending_connecting_peer_.empty()
                     || ev.from_device_id == pending_connecting_peer_)) {
                 pending_connecting_bye_ = true;
+                pending_connecting_bye_reason_ = ev.reason;
                 pending_answer_.ready = true;
                 pending_answer_.session_id = ev.session_id;
-                pending_answer_.error_code = ev.reason.empty() ? "ERR_PEER_DISCONNECTED" : ev.reason;
-                pending_answer_.error_message = "peer ended session";
+                if (ev.reason == "handshake_timeout") {
+                    pending_answer_.error_code = "ERR_TIMEOUT";
+                    pending_answer_.error_message = "handshake timed out";
+                } else if (ev.reason.empty() || ev.reason == "peer_disconnected") {
+                    pending_answer_.error_code = "ERR_PEER_DISCONNECTED";
+                    pending_answer_.error_message = "peer ended session";
+                } else {
+                    pending_answer_.error_code = ev.reason;
+                    pending_answer_.error_message = "peer ended session";
+                }
                 cancel_connect_.store(true, std::memory_order_release);
                 sig_cv_.notify_all();
             }
@@ -959,10 +983,11 @@ void ControlRuntime::handle_incoming_offer(const control::SignalEvent& ev) {
         host_t->close();
         return;
     }
-    if (host_t->perform_handshake_host(authorizer, 3500, &cancel_offer_) != LH_OK ||
+    const lh_error_t hrc = host_t->perform_handshake_host(authorizer, 3500, &cancel_offer_);
+    if (hrc != LH_OK ||
         !start_session_pump(host_t, "host", ev.from_device_id, generation, ev.session_id, profile, desktop)) {
         if (!cancel_offer_.load(std::memory_order_acquire) && !shutting_down_.load(std::memory_order_acquire)) {
-            send_session_bye(*c, ev.session_id, ev.from_device_id);
+            send_session_bye(*c, ev.session_id, ev.from_device_id, hrc == LH_ERR_TIMEOUT ? "handshake_timeout" : std::string_view{});
         }
         host_t->close();
     }
@@ -1573,6 +1598,7 @@ lh_error_t ControlRuntime::connect_device(
         std::string& sid;
         std::string& peer;
         bool& bye;
+        std::string& bye_reason;
         const std::string& expected_sid;
         bool active = true;
         void clear() noexcept {
@@ -1583,6 +1609,7 @@ lh_error_t ControlRuntime::connect_device(
                 sid.clear();
                 peer.clear();
                 bye = false;
+                bye_reason.clear();
             }
         }
         ~PendingConnectGuard() noexcept { clear(); }
@@ -1592,9 +1619,11 @@ lh_error_t ControlRuntime::connect_device(
         pending_connecting_sid_ = sid_hex;
         pending_connecting_peer_.assign(target_device_id);
         pending_connecting_bye_ = false;
+        pending_connecting_bye_reason_.clear();
         pending_answer_ = {};
     }
-    PendingConnectGuard pending_guard{sig_mu_, pending_connecting_sid_, pending_connecting_peer_, pending_connecting_bye_, sid_hex};
+    PendingConnectGuard pending_guard{
+        sig_mu_, pending_connecting_sid_, pending_connecting_peer_, pending_connecting_bye_, pending_connecting_bye_reason_, sid_hex};
 
     const std::string prof = (profile == "gaming") ? "gaming" : "office";
     const auto offer_cands = gather_p2p_candidates(*ctrl_t, relay_udp_cfg, disable_p2p, p2p_override_port);
@@ -1642,6 +1671,10 @@ lh_error_t ControlRuntime::connect_device(
     if (!ans.error_code.empty()) {
         pending_guard.clear();
         ctrl_t->close();
+        if (ans.error_code == "ERR_TIMEOUT") {
+            out_error_code = "ERR_TIMEOUT";
+            return LH_ERR_TIMEOUT;
+        }
         if (ans.error_code == "ERR_HOST_BUSY" || ans.error_code == "host_busy") {
             out_error_code = "ERR_HOST_BUSY";
             broadcast_event("session.error", "\"code\":\"ERR_HOST_BUSY\",\"targetDeviceId\":" + ipc_json::escape_string(target_device_id));
@@ -1679,9 +1712,11 @@ lh_error_t ControlRuntime::connect_device(
     crypto::TofuResult tofu{};
     const lh_error_t hrc = ctrl_t->perform_handshake_controller(*ks, tofu, 3500, &cancel_connect_);
     bool bye_during_hs = false;
+    std::string bye_reason;
     {
         std::lock_guard<std::mutex> lock(sig_mu_);
         bye_during_hs = pending_connecting_bye_;
+        bye_reason = pending_connecting_bye_reason_;
     }
     pending_guard.clear();
     if (hrc == LH_ERR_PEER_KEY_MISMATCH) {
@@ -1705,8 +1740,14 @@ lh_error_t ControlRuntime::connect_device(
         ctrl_t->close();
         send_session_bye(*c, sid_hex, target_device_id);
         if (bye_during_hs) {
+            if (bye_reason == "handshake_timeout") {
+                out_error_code = "ERR_TIMEOUT";
+                return LH_ERR_TIMEOUT;
+            }
             out_error_code = "ERR_PEER_DISCONNECTED";
-        } else if (!cancel_connect_.load(std::memory_order_acquire)) {
+            return (hrc == LH_ERR_INVALID_STATE) ? LH_ERR_HANDSHAKE_FAILED : hrc;
+        }
+        if (!cancel_connect_.load(std::memory_order_acquire)) {
             out_error_code = "ERR_HANDSHAKE_FAILED";
         }
         return hrc;

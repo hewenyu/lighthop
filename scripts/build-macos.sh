@@ -280,17 +280,32 @@ notarize_and_staple() {
   xcrun stapler validate "$staple_path"
 }
 
+codesign_timestamp() {
+  local attempt delay=2
+  for attempt in 1 2 3 4; do
+    if codesign "$@"; then
+      return 0
+    fi
+    if [[ "$attempt" -eq 4 ]]; then
+      return 1
+    fi
+    echo "codesign --timestamp failed (attempt $attempt/4), retrying in ${delay}s..." >&2
+    sleep "$delay"
+    delay=$((delay * 2))
+  done
+}
+
 if [[ "$sign_mode" == "developer-id" ]]; then
   if [[ -d "$app/Contents/Frameworks" ]]; then
     while IFS= read -r -d '' fw; do
-      codesign --force --sign "$sign_hash" --keychain "$KILN_KEYCHAIN" --options runtime --timestamp "$fw"
+      codesign_timestamp --force --sign "$sign_hash" --keychain "$KILN_KEYCHAIN" --options runtime --timestamp "$fw"
     done < <(find "$app/Contents/Frameworks" -maxdepth 1 -type f -name "*.dylib" -print0)
   fi
-  codesign --force --sign "$sign_hash" --keychain "$KILN_KEYCHAIN" --options runtime --timestamp \
+  codesign_timestamp --force --sign "$sign_hash" --keychain "$KILN_KEYCHAIN" --options runtime --timestamp \
     --identifier io.github.hewenyu.lighthop.daemon "$app/Contents/MacOS/lighthop_ipc_daemon"
-  codesign --force --sign "$sign_hash" --keychain "$KILN_KEYCHAIN" --options runtime --timestamp \
+  codesign_timestamp --force --sign "$sign_hash" --keychain "$KILN_KEYCHAIN" --options runtime --timestamp \
     --identifier io.github.hewenyu.lighthop.ui "$app/Contents/MacOS/lighthop-ui"
-  codesign --force --sign "$sign_hash" --keychain "$KILN_KEYCHAIN" --options runtime --timestamp "$app"
+  codesign_timestamp --force --sign "$sign_hash" --keychain "$KILN_KEYCHAIN" --options runtime --timestamp "$app"
   codesign --verify --deep --strict --verbose=2 "$app"
   touch "$app"
 
@@ -320,7 +335,7 @@ hdiutil create -quiet -volname "Lighthop" -srcfolder "$dmg_stage" -fs HFS+ -form
 rm -rf "$dmg_stage"
 
 if [[ "$sign_mode" == "developer-id" ]]; then
-  codesign --force --sign "$sign_hash" --keychain "$KILN_KEYCHAIN" --timestamp "$dmg"
+  codesign_timestamp --force --sign "$sign_hash" --keychain "$KILN_KEYCHAIN" --timestamp "$dmg"
   notarize_and_staple "$dmg" "$dmg" "$out/notary-dmg.json"
   codesign --verify --verbose=2 "$dmg"
   spctl --assess --type open --context context:primary-signature --verbose "$dmg"

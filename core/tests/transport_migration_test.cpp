@@ -318,12 +318,12 @@ std::string find_go_binary(const char* env_name, const std::string& bin_name, co
     const std::string ext;
 #endif
     const auto cached = repo_root / "build" / "bin" / (bin_name + ext);
-    if (std::filesystem::exists(cached)) return cached.string();
     std::filesystem::create_directories(cached.parent_path());
     const std::string cmd = "go build -C \"" + repo_root.string() + "\" -o \"" + cached.string() + "\" " + pkg_path;
     if (std::system(cmd.c_str()) == 0 && std::filesystem::exists(cached)) {
         return cached.string();
     }
+    if (std::filesystem::exists(cached)) return cached.string();
     return {};
 }
 

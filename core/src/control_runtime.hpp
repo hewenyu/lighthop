@@ -192,6 +192,7 @@ private:
     std::string relay_policy_ = "public_fallback";
     crypto::Ed25519KeyPair identity_;
     bool identity_loaded_ = false;
+    lh_error_t identity_error_ = LH_OK;
     std::shared_ptr<crypto::IKeyStore> keystore_;
     std::shared_ptr<control::ControlClient> client_;
 
@@ -200,6 +201,7 @@ private:
     std::string pending_connecting_sid_;
     std::string pending_connecting_peer_;
     bool pending_connecting_bye_ = false;
+    std::string pending_connecting_bye_reason_;
     PendingOffer pending_answer_;
 
     std::atomic<bool> cancel_connect_{false};
