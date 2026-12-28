@@ -15,6 +15,7 @@
 #include <thread>
 
 #ifdef __linux__
+#include <cerrno>
 #include <poll.h>
 #include <unistd.h>
 #endif
@@ -55,6 +56,9 @@ int main(int argc, char** argv) {
 
     std::signal(SIGINT, handle_signal);
     std::signal(SIGTERM, handle_signal);
+#ifndef _WIN32
+    std::signal(SIGPIPE, SIG_IGN);
+#endif
 
     lh_engine_config_t config{};
     config.struct_size = static_cast<std::uint32_t>(sizeof(config));
@@ -79,13 +83,27 @@ int main(int argc, char** argv) {
 
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(max_lifetime_ms);
 #ifdef __linux__
-    pollfd input{STDIN_FILENO, POLLIN, 0};
     while (!g_signal_stop.load(std::memory_order_acquire)
         && (until_stdin_closes || std::chrono::steady_clock::now() < deadline)) {
-        if (::poll(&input, 1, 50) < 0) break;
-        if (input.revents != 0) {
-            char data[256];
-            if ((input.revents & POLLIN) == 0 || ::read(STDIN_FILENO, data, sizeof(data)) <= 0) break;
+        if (until_stdin_closes) {
+            pollfd input{STDIN_FILENO, POLLIN, 0};
+            const int rc = ::poll(&input, 1, 50);
+            if (rc < 0) {
+                if (errno == EINTR) continue;
+                break;
+            }
+            if (rc > 0 && input.revents != 0) {
+                if ((input.revents & POLLIN) == 0) break;
+                char data[256];
+                const ssize_t n = ::read(STDIN_FILENO, data, sizeof(data));
+                if (n == 0) break;
+                if (n < 0) {
+                    if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
+                    break;
+                }
+            }
+        } else {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
         }
     }
 #else
@@ -95,15 +113,17 @@ int main(int argc, char** argv) {
         bool stdin_closed = false;
     };
     auto watcher_state = std::make_shared<WatcherState>();
-
-    std::thread stdin_watcher([watcher_state]() {
-        while (std::fgetc(stdin) != EOF) {}
-        {
-            std::lock_guard<std::mutex> lock(watcher_state->mu);
-            watcher_state->stdin_closed = true;
-        }
-        watcher_state->cv.notify_all();
-    });
+    std::thread stdin_watcher;
+    if (until_stdin_closes) {
+        stdin_watcher = std::thread([watcher_state]() {
+            while (std::fgetc(stdin) != EOF) {}
+            {
+                std::lock_guard<std::mutex> lock(watcher_state->mu);
+                watcher_state->stdin_closed = true;
+            }
+            watcher_state->cv.notify_all();
+        });
+    }
 
 #if defined(__APPLE__) && (!defined(TARGET_OS_IPHONE) || !TARGET_OS_IPHONE)
     lighthop::platform::macos_init_daemon_app_loop();
@@ -123,18 +143,34 @@ int main(int argc, char** argv) {
         }
     }
 
-    bool should_join = false;
-    {
-        std::lock_guard<std::mutex> lock(watcher_state->mu);
-        should_join = watcher_state->stdin_closed;
-    }
-    if (should_join) {
-        stdin_watcher.join();
-    } else {
-        stdin_watcher.detach();
+    if (stdin_watcher.joinable()) {
+        bool should_join = false;
+        {
+            std::lock_guard<std::mutex> lock(watcher_state->mu);
+            should_join = watcher_state->stdin_closed;
+        }
+        if (should_join) {
+            stdin_watcher.join();
+        } else {
+            stdin_watcher.detach();
+        }
     }
 #endif
+#if defined(__APPLE__) && (!defined(TARGET_OS_IPHONE) || !TARGET_OS_IPHONE)
+    // Run teardown off the main thread so AppKit main-queue viewer cleanup cannot deadlock.
+    std::atomic<bool> destroyed{false};
+    std::thread destroyer([engine, &destroyed]() {
+        (void)lh_ipc_stop(engine);
+        (void)lh_engine_destroy(engine);
+        destroyed.store(true, std::memory_order_release);
+    });
+    while (!destroyed.load(std::memory_order_acquire)) {
+        lighthop::platform::macos_pump_daemon_app_loop(20);
+    }
+    destroyer.join();
+#else
     (void)lh_ipc_stop(engine);
     (void)lh_engine_destroy(engine);
+#endif
     return 0;
 }

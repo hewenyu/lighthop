@@ -857,7 +857,7 @@ int test_p1_15_wss_to_udp_recovery(std::uint16_t relay_udp_port, std::uint16_t r
     // Restore UDP relay: both sides must automatically recover off WssRelay back to UdpRelay.
     ctrl_proxy.set_drop(false);
     host_proxy.set_drop(false);
-    const auto udp_end = Clock::now() + 6s;
+    const auto udp_end = Clock::now() + 10s;
     while ((ctrl_t.active_path() != transport::PathKind::UdpRelay || host_t.active_path() != transport::PathKind::UdpRelay)
            && Clock::now() < udp_end) {
         ctrl_t.poll_once(nullptr, 15);

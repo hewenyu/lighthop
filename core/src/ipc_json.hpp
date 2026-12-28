@@ -28,8 +28,10 @@ public:
     Value() : data_(nullptr) {}
     explicit Value(std::nullptr_t) : data_(nullptr) {}
     explicit Value(bool value) : data_(value) {}
-    explicit Value(std::int64_t value) : data_(value) {}
-    explicit Value(double value) : data_(value) {}
+    explicit Value(std::int64_t value, std::string raw_number = {})
+        : data_(value), raw_number_(std::move(raw_number)) {}
+    explicit Value(double value, std::string raw_number = {})
+        : data_(value), raw_number_(std::move(raw_number)) {}
     explicit Value(std::string value) : data_(std::move(value)) {}
     explicit Value(Array value) : data_(std::move(value)) {}
     explicit Value(Object value) : data_(std::move(value)) {}
@@ -45,20 +47,24 @@ public:
     bool as_bool() const { return std::get<bool>(data_); }
     std::int64_t as_int() const { return std::get<std::int64_t>(data_); }
     double as_double() const { return std::get<double>(data_); }
+    const std::string& raw_number() const noexcept { return raw_number_; }
     const std::string& as_string() const { return std::get<std::string>(data_); }
     const Array& as_array() const { return std::get<Array>(data_); }
     const Object& as_object() const { return std::get<Object>(data_); }
 
     const Value* find(std::string_view key) const noexcept {
         if (!is_object()) return nullptr;
-        for (const auto& entry : as_object().entries) {
-            if (entry.first == key) return &entry.second;
+        const auto& entries = as_object().entries;
+        // Last-key-wins on duplicate object keys to match JS/Go JSON semantics.
+        for (auto it = entries.rbegin(); it != entries.rend(); ++it) {
+            if (it->first == key) return &it->second;
         }
         return nullptr;
     }
 
 private:
     std::variant<std::nullptr_t, bool, std::int64_t, double, std::string, Array, Object> data_;
+    std::string raw_number_;
 };
 
 inline void append_replacement_char(std::string& out) {
@@ -302,7 +308,15 @@ private:
             if (c == '"') return out;
             if (c < 0x20u) fail();
             if (c != '\\') {
-                out.push_back(static_cast<char>(c));
+                if (c < 0x80u) {
+                    out.push_back(static_cast<char>(c));
+                } else {
+                    const std::size_t start = pos_ - 1u;
+                    const std::size_t len = valid_utf8_len(text_, start);
+                    if (len == 0u) fail();
+                    out.append(text_.data() + start, len);
+                    pos_ = start + len;
+                }
                 continue;
             }
             if (pos_ >= text_.size()) fail();
@@ -372,13 +386,13 @@ private:
             std::int64_t ival = 0;
             const auto res = std::from_chars(token.data(), token.data() + token.size(), ival);
             if (res.ec == std::errc{} && res.ptr == token.data() + token.size()) {
-                return Value(ival);
+                return Value(ival, std::string(token));
             }
         }
         double dval = 0.0;
         const auto res = std::from_chars(token.data(), token.data() + token.size(), dval);
         if (res.ec != std::errc{} || res.ptr != token.data() + token.size() || !std::isfinite(dval)) fail();
-        return Value(dval);
+        return Value(dval, std::string(token));
     }
 
     Value parse_object(int depth) {

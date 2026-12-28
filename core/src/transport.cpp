@@ -652,6 +652,7 @@ void TransportSession::close() noexcept {
         wss_rebind_in_flight_ = false;
         wss_relay_bound_ = false;
         udp_relay_bound_ = false;
+        probed_udp_on_wss_timeout_ = false;
         rebind_.reset();
     }
     if (pending_ticket.valid()) pending_ticket.wait();
@@ -977,6 +978,7 @@ void TransportSession::promote_path_locked(PathKind new_path, std::uint64_t rtt_
             record_p2p_timeout_locked(now);
         }
         active_path_ = new_path;
+        probed_udp_on_wss_timeout_ = false;
         next_candidate_ = 0;
         if (new_path == PathKind::P2P) {
             p2p_promoted_at_ = now;
@@ -1661,7 +1663,8 @@ void TransportSession::check_liveness_and_fallback(std::chrono::steady_clock::ti
 
         const bool has_udp_relay = cfg_.relay.enabled && !cfg_.relay.udp_host.empty() && cfg_.relay.udp_port > 0u && udp_.is_open();
         // While on WSS fallback, periodically rebind and probe UDP Relay so transient UDP drops recover.
-        if (active == PathKind::WssRelay && has_udp_relay && now >= next_udp_recovery_probe_) {
+        if (active == PathKind::WssRelay && has_udp_relay && !wss_rebind_in_flight_ && !rebind_.has_value()
+            && now >= next_udp_recovery_probe_) {
             udp_recovery = true;
             next_udp_recovery_probe_ = now + kRebindInterval;
         }
@@ -1699,10 +1702,21 @@ void TransportSession::check_liveness_and_fallback(std::chrono::steady_clock::ti
                     rebind = now >= next_rebind_;
                 }
             } else if (active == PathKind::WssRelay) {
-                wss_relay_bound_ = false;
-                if (cfg_.relay.enabled && !cfg_.relay.wss_url.empty() && !wss_rebind_in_flight_) {
-                    fallback = PathKind::WssRelay;
-                    rebind = now >= next_rebind_;
+                // Probe bound UdpRelay once (and avoid interrupting an in-flight UDP bind) before rebinding WSS,
+                // otherwise a peer that already recovered to UdpRelay makes WSS timeout steal the relay slot back.
+                if (udp_relay_bound_ && has_udp_relay && !probed_udp_on_wss_timeout_) {
+                    probed_udp_on_wss_timeout_ = true;
+                    fallback = PathKind::UdpRelay;
+                    rebind = false;
+                } else if (rebind_.has_value()) {
+                    // Wait for the in-flight UDP recovery bind attempt to resolve.
+                } else {
+                    wss_relay_bound_ = false;
+                    probed_udp_on_wss_timeout_ = false;
+                    if (cfg_.relay.enabled && !cfg_.relay.wss_url.empty() && !wss_rebind_in_flight_) {
+                        fallback = PathKind::WssRelay;
+                        rebind = now >= next_rebind_;
+                    }
                 }
             }
             if (rebind) next_rebind_ = now + kRebindInterval;
@@ -1805,6 +1819,10 @@ lh_error_t TransportSession::poll_once(
                             if (rebind_ && rebind_->nonce == active_rebind->nonce) rebind_.reset();
                             if (*result == LH_OK) {
                                 udp_relay_bound_ = true;
+                                probed_udp_on_wss_timeout_ = false;
+                                if (active_path_ == PathKind::WssRelay) {
+                                    next_relay_probe_ = now + cfg_.path_timeout;
+                                }
                                 bound_ok = true;
                             }
                         }

@@ -240,6 +240,7 @@ private:
     bool udp_relay_bound_ = false;
     bool wss_relay_bound_ = false;
     bool wss_rebind_in_flight_ = false;
+    bool probed_udp_on_wss_timeout_ = false;
     PathKind active_path_ = PathKind::None;
     std::chrono::steady_clock::time_point last_rx_active_{};
     std::chrono::steady_clock::time_point last_ping_sent_{};

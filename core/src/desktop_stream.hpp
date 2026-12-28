@@ -58,7 +58,8 @@ private:
     ControlSendFn control_send_;
     av::VideoReassembler receiver_;
     std::uint32_t last_frame_ = 0;
-    std::atomic<bool> need_keyframe_{true};
+    std::atomic<bool> pli_requested_{true};
+    std::atomic<bool> decoder_needs_keyframe_{true};
     std::atomic<std::uint64_t> last_pli_request_us_{0};
     bool requested_gaming_ = false;
     bool unlock_ = false;

@@ -11,7 +11,7 @@
     } while (0)
 
 int main(void) {
-    lh_engine_config_t config;
+    lh_engine_config_t config = {0};
     lh_engine_t* engine = NULL;
     uint16_t ipc_port = 0u;
 

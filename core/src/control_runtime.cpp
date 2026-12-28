@@ -224,9 +224,9 @@ std::string ControlRuntime::platform_name() {
 #endif
 }
 
-ControlRuntime::ControlRuntime(std::function<void(std::string)> broadcast_fn)
+ControlRuntime::ControlRuntime(std::function<void(std::string)> broadcast_fn, std::string initial_state_dir)
     : broadcast_fn_(std::move(broadcast_fn)),
-      state_dir_(resolve_default_state_dir()),
+      state_dir_(initial_state_dir.empty() ? resolve_default_state_dir() : std::move(initial_state_dir)),
       device_name_(default_device_name()) {
 #if defined(LH_CONTROLLER_ONLY) && LH_CONTROLLER_ONLY
     can_host_ = false;
@@ -238,6 +238,7 @@ ControlRuntime::~ControlRuntime() {
     cancel_connect_.store(true, std::memory_order_release);
     cancel_offer_.store(true, std::memory_order_release);
     sig_cv_.notify_all();
+    offers_cv_.notify_all();
     stop_active_session(true);
     std::shared_ptr<control::ControlClient> c;
     {
@@ -298,7 +299,7 @@ void ControlRuntime::ensure_keystore_and_identity_locked() {
 #else
         const bool use_keychain = false;
 #endif
-        keystore_ = std::make_unique<crypto::SealedFileKeyStore>(state_dir_, use_keychain);
+        keystore_ = std::make_shared<crypto::SealedFileKeyStore>(state_dir_, use_keychain);
     }
     if (!identity_loaded_) {
         if (keystore_->load_or_create_device_identity(kDeviceSlot, identity_) == LH_OK) {
@@ -322,7 +323,7 @@ void ControlRuntime::ensure_keystore_and_identity_locked() {
         }
     }
     if (!client_) {
-        client_ = std::make_shared<control::ControlClient>(*keystore_);
+        client_ = std::make_shared<control::ControlClient>(keystore_);
         setup_signal_handlers();
     }
 }
@@ -332,6 +333,8 @@ void ControlRuntime::setup_signal_handlers() {
         handle_signal_event(ev);
     });
     client_->set_on_revoked([this](const std::string& reason) {
+        cancel_offer_.store(true, std::memory_order_release);
+        offers_cv_.notify_all();
         stop_active_session(false);
         broadcast_event("auth.revoked", "\"reason\":" + ipc_json::escape_string(reason));
     });
@@ -349,7 +352,7 @@ void ControlRuntime::setup_signal_handlers() {
 }
 
 lh_error_t ControlRuntime::configure_server(const ControlRuntimeConfig& cfg, RuntimeStatus& out_status) {
-    std::lock_guard auth_lock(auth_mu_);
+    std::unique_lock auth_lock(auth_mu_);
     out_status = {};
     net::TlsOptions tls{};
     tls.allow_insecure_http = cfg.allow_insecure_http;
@@ -361,6 +364,7 @@ lh_error_t ControlRuntime::configure_server(const ControlRuntimeConfig& cfg, Run
     }
 
     std::shared_ptr<control::ControlClient> old_client;
+    std::future<void> old_ticket_worker;
     bool state_dir_changed = false;
     {
         std::lock_guard<std::mutex> lock(mu_);
@@ -371,11 +375,23 @@ lh_error_t ControlRuntime::configure_server(const ControlRuntimeConfig& cfg, Run
         }
     }
     if (state_dir_changed) {
+        cancel_offer_.store(true, std::memory_order_release);
+        offers_cv_.notify_all();
+        {
+            std::lock_guard<std::mutex> slock(session_mu_);
+            session_gen_.fetch_add(1u);
+            old_ticket_worker = std::move(ticket_worker_);
+        }
+        // Release auth_mu_ before waiting so an in-flight ticket renewal can finish without deadlocking.
+        auth_lock.unlock();
         if (old_client) old_client->stop_presence_ws();
         join_host_offer_thread();
+        if (old_ticket_worker.valid()) old_ticket_worker.wait();
+        auth_lock.lock();
     }
 
     std::lock_guard<std::mutex> lock(mu_);
+    if (client_ && client_->is_logged_in()) return LH_ERR_INVALID_STATE;
     if (state_dir_changed) {
         client_.reset();
         keystore_.reset();
@@ -388,7 +404,7 @@ lh_error_t ControlRuntime::configure_server(const ControlRuntimeConfig& cfg, Run
 #if defined(LH_CONTROLLER_ONLY) && LH_CONTROLLER_ONLY
     can_host_ = false;
 #else
-    can_host_ = cfg.can_host;
+    can_host_ = cfg.can_host.value_or(cfg.desktop);
 #endif
     ensure_keystore_and_identity_locked();
     const lh_error_t rc = client_->configure_server(cfg.server_url, tls);
@@ -501,6 +517,7 @@ lh_error_t ControlRuntime::auth_logout() {
         c = client_;
     }
     if (c) (void)c->logout();
+    join_host_offer_thread();
     stop_active_session(false);
     return LH_OK;
 }
@@ -532,6 +549,7 @@ lh_error_t ControlRuntime::set_host_enabled(bool enabled) {
     if (current_metrics().role == "controller") return LH_ERR_HOST_BUSY;
     std::shared_ptr<control::ControlClient> c;
     DeviceSnapshot snap{};
+    bool already_enabled = false;
     {
         std::lock_guard lock(mu_);
         if (!client_ || !client_->is_logged_in()) return LH_ERR_AUTH_FAILED;
@@ -541,14 +559,27 @@ lh_error_t ControlRuntime::set_host_enabled(bool enabled) {
             return LH_ERR_PERMISSION_DENIED;
         }
         c = client_;
+        already_enabled = (enabled && can_host_);
         if (!enabled) can_host_ = false;
         snap = {device_id_, device_name_, enabled, identity_};
     }
-    if (!enabled) stop_active_session(true);
+    if (already_enabled) {
+        // Idempotent enable must not tear down an active host session or presence WS.
+        if (c->ws_connected()) return LH_OK;
+        return c->start_presence_ws(snap.device_id, snap.identity);
+    }
+    if (!enabled) {
+        cancel_offer_.store(true, std::memory_order_release);
+        offers_cv_.notify_all();
+        stop_active_session(true);
+        join_host_offer_thread();
+    }
     auto rc = c->register_device(snap.device_id, snap.device_name, platform_name(), enabled, snap.identity);
     if (rc != LH_OK) return rc;
-    rc = c->start_presence_ws(snap.device_id, snap.identity);
-    if (rc != LH_OK) return rc;
+    if (!c->ws_connected()) {
+        rc = c->start_presence_ws(snap.device_id, snap.identity);
+        if (rc != LH_OK) return rc;
+    }
     std::lock_guard lock(mu_);
     can_host_ = enabled;
     return LH_OK;
@@ -622,6 +653,16 @@ void ControlRuntime::handle_signal_event(const control::SignalEvent& ev) {
             if (!client_ || !client_->is_logged_in() || !can_host_) return;
             c = client_;
         }
+        {
+            std::lock_guard<std::mutex> slock(sig_mu_);
+            if (!pending_connecting_sid_.empty()) {
+                const std::string rej = "{\"type\":\"signal.reject\",\"session_id\":" + ipc_json::escape_string(ev.session_id)
+                    + ",\"target_device_id\":" + ipc_json::escape_string(ev.from_device_id)
+                    + ",\"code\":\"ERR_HOST_BUSY\",\"message\":\"controller connecting\"}";
+                (void)c->send_signal_json(rej);
+                return;
+            }
+        }
         if (offer_in_progress_.exchange(true, std::memory_order_acq_rel)) {
             const std::string rej = "{\"type\":\"signal.reject\",\"session_id\":" + ipc_json::escape_string(ev.session_id)
                 + ",\"target_device_id\":" + ipc_json::escape_string(ev.from_device_id)
@@ -639,12 +680,16 @@ void ControlRuntime::handle_signal_event(const control::SignalEvent& ev) {
             }
             cancel_offer_.store(false, std::memory_order_release);
             pending_offer_sid_ = ev.session_id;
+            pending_offer_peer_ = ev.from_device_id;
             previous = std::move(host_offer_thread_);
             host_offer_thread_ = std::thread([this, ev]() {
                 handle_incoming_offer(ev);
                 {
                     std::lock_guard<std::mutex> olock(offers_mu_);
-                    if (pending_offer_sid_ == ev.session_id) pending_offer_sid_.clear();
+                    if (pending_offer_sid_ == ev.session_id) {
+                        pending_offer_sid_.clear();
+                        pending_offer_peer_.clear();
+                    }
                 }
                 offer_in_progress_.store(false, std::memory_order_release);
                 offers_cv_.notify_all();
@@ -656,6 +701,10 @@ void ControlRuntime::handle_signal_event(const control::SignalEvent& ev) {
     if (ev.type == "signal.accept" || ev.type == "signal.reject" || ev.type == "signal.error") {
         std::lock_guard<std::mutex> lock(sig_mu_);
         if (pending_connecting_sid_.empty() || ev.session_id.empty() || ev.session_id != pending_connecting_sid_) {
+            return;
+        }
+        if (!pending_connecting_peer_.empty() && !ev.from_device_id.empty()
+            && ev.from_device_id != pending_connecting_peer_) {
             return;
         }
         if (ev.type == "signal.accept") {
@@ -682,7 +731,9 @@ void ControlRuntime::handle_signal_event(const control::SignalEvent& ev) {
         std::shared_ptr<transport::TransportSession> t;
         {
             std::lock_guard<std::mutex> lock(session_mu_);
-            if (!active_session_id_hex_.empty() && ev.session_id == active_session_id_hex_) {
+            if (!active_session_id_hex_.empty() && ev.session_id == active_session_id_hex_
+                && (ev.from_device_id.empty() || metrics_.peer_device_id.empty()
+                    || ev.from_device_id == metrics_.peer_device_id)) {
                 t = active_transport_;
             }
         }
@@ -693,24 +744,48 @@ void ControlRuntime::handle_signal_event(const control::SignalEvent& ev) {
         return;
     }
     if (ev.type == "signal.bye") {
-        if (!ev.session_id.empty()) {
+        const bool peer_reconnected = (ev.reason == "peer_reconnected");
+        if (!ev.session_id.empty() && !peer_reconnected) {
             std::lock_guard<std::mutex> lock(offers_mu_);
-            if (pending_offer_sid_ == ev.session_id) {
+            if (pending_offer_sid_ == ev.session_id
+                && (ev.from_device_id.empty() || pending_offer_peer_.empty()
+                    || ev.from_device_id == pending_offer_peer_)) {
                 cancel_offer_.store(true, std::memory_order_release);
+            }
+        }
+        if (!ev.session_id.empty() && !peer_reconnected) {
+            std::lock_guard<std::mutex> lock(sig_mu_);
+            if (!pending_connecting_sid_.empty() && ev.session_id == pending_connecting_sid_
+                && (ev.from_device_id.empty() || pending_connecting_peer_.empty()
+                    || ev.from_device_id == pending_connecting_peer_)) {
+                pending_connecting_bye_ = true;
+                pending_answer_.ready = true;
+                pending_answer_.session_id = ev.session_id;
+                pending_answer_.error_code = ev.reason.empty() ? "ERR_PEER_DISCONNECTED" : ev.reason;
+                pending_answer_.error_message = "peer ended session";
+                cancel_connect_.store(true, std::memory_order_release);
+                sig_cv_.notify_all();
             }
         }
         bool should_stop = false;
         {
             std::lock_guard<std::mutex> lock(session_mu_);
-            if (!active_session_id_hex_.empty() && ev.session_id == active_session_id_hex_) {
+            const bool active_match = !active_session_id_hex_.empty() && ev.session_id == active_session_id_hex_
+                && (ev.from_device_id.empty() || metrics_.peer_device_id.empty()
+                    || ev.from_device_id == metrics_.peer_device_id);
+            if (active_match) {
+                // Keep an established E2EE data-plane session alive when the control WS merely reconnected.
+                if (peer_reconnected && active_transport_) {
+                    return;
+                }
                 should_stop = true;
-            } else if (!ev.session_id.empty()) {
+            } else if (!ev.session_id.empty() && !peer_reconnected) {
                 if (early_bye_sids_.size() >= 64u) early_bye_sids_.erase(early_bye_sids_.begin());
                 early_bye_sids_.push_back(ev.session_id);
             }
         }
         if (should_stop) {
-            stop_active_session(false, ev.session_id);
+            stop_active_session(false, ev.session_id, false);
         }
     }
 }
@@ -754,10 +829,12 @@ void ControlRuntime::handle_incoming_offer(const control::SignalEvent& ev) {
 #else
     if (shutting_down_.load(std::memory_order_acquire)) return;
     std::string uid, server_url, local_dev_id;
+    net::TlsOptions tls_copy{};
     const auto generation = session_gen_.load();
     bool desktop = false;
     crypto::Ed25519KeyPair id_copy;
     std::shared_ptr<control::ControlClient> c;
+    std::shared_ptr<crypto::IKeyStore> ks;
     {
         std::lock_guard<std::mutex> lock(mu_);
         if (!client_ || !client_->is_logged_in() || !can_host_) return;
@@ -766,7 +843,9 @@ void ControlRuntime::handle_incoming_offer(const control::SignalEvent& ev) {
         local_dev_id = device_id_;
         desktop = desktop_;
         id_copy = identity_;
+        tls_copy = tls_;
         c = client_;
+        ks = keystore_;
     }
 
     {
@@ -796,6 +875,29 @@ void ControlRuntime::handle_incoming_offer(const control::SignalEvent& ev) {
     std::copy(sid_vec.begin(), sid_vec.end(), sid.begin());
     std::copy(ctrl_pk_vec.begin(), ctrl_pk_vec.end(), ctrl_pk.begin());
 
+    if (!ks) return;
+    crypto::TofuResult tofu{};
+    const lh_error_t tofu_rc = ks->check_or_pin_peer(server_url, ev.from_device_id, ctrl_pk, tofu);
+    if (tofu_rc == LH_ERR_PEER_KEY_MISMATCH || tofu.status == crypto::TofuStatus::Mismatch) {
+        const std::string expected_hex = crypto::bytes_to_hex(tofu.existing_pk);
+        const std::string received_hex = crypto::bytes_to_hex(tofu.received_pk);
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            pending_tofu_device_id_ = ev.from_device_id;
+            pending_tofu_received_hex_ = received_hex;
+        }
+        const std::string rej = "{\"type\":\"signal.reject\",\"session_id\":" + ipc_json::escape_string(ev.session_id)
+            + ",\"target_device_id\":" + ipc_json::escape_string(ev.from_device_id)
+            + ",\"code\":\"ERR_PEER_KEY_MISMATCH\",\"message\":\"controller key mismatch\"}";
+        (void)c->send_signal_json(rej);
+        broadcast_event("session.tofu_mismatch",
+            "\"targetDeviceId\":" + ipc_json::escape_string(ev.from_device_id)
+            + ",\"expectedPubkeyHex\":" + ipc_json::escape_string(expected_hex)
+            + ",\"receivedPubkeyHex\":" + ipc_json::escape_string(received_hex));
+        return;
+    }
+    if (tofu_rc != LH_OK) return;
+
     e2ee::SessionContext sctx{sid, uid, ev.from_device_id, local_dev_id, server_url};
     e2ee::HostSessionAuthorizer authorizer;
     authorizer.preauthorize(sctx, ctrl_pk);
@@ -816,7 +918,9 @@ void ControlRuntime::handle_incoming_offer(const control::SignalEvent& ev) {
                 (void)parse_host_port(r.udp_addr, rhost, rport);
                 const bool is_priv = (r.mode == "private");
                 net::TlsOptions wtls{};
-                wtls.allow_insecure_http = (r.wss_url.rfind("ws://", 0) == 0);
+                wtls.ca_cert_pem = tls_copy.ca_cert_pem;
+                wtls.allow_insecure_http = tls_copy.allow_insecure_http;
+                wtls.timeout_ms = tls_copy.timeout_ms;
                 tcfg.relay = {true, is_priv, rhost, rport, r.wss_url, wtls, {}, {}};
                 configure_private_ticket(tcfg, c, r.id, sctx, generation);
                 break;
@@ -966,6 +1070,8 @@ bool ControlRuntime::start_session_pump(
     }
     if (active_transport_ || session_gen_.load() != generation) return false;
     reset_mux_state();
+    local_input_reset_requested_.store(false, std::memory_order_release);
+    remote_input_reset_requested_.store(false, std::memory_order_release);
     retired = std::move(pump_thread_);
     active_transport_ = session;
     peer_key_tap_ = peer_key_tap;
@@ -1110,14 +1216,12 @@ bool ControlRuntime::start_session_pump(
         };
 
         while (session_gen_.load() == generation) {
-            bool has_mux_tx = false;
+            int poll_wait_ms = 10;
             {
                 std::lock_guard<std::mutex> mlock(mux_mu_);
                 mux_.update_rtt(session->stats().rtt_us);
-                has_mux_tx = (mux_.queued_count(mux::Lane::ControlInput) > 0u
-                    || mux_.queued_count(mux::Lane::BulkClipboard) > 0u
-                    || mux_.inflight_count(mux::Lane::ControlInput) > 0u
-                    || mux_.inflight_count(mux::Lane::BulkClipboard) > 0u);
+                const std::uint64_t now_ms = steady_now_us() / 1000u;
+                poll_wait_ms = static_cast<int>(std::min<std::uint64_t>(mux_.next_wakeup_ms(now_ms), 10u));
             }
             (void)session->poll_once([&](const e2ee::DecryptedFrame& f, transport::PathKind) {
                 if (session_gen_.load() != generation || peer_ended) return;
@@ -1152,7 +1256,7 @@ bool ControlRuntime::start_session_pump(
                     return;
                 }
                 dispatch_inner(f.inner_type, f.payload, timestamp);
-            }, has_mux_tx ? 0 : 10);
+            }, poll_wait_ms);
             if (peer_ended) break;
 
             const auto now = steady_now_us();
@@ -1163,8 +1267,9 @@ bool ControlRuntime::start_session_pump(
                 std::uint64_t clip_seq = 0;
                 bool clip_sensitive = false;
                 if (clip_provider->read_text(clip_text, clip_seq, clip_sensitive) == LH_OK && clip_seq != last_clip_seq) {
-                    last_clip_seq = clip_seq;
-                    if (!clip_text.empty()) {
+                    if (clip_text.empty()) {
+                        last_clip_seq = clip_seq;
+                    } else {
                         std::vector<clipboard::OutgoingChunk> chunks;
                         clipboard::SyncStatus cst;
                         {
@@ -1193,14 +1298,25 @@ bool ControlRuntime::start_session_pump(
                                 std::lock_guard lock(session_mu_);
                                 if (session_gen_.load() == generation) clipboard_.outbound_failed();
                             } else {
+                                last_clip_seq = clip_seq;
                                 flush_mux_tx(*session, mux::kMaxInflightBulk);
                             }
+                        } else if (cst != clipboard::SyncStatus::Accepted) {
+                            last_clip_seq = clip_seq;
                         }
                     }
                 }
             }
 #endif
             flush_mux_tx(*session, 32u);
+            if (local_input_reset_requested_.exchange(false, std::memory_order_acq_rel)) {
+#if !defined(LH_CONTROLLER_ONLY) || !LH_CONTROLLER_ONLY
+                if (host) ledger.on_input_reset(sink);
+#endif
+            }
+            if (!host && remote_input_reset_requested_.exchange(false, std::memory_order_acq_rel)) {
+                (void)send_mux_control(session, e2ee::kInnerInputReset, {}, true);
+            }
             if (!host && now - last_ctrl_hold >= kInputHoldIntervalUs) {
                 std::set<std::uint16_t> held_keys;
                 std::uint8_t held_buttons = 0;
@@ -1260,14 +1376,14 @@ bool ControlRuntime::start_session_pump(
             std::lock_guard<std::mutex> guard(session_mu_);
             if (active_stream_ == stream) active_stream_.reset();
         }
-        if (ended || peer_ended) stop_active_session(!peer_ended, session_id);
+        if (ended || peer_ended) stop_active_session(!peer_ended, session_id, true);
     });
     lock.unlock();
     if (retired.joinable()) retired.join();
     return true;
 }
 
-void ControlRuntime::stop_active_session(bool notify_peer, std::string_view expected_id) {
+void ControlRuntime::stop_active_session(bool notify_peer, std::string_view expected_id, bool notify_server) {
     std::shared_ptr<transport::TransportSession> old_t;
     std::shared_ptr<DesktopStream> old_stream;
     std::string old_sid;
@@ -1295,15 +1411,21 @@ void ControlRuntime::stop_active_session(bool notify_peer, std::string_view expe
     reset_mux_state();
     if (old_th.joinable()) old_th.join();
     old_stream.reset();
-    if (!old_t) return;
-    if (notify_peer) (void)old_t->send_app_data(e2ee::kInnerSessionEnd, {});
-    old_t->close();
-    if (notify_peer && !old_sid.empty() && !old_peer.empty()) {
-        std::lock_guard<std::mutex> lock(mu_);
-        if (client_ && client_->ws_connected()) {
-            send_session_bye(*client_, old_sid, old_peer);
+    if (old_t) {
+        if (notify_peer) (void)old_t->send_app_data(e2ee::kInnerSessionEnd, {});
+        old_t->close();
+    }
+    if (notify_server && !old_sid.empty() && !old_peer.empty()) {
+        std::shared_ptr<control::ControlClient> c;
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            c = client_;
+        }
+        if (c && c->ws_connected()) {
+            send_session_bye(*c, old_sid, old_peer);
         }
     }
+    if (!old_t) return;
     SessionMetrics snap{};
     {
         std::lock_guard<std::mutex> lock(session_mu_);
@@ -1327,8 +1449,9 @@ lh_error_t ControlRuntime::connect_device(
 
     std::unique_lock auth_lock(auth_mu_);
     std::shared_ptr<control::ControlClient> c;
-    crypto::IKeyStore* ks = nullptr;
+    std::shared_ptr<crypto::IKeyStore> ks;
     std::string uid, server_url, policy;
+    net::TlsOptions tls_copy{};
     bool desktop = false;
     DeviceSnapshot snap{};
     {
@@ -1343,10 +1466,11 @@ lh_error_t ControlRuntime::connect_device(
             return LH_ERR_INVALID_ARG;
         }
         c = client_;
-        ks = keystore_.get();
+        ks = keystore_;
         uid = client_->current_user_id();
         server_url = server_url_;
         policy = relay_policy_;
+        tls_copy = tls_;
         desktop = desktop_;
         snap = {device_id_, device_name_, can_host_, identity_};
     }
@@ -1416,7 +1540,9 @@ lh_error_t ControlRuntime::connect_device(
             (void)parse_host_port(relay_udp_addr, rhost, rport);
             const bool is_priv = (relay_mode == "private");
             net::TlsOptions wtls{};
-            wtls.allow_insecure_http = (relay_wss_url.rfind("ws://", 0) == 0);
+            wtls.ca_cert_pem = tls_copy.ca_cert_pem;
+            wtls.allow_insecure_http = tls_copy.allow_insecure_http;
+            wtls.timeout_ms = tls_copy.timeout_ms;
             tcfg.relay = {true, is_priv, rhost, rport, relay_wss_url, wtls, {}, {}};
             configure_private_ticket(tcfg, c, relay_id, sctx, generation);
         }
@@ -1442,11 +1568,33 @@ lh_error_t ControlRuntime::connect_device(
         (void)ctrl_t->prewarm_wss_relay();
     }
 
+    struct PendingConnectGuard {
+        std::mutex& mu;
+        std::string& sid;
+        std::string& peer;
+        bool& bye;
+        const std::string& expected_sid;
+        bool active = true;
+        void clear() noexcept {
+            if (!active) return;
+            active = false;
+            std::lock_guard<std::mutex> lock(mu);
+            if (sid == expected_sid) {
+                sid.clear();
+                peer.clear();
+                bye = false;
+            }
+        }
+        ~PendingConnectGuard() noexcept { clear(); }
+    };
     {
         std::lock_guard<std::mutex> lock(sig_mu_);
         pending_connecting_sid_ = sid_hex;
+        pending_connecting_peer_.assign(target_device_id);
+        pending_connecting_bye_ = false;
         pending_answer_ = {};
     }
+    PendingConnectGuard pending_guard{sig_mu_, pending_connecting_sid_, pending_connecting_peer_, pending_connecting_bye_, sid_hex};
 
     const std::string prof = (profile == "gaming") ? "gaming" : "office";
     const auto offer_cands = gather_p2p_candidates(*ctrl_t, relay_udp_cfg, disable_p2p, p2p_override_port);
@@ -1461,10 +1609,7 @@ lh_error_t ControlRuntime::connect_device(
         + ",\"target_device_id\":" + ipc_json::escape_string(target_device_id)
         + ",\"payload\":" + ipc_json::escape_string(offer_payload) + "}";
     if (c->send_signal_json(connect_msg) != LH_OK) {
-        {
-            std::lock_guard<std::mutex> lock(sig_mu_);
-            if (pending_connecting_sid_ == sid_hex) pending_connecting_sid_.clear();
-        }
+        pending_guard.clear();
         ctrl_t->close();
         return LH_ERR_IO;
     }
@@ -1477,10 +1622,11 @@ lh_error_t ControlRuntime::connect_device(
                 || (pending_answer_.ready && pending_answer_.session_id == sid_hex);
         });
         const bool cancelled = cancel_connect_.load(std::memory_order_acquire);
-        if (pending_connecting_sid_ == sid_hex) pending_connecting_sid_.clear();
-        if (!woke || cancelled) {
+        const bool got_bye = pending_connecting_bye_;
+        if (!woke || (cancelled && !got_bye)) {
             pending_answer_ = {};
             lock.unlock();
+            pending_guard.clear();
             send_session_bye(*c, sid_hex, target_device_id);
             ctrl_t->close();
             if (cancelled) {
@@ -1494,6 +1640,7 @@ lh_error_t ControlRuntime::connect_device(
     }
 
     if (!ans.error_code.empty()) {
+        pending_guard.clear();
         ctrl_t->close();
         if (ans.error_code == "ERR_HOST_BUSY" || ans.error_code == "host_busy") {
             out_error_code = "ERR_HOST_BUSY";
@@ -1531,6 +1678,12 @@ lh_error_t ControlRuntime::connect_device(
 
     crypto::TofuResult tofu{};
     const lh_error_t hrc = ctrl_t->perform_handshake_controller(*ks, tofu, 3500, &cancel_connect_);
+    bool bye_during_hs = false;
+    {
+        std::lock_guard<std::mutex> lock(sig_mu_);
+        bye_during_hs = pending_connecting_bye_;
+    }
+    pending_guard.clear();
     if (hrc == LH_ERR_PEER_KEY_MISMATCH) {
         ctrl_t->close();
         const std::string expected_hex = crypto::bytes_to_hex(tofu.existing_pk);
@@ -1551,7 +1704,9 @@ lh_error_t ControlRuntime::connect_device(
     if (hrc != LH_OK) {
         ctrl_t->close();
         send_session_bye(*c, sid_hex, target_device_id);
-        if (!cancel_connect_.load(std::memory_order_acquire)) {
+        if (bye_during_hs) {
+            out_error_code = "ERR_PEER_DISCONNECTED";
+        } else if (!cancel_connect_.load(std::memory_order_acquire)) {
             out_error_code = "ERR_HANDSHAKE_FAILED";
         }
         return hrc;
@@ -1573,15 +1728,27 @@ lh_error_t ControlRuntime::resolve_tofu(
 ) {
     std::lock_guard<std::mutex> lock(mu_);
     ensure_keystore_and_identity_locked();
+    if (target_device_id.empty()) return LH_ERR_INVALID_ARG;
     if (!accept) {
-        pending_tofu_device_id_.clear();
-        pending_tofu_received_hex_.clear();
+        if (pending_tofu_device_id_ == target_device_id) {
+            pending_tofu_device_id_.clear();
+            pending_tofu_received_hex_.clear();
+        }
         return LH_OK;
+    }
+    if (pending_tofu_device_id_.empty() || pending_tofu_device_id_ != target_device_id) {
+        return LH_ERR_INVALID_STATE;
     }
     const std::string_view pk_hex = !new_pubkey_hex.empty() ? new_pubkey_hex : pending_tofu_received_hex_;
     std::vector<std::uint8_t> pk_bytes;
     if (!crypto::hex_to_bytes(pk_hex, pk_bytes) || pk_bytes.size() != crypto::kEd25519PublicKeyBytes) {
         return LH_ERR_INVALID_ARG;
+    }
+    if (!new_pubkey_hex.empty() && !pending_tofu_received_hex_.empty()) {
+        std::vector<std::uint8_t> expected_bytes;
+        if (!crypto::hex_to_bytes(pending_tofu_received_hex_, expected_bytes) || pk_bytes != expected_bytes) {
+            return LH_ERR_INVALID_ARG;
+        }
     }
     std::array<std::uint8_t, crypto::kEd25519PublicKeyBytes> pk{};
     std::copy(pk_bytes.begin(), pk_bytes.end(), pk.begin());
@@ -1626,7 +1793,9 @@ lh_error_t ControlRuntime::request_keyframe() {
 
 void ControlRuntime::request_cancel_connect() noexcept {
     cancel_connect_.store(true, std::memory_order_release);
+    cancel_offer_.store(true, std::memory_order_release);
     sig_cv_.notify_all();
+    offers_cv_.notify_all();
 }
 
 lh_error_t ControlRuntime::send_clipboard_text(std::string_view utf8_text, bool& sent) {
@@ -1685,24 +1854,20 @@ lh_error_t ControlRuntime::probe_p2p(std::string_view ip, std::uint16_t port) {
     return t->send_path_challenge(transport::PathKind::P2P);
 }
 
-lh_error_t ControlRuntime::start_hosting() {
-    const lh_error_t role_rc = platform::check_role_supported(LH_ROLE_HOST);
-    if (role_rc != LH_OK) return role_rc;
-    std::lock_guard<std::mutex> lock(mu_);
-    if (!can_host_) return LH_ERR_UNSUPPORTED_ROLE;
-    return LH_OK;
-}
-
 lh_error_t ControlRuntime::reset_input_state() {
+    // Set atomic flags first so callers from UI/delegate contexts (e.g. macOS resign key) never block on session_mu_.
+    local_input_reset_requested_.store(true, std::memory_order_release);
+    remote_input_reset_requested_.store(true, std::memory_order_release);
     std::shared_ptr<transport::TransportSession> t;
-    bool is_controller = false;
     {
-        std::lock_guard<std::mutex> lock(session_mu_);
-        t = active_transport_;
-        is_controller = (metrics_.role == "controller");
+        std::unique_lock<std::mutex> lock(session_mu_, std::try_to_lock);
+        if (lock.owns_lock() && active_transport_ && metrics_.role == "controller") {
+            t = active_transport_;
+            remote_input_reset_requested_.store(false, std::memory_order_release);
+        }
     }
     if (t) {
-        (void)send_mux_control(t, e2ee::kInnerInputReset, {}, is_controller);
+        (void)send_mux_control(t, e2ee::kInnerInputReset, {}, true);
     }
     broadcast_event("session.input_reset", "\"reason\":\"client_reset\"");
     return LH_OK;
@@ -1711,15 +1876,13 @@ lh_error_t ControlRuntime::reset_input_state() {
 lh_error_t ControlRuntime::send_key_event(std::uint16_t hid_usage, bool pressed, std::uint8_t modifier_mask) {
     if (hid_usage == 0u) return LH_ERR_INVALID_ARG;
     std::shared_ptr<transport::TransportSession> t;
-    bool is_controller = false;
     {
         std::lock_guard<std::mutex> lock(session_mu_);
-        t = active_transport_;
-        is_controller = (metrics_.role == "controller");
+        if (metrics_.role == "controller") t = active_transport_;
     }
     if (!t) return LH_ERR_INVALID_STATE;
     const auto payload = input::encode_key_event({hid_usage, pressed, modifier_mask, 1u});
-    return send_mux_control(t, e2ee::kInnerKeyEvent, payload, is_controller);
+    return send_mux_control(t, e2ee::kInnerKeyEvent, payload, true);
 }
 
 void ControlRuntime::set_video_sink(VideoSink::Callback callback) {
@@ -1737,7 +1900,12 @@ lh_error_t ControlRuntime::send_pointer(std::uint32_t action, std::int32_t x, st
     }
     if (!session) return LH_ERR_INVALID_STATE;
     if (held) {
-        return session->send_app_data(e2ee::kInnerInputHold, input::encode_input_hold(static_cast<std::uint8_t>(x), {}));
+        std::set<std::uint16_t> held_keys;
+        {
+            std::lock_guard<std::mutex> mlock(mux_mu_);
+            held_keys = ctrl_held_keys_;
+        }
+        return session->send_app_data(e2ee::kInnerInputHold, input::encode_input_hold(static_cast<std::uint8_t>(x), held_keys));
     }
     return send_mux_control(session, e2ee::kInnerPointer, input::encode_pointer(event), true);
 }
@@ -1752,7 +1920,20 @@ lh_error_t ControlRuntime::send_key_tap(std::uint16_t hid_usage, std::uint8_t mo
         peer_key_tap = peer_key_tap_;
     }
     if (!t) return LH_ERR_INVALID_STATE;
-    if (reset_input) (void)send_mux_control(t, e2ee::kInnerInputReset, {}, true);
+    if (reset_input) {
+        (void)send_mux_control(t, e2ee::kInnerInputReset, {}, true);
+    } else {
+        std::lock_guard<std::mutex> mlock(mux_mu_);
+        auto has = [&](std::uint16_t hid) { return ctrl_held_keys_.count(hid) > 0u; };
+        if (has(input::kHidLCtrl)) modifier_mask |= input::kModLCtrl;
+        if (has(input::kHidLShift)) modifier_mask |= input::kModLShift;
+        if (has(input::kHidLAlt)) modifier_mask |= input::kModLAlt;
+        if (has(input::kHidLGui)) modifier_mask |= input::kModLGui;
+        if (has(input::kHidRCtrl)) modifier_mask |= input::kModRCtrl;
+        if (has(input::kHidRShift)) modifier_mask |= input::kModRShift;
+        if (has(input::kHidRAlt)) modifier_mask |= input::kModRAlt;
+        if (has(input::kHidRGui)) modifier_mask |= input::kModRGui;
+    }
     const auto down = input::encode_key_event({hid_usage, true, modifier_mask, 1u});
     auto rc = send_mux_control(t, peer_key_tap ? e2ee::kInnerKeyTap : e2ee::kInnerKeyEvent, down, !peer_key_tap);
     if (!peer_key_tap && rc == LH_OK) {

@@ -114,7 +114,7 @@ elseif(NOT ANDROID)
         find_library(OPENH264_LIBRARY openh264 REQUIRED)
         find_path(YUV_INCLUDE_DIR libyuv.h REQUIRED)
         find_library(YUV_LIBRARY yuv REQUIRED)
-        target_compile_definitions(lighthop_core PRIVATE LH_X11=1)
+        target_compile_definitions(lighthop_core PUBLIC LH_X11=1)
         target_sources(lighthop_core PRIVATE
             src/platform/linux/openh264.cpp
             src/platform/linux/x11_viewer.cpp
@@ -229,6 +229,15 @@ if(WIN32)
 endif()
 add_test(NAME controller_only_role_test COMMAND controller_only_role_test)
 
+add_executable(http_ws_test tests/http_ws_test.cpp)
+target_link_libraries(http_ws_test PRIVATE lighthop_core Threads::Threads)
+if(WIN32)
+    target_link_libraries(http_ws_test PRIVATE ws2_32)
+elseif(NOT APPLE)
+    target_link_libraries(http_ws_test PRIVATE OpenSSL::SSL OpenSSL::Crypto)
+endif()
+add_test(NAME http_ws_test COMMAND http_ws_test)
+
 set(_lighthop_test_targets
     c_abi_smoke_test
     engine_abi_test
@@ -241,6 +250,7 @@ set(_lighthop_test_targets
     av_pipeline_test
     platform_state_test
     controller_only_role_test
+    http_ws_test
 )
 
 if(APPLE AND NOT IOS AND NOT LIGHTHOP_CONTROLLER_ONLY)

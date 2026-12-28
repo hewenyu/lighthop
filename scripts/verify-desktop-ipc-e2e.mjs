@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { spawn, spawnSync } from 'node:child_process'
 import { createHash, randomBytes } from 'node:crypto'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { createServer as createHttpServer } from 'node:http'
 import { createConnection, createServer } from 'node:net'
 import { createSocket } from 'node:dgram'
@@ -193,7 +193,7 @@ async function waitForExit(child, timeoutMs = 5000) {
   })
 }
 
-function createPermissionStubIpcServer() {
+function createPermissionStubIpcServer(onRotateHostKey) {
   const token = randomBytes(32).toString('hex')
   const state = {
     hostSupported: true,
@@ -300,6 +300,12 @@ function createPermissionStubIpcServer() {
             }
           }
           reply({ ok: true, openedTargets: state.openedTargets, setHostCalls: state.setHostCalls, canHost: state.canHost })
+        } else if (msg.method === 'test.rotate_host_key') {
+          isAdmin = true
+          Promise.resolve()
+            .then(() => onRotateHostKey(String(msg.params?.deviceId ?? '')))
+            .then(() => reply({ ok: true }))
+            .catch((err) => sendTextFrame(sock, JSON.stringify({ v: 1, id: msg.id, error: { code: -1, message: String(err) } })))
         } else if (msg.method === 'engine.status') {
           reply({ abiVersion: 1, coreVersion: '0.1.0', activeSessions: 0, ...perms() })
         } else if (msg.method === 'permissions.status') {
@@ -371,7 +377,26 @@ async function main() {
   const tempDir = mkdtempSync(join(tmpdir(), 'lighthop-ipc-e2e-'))
   const children = []
   const daemonLogs = []
-  const permStub = createPermissionStubIpcServer()
+  const rotateCtx = { serverPort: 0, hostStateDir: '', hostRotatedStateDir: '' }
+  const deviceIdentitySeal = 'a8fc52aba50ff0ecd2abbc867931aed1c2fbf488d3ed69e618f11218aee3a05e.seal'
+  const permStub = createPermissionStubIpcServer(async (deviceId) => {
+    const loginRes = await fetch(`http://127.0.0.1:${rotateCtx.serverPort}/api/v1/auth/login`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ username: 'desktop-alice', password: 'StrongPass!123' }),
+    })
+    if (!loginRes.ok) throw new Error(`login failed: ${loginRes.status}`)
+    const { access_token: token } = await loginRes.json()
+    const delRes = await fetch(`http://127.0.0.1:${rotateCtx.serverPort}/api/v1/devices/${encodeURIComponent(deviceId)}`, {
+      method: 'DELETE',
+      headers: { authorization: `Bearer ${token}` },
+    })
+    if (!delRes.ok) throw new Error(`revoke failed: ${delRes.status}`)
+    rmSync(rotateCtx.hostRotatedStateDir, { recursive: true, force: true })
+    cpSync(rotateCtx.hostStateDir, rotateCtx.hostRotatedStateDir, { recursive: true })
+    if (process.platform !== 'win32') chmodSync(rotateCtx.hostRotatedStateDir, 0o700)
+    rmSync(join(rotateCtx.hostRotatedStateDir, deviceIdentitySeal), { force: true })
+  })
 
   const spawnDaemon = (name, endpointFile, stateDir) => {
     const child = spawn(daemonPath, ['--endpoint-file', endpointFile, '--max-lifetime-ms', '90000'], {
@@ -390,6 +415,7 @@ async function main() {
     const serverPort = await getFreeTcpPort()
     const relayHttpPort = await getFreeTcpPort()
     const relayUdpPort = await getFreeUdpPort()
+    rotateCtx.serverPort = serverPort
     const serverCfg = join(tempDir, 'server.json')
     const relayCfg = join(tempDir, 'relay.json')
     writeFileSync(serverCfg, JSON.stringify({
@@ -425,7 +451,10 @@ async function main() {
     const busyEpFile = join(tempDir, 'busy.json')
     const ctrlStateDir = join(tempDir, 'ctrl-state')
     const hostStateDir = join(tempDir, 'host-state')
+    const hostRotatedStateDir = join(tempDir, 'host-state-rotated')
     const busyStateDir = join(tempDir, 'busy-state')
+    rotateCtx.hostStateDir = hostStateDir
+    rotateCtx.hostRotatedStateDir = hostRotatedStateDir
 
     spawnDaemon('ctrl', ctrlEpFile, ctrlStateDir)
     spawnDaemon('host', hostEpFile, hostStateDir)
@@ -457,6 +486,7 @@ async function main() {
       permStubEndpointRaw,
       ctrlStateDir,
       hostStateDir,
+      hostRotatedStateDir,
       busyStateDir,
     })
     writeFileSync(

@@ -31,7 +31,7 @@ struct ControlRuntimeConfig {
     std::string ca_cert_pem;
     std::string state_dir;
     std::string device_name;
-    bool can_host = true;
+    std::optional<bool> can_host;
     bool desktop = false;
 };
 
@@ -44,7 +44,7 @@ struct RuntimeStatus {
     std::string username;
     std::string device_id;
     std::string device_name;
-    bool can_host = true;
+    bool can_host = false;
     std::string relay_policy = "public_fallback";
 };
 
@@ -62,7 +62,7 @@ struct SessionMetrics {
 
 class ControlRuntime {
 public:
-    explicit ControlRuntime(std::function<void(std::string)> broadcast_fn);
+    explicit ControlRuntime(std::function<void(std::string)> broadcast_fn, std::string initial_state_dir = {});
     ~ControlRuntime();
 
     ControlRuntime(const ControlRuntime&) = delete;
@@ -104,7 +104,6 @@ public:
     void request_cancel_connect() noexcept;
     lh_error_t send_clipboard_text(std::string_view utf8_text, bool& sent);
     lh_error_t probe_p2p(std::string_view ip, std::uint16_t port);
-    lh_error_t start_hosting();
     lh_error_t reset_input_state();
     lh_error_t send_key_event(std::uint16_t hid_usage, bool pressed, std::uint8_t modifier_mask = 0);
     lh_error_t send_key_tap(std::uint16_t hid_usage, std::uint8_t modifier_mask, bool reset_input = false);
@@ -169,7 +168,7 @@ private:
         bool desktop,
         bool peer_key_tap = false
     );
-    void stop_active_session(bool notify_peer, std::string_view expected_id = {});
+    void stop_active_session(bool notify_peer, std::string_view expected_id = {}, bool notify_server = true);
     void join_host_offer_thread();
     void broadcast_event(std::string_view event_name, const std::string& fields_json);
     void broadcast_metrics_snapshot(const SessionMetrics& m);
@@ -187,27 +186,32 @@ private:
     net::TlsOptions tls_;
     std::string device_id_;
     std::string device_name_;
-    bool can_host_ = true;
+    bool can_host_ = false;
     bool desktop_ = false;
     VideoSink video_sink_;
     std::string relay_policy_ = "public_fallback";
     crypto::Ed25519KeyPair identity_;
     bool identity_loaded_ = false;
-    std::unique_ptr<crypto::IKeyStore> keystore_;
+    std::shared_ptr<crypto::IKeyStore> keystore_;
     std::shared_ptr<control::ControlClient> client_;
 
     std::mutex sig_mu_;
     std::condition_variable sig_cv_;
     std::string pending_connecting_sid_;
+    std::string pending_connecting_peer_;
+    bool pending_connecting_bye_ = false;
     PendingOffer pending_answer_;
 
     std::atomic<bool> cancel_connect_{false};
     std::atomic<bool> shutting_down_{false};
     std::atomic<bool> offer_in_progress_{false};
     std::atomic<bool> cancel_offer_{false};
+    std::atomic<bool> local_input_reset_requested_{false};
+    std::atomic<bool> remote_input_reset_requested_{false};
     std::mutex offers_mu_;
     std::condition_variable offers_cv_;
     std::string pending_offer_sid_;
+    std::string pending_offer_peer_;
     std::thread host_offer_thread_;
 
     std::string pending_tofu_device_id_;

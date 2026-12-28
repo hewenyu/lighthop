@@ -3,6 +3,7 @@
 #include "ipc_server.hpp"
 #include "lighthop/crypto.hpp"
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <new>
@@ -19,7 +20,7 @@ class EngineCallGuard {
 public:
     explicit EngineCallGuard(lh_engine_t* engine) noexcept : engine_(engine) {
         std::lock_guard<std::mutex> lock(engine_->lifecycle_mu);
-        if (!engine_->shutting_down) {
+        if (!engine_->shutting_down.load(std::memory_order_acquire)) {
             ++engine_->active_api_calls;
             acquired_ = true;
         }
@@ -62,10 +63,17 @@ lh_error_t stop_ipc_serialized(lh_engine_t* engine) {
     std::shared_ptr<IpcServer> server;
     {
         std::lock_guard<std::mutex> ptr_lock(engine->ipc_mu);
-        server = std::move(engine->ipc_server);
+        server = engine->ipc_server;
     }
     if (!server) return LH_OK;
-    return server->stop();
+    const lh_error_t rc = server->stop();
+    if (rc == LH_OK) {
+        std::lock_guard<std::mutex> ptr_lock(engine->ipc_mu);
+        if (engine->ipc_server == server) {
+            engine->ipc_server.reset();
+        }
+    }
+    return rc;
 }
 
 }
@@ -82,7 +90,7 @@ lighthop::ControlRuntime& lh_engine::ensure_control_runtime() {
                 server = ipc_server;
             }
             if (server) server->broadcast_json(std::move(payload));
-        });
+        }, initial_state_dir);
     }
     return *control_runtime;
 }
@@ -107,13 +115,21 @@ lh_error_t lh_engine_create(const lh_engine_config_t* config, lh_engine_t** out_
     if (out_engine != nullptr) *out_engine = nullptr;
     try {
         if (out_engine == nullptr || config == nullptr) return LH_ERR_INVALID_ARG;
-        if (config->struct_size < sizeof(lh_engine_config_t)) return LH_ERR_INVALID_ARG;
+        constexpr std::size_t kMinConfigSize =
+            offsetof(lh_engine_config_t, abi_version) + sizeof(config->abi_version);
+        constexpr std::size_t kStateDirEnd =
+            offsetof(lh_engine_config_t, state_dir_utf8) + sizeof(config->state_dir_utf8);
+        if (config->struct_size < kMinConfigSize) return LH_ERR_INVALID_ARG;
         if (config->abi_version != LH_ABI_VERSION) return LH_ERR_ABI_MISMATCH;
         if (!lighthop::crypto::ensure_initialized()) return LH_ERR_CRYPTO;
 
         auto* engine = new (std::nothrow) lh_engine();
         if (engine == nullptr) return LH_ERR_OUT_OF_MEMORY;
         engine->abi_version = config->abi_version;
+        if (config->struct_size >= kStateDirEnd && config->state_dir_utf8 != nullptr
+            && config->state_dir_utf8[0] != '\0') {
+            engine->initial_state_dir = config->state_dir_utf8;
+        }
         *out_engine = engine;
         return LH_OK;
     } catch (...) {
@@ -127,13 +143,19 @@ lh_error_t lh_engine_destroy(lh_engine_t* engine) {
     if (lighthop::is_in_engine_callback(engine)) return LH_ERR_WOULD_DEADLOCK;
 
     try {
+        bool already_shutting_down = false;
         {
             std::lock_guard<std::mutex> lock(engine->lifecycle_mu);
-            engine->shutting_down = true;
+            already_shutting_down = engine->shutting_down.exchange(true, std::memory_order_acq_rel);
+        }
+        if (already_shutting_down) {
+            return LH_ERR_INVALID_STATE;
         }
 
         const lh_error_t ipc_rc = lighthop::stop_ipc_serialized(engine);
         if (ipc_rc == LH_ERR_WOULD_DEADLOCK) {
+            std::lock_guard<std::mutex> lock(engine->lifecycle_mu);
+            engine->shutting_down.store(false, std::memory_order_release);
             return LH_ERR_WOULD_DEADLOCK;
         }
 

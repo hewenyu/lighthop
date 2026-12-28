@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <string>
 
 namespace lighthop {
 
@@ -47,9 +48,11 @@ inline bool is_in_engine_callback(const lh_engine_t* engine) noexcept {
 
 struct lh_engine {
     std::uint32_t abi_version = LH_ABI_VERSION;
+    std::string initial_state_dir;
     mutable std::mutex lifecycle_mu;
     std::condition_variable lifecycle_cv;
-    bool shutting_down = false;
+    // Written under lifecycle_mu and exchanged atomically in lh_engine_destroy so only one thread deletes.
+    std::atomic<bool> shutting_down{false};
     std::uint32_t active_api_calls = 0;
     std::mutex ipc_lifecycle_mu;
     std::mutex ipc_mu;
@@ -58,8 +61,7 @@ struct lh_engine {
     std::unique_ptr<lighthop::ControlRuntime> control_runtime;
 
     bool is_shutting_down() const noexcept {
-        std::lock_guard<std::mutex> lock(lifecycle_mu);
-        return shutting_down;
+        return shutting_down.load(std::memory_order_acquire);
     }
 
     lighthop::ControlRuntime& ensure_control_runtime();
