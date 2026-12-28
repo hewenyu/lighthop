@@ -9,7 +9,6 @@ import (
 	"net"
 	"net/http"
 	"os"
-	"path/filepath"
 	"strings"
 	"time"
 )
@@ -25,9 +24,6 @@ const (
 type configProbe struct {
 	ListenAddr  string `json:"listen_addr"`
 	TLSCertFile string `json:"tls_cert_file"`
-	Admin       struct {
-		RuntimeDir string `json:"runtime_dir"`
-	} `json:"admin"`
 }
 
 func main() {
@@ -60,7 +56,6 @@ func run(
 		fmt.Fprintf(stdout, "lighthop %s (roles: server, relay)\n", Version)
 		return 0
 	case "server", "lighthop-server":
-		normalizeServerRuntimeDirs(args[1:])
 		if err := execFn(serverBin, append([]string{"lighthop-server"}, args[1:]...), os.Environ()); err != nil {
 			fmt.Fprintf(stderr, "lighthop-entrypoint: exec %s: %v\n", serverBin, err)
 			return 1
@@ -81,50 +76,6 @@ func run(
 	default:
 		fmt.Fprintf(stderr, "lighthop-entrypoint: unknown role %q\n%s\n", args[0], usageLine)
 		return 2
-	}
-}
-
-func extractConfigPath(args []string) string {
-	for i := 0; i < len(args); i++ {
-		arg := args[i]
-		if arg == "--" {
-			break
-		}
-		if arg == "--config" || arg == "-config" {
-			if i+1 < len(args) {
-				return args[i+1]
-			}
-			return ""
-		}
-		if strings.HasPrefix(arg, "--config=") {
-			return strings.TrimPrefix(arg, "--config=")
-		}
-		if strings.HasPrefix(arg, "-config=") {
-			return strings.TrimPrefix(arg, "-config=")
-		}
-	}
-	return ""
-}
-
-func normalizeServerRuntimeDirs(args []string) {
-	candidates := []string{"/run/lighthop"}
-	if cfgPath := extractConfigPath(args); cfgPath != "" {
-		if data, err := os.ReadFile(cfgPath); err == nil {
-			var probe configProbe
-			if json.Unmarshal(data, &probe) == nil {
-				if dir := strings.TrimSpace(probe.Admin.RuntimeDir); dir != "" {
-					candidates = append(candidates, filepath.Clean(dir))
-				}
-			}
-		}
-	}
-	seen := make(map[string]struct{}, len(candidates))
-	for _, dir := range candidates {
-		if _, ok := seen[dir]; ok {
-			continue
-		}
-		seen[dir] = struct{}{}
-		ensurePrivateRuntimeDirMode(dir)
 	}
 }
 

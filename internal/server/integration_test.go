@@ -372,7 +372,7 @@ func TestUserCLIInstantRevocationAndZeroSecretLeakageDualDriver(t *testing.T) {
 				t.Fatalf("PruneExpiredSessions pruned=%d err=%v", pruned, err)
 			}
 
-			// Verify revoked device reactivation with matching owner/key succeeds.
+			// Verify revoked device cannot be reactivated with the same revoked key (409).
 			status, raw = httpJSON(t, client, http.MethodPost, baseURL+"/api/v1/auth/login",
 				fmt.Sprintf(`{"username":"alice","password":%q}`, pw2), "")
 			if status != http.StatusOK {
@@ -383,18 +383,31 @@ func TestUserCLIInstantRevocationAndZeroSecretLeakageDualDriver(t *testing.T) {
 			if status, _ := httpJSON(t, client, http.MethodDelete, baseURL+"/api/v1/devices/alice-host-1", "", tok3.AccessToken); status != http.StatusNoContent {
 				t.Fatalf("delete device status=%d, want 204", status)
 			}
-			wsRe := registerAndDialWS(t, client, baseURL, tok3.AccessToken, tok3.User.ID, "alice-host-1", devPriv)
+			samePub := devPriv.Public().(ed25519.PublicKey)
+			samePubHex := hex.EncodeToString(samePub)
+			tsRev := time.Now().UTC().UnixMilli()
+			sameSig := hex.EncodeToString(ed25519.Sign(devPriv, DevicePopMessage(tok3.User.ID, "alice-host-1", "linux", true, samePubHex, tsRev)))
+			reviveBody := fmt.Sprintf(`{"device_id":"alice-host-1","name":"Revive","platform":"linux","can_host":true,"identity_pubkey_hex":%q,"timestamp_ms":%d,"signature_hex":%q}`,
+				samePubHex, tsRev, sameSig)
+			if status, _ := httpJSON(t, client, http.MethodPost, baseURL+"/api/v1/devices/register", reviveBody, tok3.AccessToken); status != http.StatusConflict {
+				t.Fatalf("revoked same key re-register status=%d, want 409", status)
+			}
+
+			// Same owner with a fresh different key can re-register the revoked device_id.
+			otherPub, otherPriv, _ := ed25519.GenerateKey(rand.Reader)
+			wsRe := registerAndDialWS(t, client, baseURL, tok3.AccessToken, tok3.User.ID, "alice-host-1", otherPriv)
 			_ = wsRe.Close()
 
-			// Different key on same device_id must still fail with 409.
-			otherPub, otherPriv, _ := ed25519.GenerateKey(rand.Reader)
-			otherPubHex := hex.EncodeToString(otherPub)
+			// Overwriting an active device's public key must still fail with 409.
+			thirdPub, thirdPriv, _ := ed25519.GenerateKey(rand.Reader)
+			thirdPubHex := hex.EncodeToString(thirdPub)
 			tsNow := time.Now().UTC().UnixMilli()
-			otherSig := hex.EncodeToString(ed25519.Sign(otherPriv, DevicePopMessage(tok3.User.ID, "alice-host-1", "linux", true, otherPubHex, tsNow)))
+			thirdSig := hex.EncodeToString(ed25519.Sign(thirdPriv, DevicePopMessage(tok3.User.ID, "alice-host-1", "linux", true, thirdPubHex, tsNow)))
 			conflictBody := fmt.Sprintf(`{"device_id":"alice-host-1","name":"Evil","platform":"linux","can_host":true,"identity_pubkey_hex":%q,"timestamp_ms":%d,"signature_hex":%q}`,
-				otherPubHex, tsNow, otherSig)
+				thirdPubHex, tsNow, thirdSig)
+			_ = otherPub
 			if status, _ := httpJSON(t, client, http.MethodPost, baseURL+"/api/v1/devices/register", conflictBody, tok3.AccessToken); status != http.StatusConflict {
-				t.Fatalf("different key re-register status=%d, want 409", status)
+				t.Fatalf("active device different key overwrite status=%d, want 409", status)
 			}
 
 			allCaptured := strings.Join([]string{
@@ -419,6 +432,44 @@ func TestUserListReadOnlyDoesNotCreateSQLiteFile(t *testing.T) {
 	}
 	if _, err := os.Stat(missingDB); !os.IsNotExist(err) {
 		t.Fatalf("user list unexpectedly created %s (err=%v)", missingDB, err)
+	}
+}
+
+func TestUserListOnReadOnlySQLiteFile(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "ro")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	dbPath := filepath.Join(dir, "users.db")
+	st, err := store.Open(context.Background(), store.Config{Driver: store.DriverSQLite, Path: dbPath})
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	if err := st.Migrate(context.Background()); err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	if _, err := st.CreateUser(context.Background(), "readonlyuser", "$argon2id$v=19$m=8192,t=1,p=1$salt$key", time.Now().UTC().UnixMilli()); err != nil {
+		t.Fatalf("create user: %v", err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+
+	if err := os.Chmod(dbPath, 0o444); err != nil {
+		t.Fatalf("chmod db: %v", err)
+	}
+	if err := os.Chmod(dir, 0o555); err != nil {
+		t.Fatalf("chmod dir: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = os.Chmod(dir, 0o700)
+		_ = os.Chmod(dbPath, 0o600)
+	})
+
+	cfgPath := writeConfig(t, fmt.Sprintf(`{"database":{"driver":"sqlite","path":%q}}`, dbPath))
+	code, stdout, stderr := runCLI(t, "", "user", "list", "--config", cfgPath)
+	if code != 0 || !strings.Contains(stdout, "readonlyuser") {
+		t.Fatalf("user list on read-only db exit=%d stdout=%q stderr=%q", code, stdout, stderr)
 	}
 }
 

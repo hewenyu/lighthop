@@ -66,19 +66,19 @@ func (s *Store) CreateUser(ctx context.Context, username, passwordPHC string, no
 func (s *Store) GetUserByUsername(ctx context.Context, username string) (User, error) {
 	const q = `SELECT id, username, password_phc, auth_version, created_at_ms, updated_at_ms, disabled_at_ms
 		FROM users WHERE username = $1`
-	return scanUser(s.db.QueryRowContext(ctx, q, username))
+	return scanUser(s.readDB().QueryRowContext(ctx, q, username))
 }
 
 func (s *Store) GetUserByID(ctx context.Context, id string) (User, error) {
 	const q = `SELECT id, username, password_phc, auth_version, created_at_ms, updated_at_ms, disabled_at_ms
 		FROM users WHERE id = $1`
-	return scanUser(s.db.QueryRowContext(ctx, q, id))
+	return scanUser(s.readDB().QueryRowContext(ctx, q, id))
 }
 
 func (s *Store) ListUsers(ctx context.Context) ([]User, error) {
 	const q = `SELECT id, username, password_phc, auth_version, created_at_ms, updated_at_ms, disabled_at_ms
 		FROM users ORDER BY created_at_ms ASC, username ASC`
-	rows, err := s.db.QueryContext(ctx, q)
+	rows, err := s.readDB().QueryContext(ctx, q)
 	if err != nil {
 		return nil, MapError(err)
 	}

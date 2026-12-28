@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -171,3 +172,118 @@ func TestHubHostBusyReplacementAndMultiPeerDisconnect(t *testing.T) {
 	checkBye(p2Ch, "s2")
 	checkBye(p3Ch, "s3")
 }
+
+func TestHubSymmetricPeerBindingExpiryRateLimitAndConcurrentTerminate(t *testing.T) {
+	var nowNano atomic.Int64
+	nowNano.Store(time.Unix(1_700_000_000, 0).UTC().UnixNano())
+	hub := NewHub(HubConfig{
+		Clock:          func() time.Time { return time.Unix(0, nowNano.Load()).UTC() },
+		PendingBusyTTL: 100 * time.Millisecond,
+	})
+	defer hub.Close()
+
+	sHost, _ := newWSPair(t)
+	sCtrlA, _ := newWSPair(t)
+	sCtrlB, _ := newWSPair(t)
+
+	hub.Connect(store.Device{ID: "host-1", UserID: "u1", CanHost: true}, "f1", 1, sHost)
+	hub.Connect(store.Device{ID: "ctrl-a", UserID: "u1", CanHost: false}, "f1", 1, sCtrlA)
+	hub.Connect(store.Device{ID: "ctrl-b", UserID: "u1", CanHost: false}, "f1", 1, sCtrlB)
+
+	hEntry := hub.byDevice["host-1"]
+	aEntry := hub.byDevice["ctrl-a"]
+	bEntry := hub.byDevice["ctrl-b"]
+
+	sid := strings.Repeat("aa", 16)
+	if _, _, code, _ := hub.authorizeAndRouteSignal(aEntry, SignalMessage{
+		Type: "signal.connect", SessionID: sid, TargetDeviceID: "host-1",
+	}); code != "" {
+		t.Fatalf("connect failed: %s", code)
+	}
+
+	// Third device ctrl-b must be rejected with ERR_FORBIDDEN on accept/candidate/bye/reject.
+	for _, msgType := range []string{"signal.accept", "signal.candidate", "signal.bye", "signal.reject"} {
+		if _, _, code, _ := hub.authorizeAndRouteSignal(bEntry, SignalMessage{
+			Type: msgType, SessionID: sid, TargetDeviceID: "host-1",
+		}); code != ErrCodeForbidden {
+			t.Fatalf("ctrl-b %s targeting host-1 got %q, want ERR_FORBIDDEN", msgType, code)
+		}
+		if _, _, code, _ := hub.authorizeAndRouteSignal(bEntry, SignalMessage{
+			Type: msgType, SessionID: sid, TargetDeviceID: "ctrl-a",
+		}); code != ErrCodeForbidden {
+			t.Fatalf("ctrl-b %s targeting ctrl-a got %q, want ERR_FORBIDDEN", msgType, code)
+		}
+	}
+	if !hub.Status("host-1").Busy {
+		t.Fatal("host-1 busy lock was cleared by unauthorized ctrl-b signals")
+	}
+
+	// Controller cannot accept its own connect; only host-1 can accept.
+	if _, _, code, _ := hub.authorizeAndRouteSignal(aEntry, SignalMessage{
+		Type: "signal.accept", SessionID: sid, TargetDeviceID: "host-1",
+	}); code != ErrCodeForbidden {
+		t.Fatalf("ctrl-a signal.accept got %q, want ERR_FORBIDDEN", code)
+	}
+
+	// Pending busy TTL expiry must broadcast busy:false and reject late signal.accept with ERR_SESSION_EXPIRED.
+	for len(aEntry.sendCh) > 0 {
+		<-aEntry.sendCh
+	}
+	nowNano.Add(int64(200 * time.Millisecond))
+	if _, _, code, _ := hub.authorizeAndRouteSignal(hEntry, SignalMessage{
+		Type: "signal.accept", SessionID: sid, TargetDeviceID: "ctrl-a",
+	}); code != ErrCodeSessionExpired {
+		t.Fatalf("expired signal.accept got %q, want ERR_SESSION_EXPIRED", code)
+	}
+
+	// Re-connect and test background sweep clears pending busy lock and broadcasts busy=false.
+	sid2 := strings.Repeat("bb", 16)
+	if _, _, code, _ := hub.authorizeAndRouteSignal(aEntry, SignalMessage{
+		Type: "signal.connect", SessionID: sid2, TargetDeviceID: "host-1",
+	}); code != "" {
+		t.Fatalf("connect sid2 failed: %s", code)
+	}
+	for len(aEntry.sendCh) > 0 {
+		<-aEntry.sendCh
+	}
+	nowNano.Add(int64(200 * time.Millisecond))
+	deadline := time.Now().Add(500 * time.Millisecond)
+	sawIdle := false
+	for !sawIdle && time.Now().Before(deadline) {
+		select {
+		case raw := <-aEntry.sendCh:
+			var m SignalMessage
+			if json.Unmarshal(raw, &m) == nil && m.Type == "presence.update" && m.DeviceID == "host-1" && !m.Busy {
+				sawIdle = true
+			}
+		default:
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+	if !sawIdle {
+		t.Fatal("expected background sweep to clear expired pending busy lock and broadcast busy=false")
+	}
+
+	// Inbound signaling flood must trigger ERR_RATE_LIMITED.
+	for len(aEntry.sendCh) > 0 {
+		<-aEntry.sendCh
+	}
+	pingPayload := []byte(`{"type":"ping"}`)
+	sawRateLimited := false
+	for i := 0; i < 200; i++ {
+		hub.handleIncoming(aEntry, pingPayload)
+		for len(aEntry.sendCh) > 0 {
+			var m SignalMessage
+			if json.Unmarshal(<-aEntry.sendCh, &m) == nil && m.Type == "signal.error" && m.Code == "ERR_RATE_LIMITED" {
+				sawRateLimited = true
+			}
+		}
+		if sawRateLimited {
+			break
+		}
+	}
+	if !sawRateLimited {
+		t.Fatal("expected inbound signaling flood to emit ERR_RATE_LIMITED")
+	}
+}
+

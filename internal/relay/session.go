@@ -1,6 +1,7 @@
 package relay
 
 import (
+	"crypto/ed25519"
 	"crypto/hmac"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -24,14 +25,51 @@ const (
 	AckQuotaExceeded byte = 4
 	AckModeDisabled  byte = 5
 
-	MinBindInitFrameBytes = 128
-	BindInitPayloadMin    = 96
-	BindCookiePayloadLen  = 54
-	BindProofPublicLen    = 70
-	BindProofPrivateMin   = 72
-	BindAckPayloadLen     = 4
-	BindCookieTTLSec      = 30
+	MinBindInitFrameBytes    = 128
+	BindInitPayloadMin       = 96
+	BindCookiePayloadLen     = 54
+	BindProofPublicLen       = 70
+	BindProofSlotProofLen    = ed25519.PublicKeySize + ed25519.SignatureSize
+	BindProofPublicSignedLen = BindProofPublicLen + BindProofSlotProofLen
+	BindProofPrivateMin      = 72
+	BindAckPayloadLen        = 4
+	BindCookieTTLSec         = 30
+
+	slotPKDomain              = "lh-slot-pk-v1\x00"
+	bindProofDomain           = "lh-bind-proof-v1\x00"
+	defaultPrivateRebindGrace = 10 * time.Minute
 )
+
+func deriveSlotSecret(pub ed25519.PublicKey) [16]byte {
+	h := sha256.New()
+	h.Write([]byte(slotPKDomain))
+	h.Write(pub)
+	var out [16]byte
+	copy(out[:], h.Sum(nil)[:16])
+	return out
+}
+
+// verifySlotProof checks slot_secret = SHA256("lh-slot-pk-v1\x00" || slot_pk)[0:16] and
+// Ed25519 signature over "lh-bind-proof-v1\x00" || session_tag(16B) || base_payload(70B).
+func verifySlotProof(tag [16]byte, base70 []byte, secret [16]byte, proof96 []byte) ([ed25519.PublicKeySize]byte, bool) {
+	var pk [ed25519.PublicKeySize]byte
+	if len(base70) != BindProofPublicLen || len(proof96) != BindProofSlotProofLen {
+		return pk, false
+	}
+	copy(pk[:], proof96[:ed25519.PublicKeySize])
+	wantSecret := deriveSlotSecret(ed25519.PublicKey(pk[:]))
+	if subtle.ConstantTimeCompare(secret[:], wantSecret[:]) != 1 {
+		return pk, false
+	}
+	var msg [len(bindProofDomain) + 16 + BindProofPublicLen]byte
+	n := copy(msg[:], bindProofDomain)
+	n += copy(msg[n:], tag[:])
+	copy(msg[n:], base70)
+	if !ed25519.Verify(ed25519.PublicKey(pk[:]), msg[:], proof96[ed25519.PublicKeySize:]) {
+		return pk, false
+	}
+	return pk, true
+}
 
 type relayEndpoint interface {
 	sendFrame(raw []byte) bool
@@ -56,6 +94,9 @@ func (u *udpEndpoint) sameAs(other relayEndpoint) bool {
 type relaySlot struct {
 	bound        bool
 	secret       [16]byte
+	hasPubkey    bool
+	pubkey       [ed25519.PublicKeySize]byte
+	ticketExp    time.Time
 	endpoint     relayEndpoint
 	ownerKey     string
 	ownerCharged bool
@@ -104,6 +145,7 @@ type sessionTable struct {
 	maxSessionsPerOwner int
 	halfOpenTimeout     time.Duration
 	idleTimeout         time.Duration
+	privateRebindGrace  time.Duration
 	defaultSessionBps   int64
 }
 
@@ -115,6 +157,7 @@ func newSessionTable(maxSessions, maxPerOwner int, halfOpen, idle time.Duration,
 		maxSessionsPerOwner: maxPerOwner,
 		halfOpenTimeout:     halfOpen,
 		idleTimeout:         idle,
+		privateRebindGrace:  defaultPrivateRebindGrace,
 		defaultSessionBps:   defaultSessionBps,
 	}
 }
@@ -136,12 +179,15 @@ func (st *sessionTable) decOwnerCountLocked(key string) {
 	}
 }
 
-func (st *sessionTable) matchesBoundSlot(tag [16]byte, mode, role byte, secret [16]byte) (string, int64, bool) {
+func (st *sessionTable) matchesBoundSlot(tag [16]byte, mode, role byte, secret [16]byte, now time.Time) (string, int64, time.Time, bool, bool) {
+	if secret == ([16]byte{}) {
+		return "", 0, time.Time{}, false, false
+	}
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	s := st.sessions[tag]
 	if s == nil || s.mode != mode {
-		return "", 0, false
+		return "", 0, time.Time{}, false, false
 	}
 	var slot *relaySlot
 	if role == RoleController {
@@ -150,11 +196,13 @@ func (st *sessionTable) matchesBoundSlot(tag [16]byte, mode, role byte, secret [
 		slot = &s.host
 	}
 	if !slot.bound || subtle.ConstantTimeCompare(slot.secret[:], secret[:]) != 1 {
-		return "", 0, false
+		return "", 0, time.Time{}, false, false
 	}
-	return slot.ownerKey, s.maxBps, true
+	withinGrace := mode != BindModePrivate || slot.ticketExp.IsZero() || !now.After(slot.ticketExp.Add(st.privateRebindGrace))
+	return slot.ownerKey, s.maxBps, slot.ticketExp, withinGrace, true
 }
 
+// Lock order: sessionTable.mu -> wssEndpoint.bindMu.
 func (st *sessionTable) bind(
 	tag [16]byte,
 	mode byte,
@@ -165,8 +213,42 @@ func (st *sessionTable) bind(
 	ticketMaxBps int64,
 	now time.Time,
 ) byte {
+	return st.bindWithProof(tag, mode, role, secret, false, [ed25519.PublicKeySize]byte{}, ep, ownerKey, ticketMaxBps, false, time.Time{}, now)
+}
+
+func (st *sessionTable) bindWithProof(
+	tag [16]byte,
+	mode byte,
+	role byte,
+	secret [16]byte,
+	hasSlotProof bool,
+	slotPK [ed25519.PublicKeySize]byte,
+	ep relayEndpoint,
+	ownerKey string,
+	ticketMaxBps int64,
+	ticketVerified bool,
+	ticketExp time.Time,
+	now time.Time,
+) byte {
+	if secret == ([16]byte{}) {
+		return AckBadCookie
+	}
 	st.mu.Lock()
 	defer st.mu.Unlock()
+
+	if wep, ok := ep.(*wssEndpoint); ok {
+		if oldTag, oldRole, wasBound := wep.binding(); wasBound && (oldTag != tag || oldRole != role) {
+			if old := st.sessions[oldTag]; old != nil {
+				oldSlot := &old.host
+				if oldRole == RoleController {
+					oldSlot = &old.controller
+				}
+				if oldSlot.bound && oldSlot.endpoint != nil && oldSlot.endpoint.sameAs(wep) {
+					return AckRoleTaken
+				}
+			}
+		}
+	}
 
 	s := st.sessions[tag]
 	if s == nil {
@@ -187,7 +269,7 @@ func (st *sessionTable) bind(
 			lastActiveAt: now,
 			ownerKey:     ownerKey,
 			maxBps:       effectiveBps,
-			limiter:      NewTokenBucket(effectiveBps/8, 0, now),
+			limiter:      NewTokenBucket(bpsToBytesPerSec(effectiveBps), 0, now),
 		}
 		st.sessions[tag] = s
 		st.ownerCounts[ownerKey]++
@@ -206,11 +288,17 @@ func (st *sessionTable) bind(
 		slot = &s.host
 	}
 
-	if slot.bound && subtle.ConstantTimeCompare(slot.secret[:], secret[:]) != 1 {
+	wasBound := slot.bound
+	if wasBound && subtle.ConstantTimeCompare(slot.secret[:], secret[:]) != 1 {
 		return AckRoleTaken
 	}
+	if wasBound && slot.hasPubkey {
+		if !hasSlotProof || subtle.ConstantTimeCompare(slot.pubkey[:], slotPK[:]) != 1 {
+			return AckRoleTaken
+		}
+	}
 
-	if !slot.bound {
+	if !wasBound {
 		if mode == BindModePublic && ownerKey != s.ownerKey {
 			if st.maxSessionsPerOwner > 0 && st.ownerCounts[ownerKey] >= st.maxSessionsPerOwner {
 				return AckQuotaExceeded
@@ -223,14 +311,27 @@ func (st *sessionTable) bind(
 
 	slot.bound = true
 	slot.secret = secret
+	if hasSlotProof && !slot.hasPubkey {
+		slot.hasPubkey = true
+		slot.pubkey = slotPK
+	}
+	if ticketVerified && !ticketExp.IsZero() {
+		slot.ticketExp = ticketExp
+	}
 	slot.endpoint = ep
-	s.lastActiveAt = now
+	if wep, ok := ep.(*wssEndpoint); ok {
+		wep.setBinding(tag, role)
+	}
+	// Do not extend session inactivity on a private post-expiry grace rebind without a fresh ticket.
+	if !wasBound || mode == BindModePublic || ticketVerified || slot.ticketExp.IsZero() || !now.After(slot.ticketExp) {
+		s.lastActiveAt = now
+	}
 	if s.controller.bound && s.host.bound {
 		s.established = true
 	}
 	if ticketMaxBps > 0 && (s.maxBps <= 0 || ticketMaxBps < s.maxBps) {
 		s.maxBps = ticketMaxBps
-		s.limiter = NewTokenBucket(ticketMaxBps/8, 0, now)
+		s.limiter = NewTokenBucket(bpsToBytesPerSec(ticketMaxBps), 0, now)
 	}
 	return AckOK
 }
@@ -292,14 +393,25 @@ func (st *sessionTable) reap(now time.Time) int {
 }
 
 func (st *sessionTable) detachEndpoint(ep relayEndpoint) {
+	wep, ok := ep.(*wssEndpoint)
+	if !ok {
+		return
+	}
+	tag, role, bound := wep.clearBinding()
+	if !bound {
+		return
+	}
 	st.mu.Lock()
 	defer st.mu.Unlock()
-	for _, s := range st.sessions {
-		if s.controller.bound && s.controller.endpoint != nil && s.controller.endpoint.sameAs(ep) {
-			s.controller.endpoint = nil
-		}
-		if s.host.bound && s.host.endpoint != nil && s.host.endpoint.sameAs(ep) {
-			s.host.endpoint = nil
-		}
+	s := st.sessions[tag]
+	if s == nil {
+		return
+	}
+	slot := &s.host
+	if role == RoleController {
+		slot = &s.controller
+	}
+	if slot.bound && slot.endpoint != nil && slot.endpoint.sameAs(ep) {
+		slot.endpoint = nil
 	}
 }

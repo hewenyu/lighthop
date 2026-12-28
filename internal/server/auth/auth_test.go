@@ -184,13 +184,14 @@ func TestRegistrationSwitchAndConcurrentCaseVariantConflict(t *testing.T) {
 		var created, conflicts, others atomic.Int32
 		start := make(chan struct{})
 		for i := 0; i < workers; i++ {
+			i := i
 			name := variants[i%len(variants)]
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
 				<-start
 				body := fmt.Sprintf(`{"username":%q,"password":"CorrectPassword123!"}`, name)
-				r := doJSON(t, handler, http.MethodPost, "/api/v1/auth/register", body, "127.0.0.1:2000", nil)
+				r := doJSON(t, handler, http.MethodPost, "/api/v1/auth/register", body, fmt.Sprintf("127.0.0.%d:2000", i+1), nil)
 				switch r.Code {
 				case http.StatusCreated:
 					created.Add(1)
@@ -337,13 +338,14 @@ func TestRefreshRotationReplayDetectionAndConcurrency(t *testing.T) {
 			t.Fatalf("winner access token after concurrent replay status = %d, want 401", r.Code)
 		}
 		if r := doJSON(t, handler, http.MethodPost, "/api/v1/auth/refresh",
-			fmt.Sprintf(`{"refresh_token":%q}`, winner.RefreshToken), "127.0.0.1:3002", nil); r.Code != http.StatusUnauthorized {
+			fmt.Sprintf(`{"refresh_token":%q}`, winner.RefreshToken), "127.0.0.3:3002", nil); r.Code != http.StatusUnauthorized {
 			t.Fatalf("winner refresh token after concurrent replay status = %d, want 401", r.Code)
 		}
 
 		for round := 0; round < 30; round++ {
+			roundIP := fmt.Sprintf("127.0.1.%d:3100", round+1)
 			rLogin := doJSON(t, handler, http.MethodPost, "/api/v1/auth/login",
-				`{"username":"alice","password":"CorrectPassword123!"}`, fmt.Sprintf("127.0.1.%d:3100", round+1), nil)
+				`{"username":"alice","password":"CorrectPassword123!"}`, roundIP, nil)
 			if rLogin.Code != http.StatusOK {
 				t.Fatalf("round %d login = %d", round, rLogin.Code)
 			}
@@ -352,7 +354,7 @@ func TestRefreshRotationReplayDetectionAndConcurrency(t *testing.T) {
 				t.Fatalf("round %d unmarshal t0: %v", round, err)
 			}
 			r1 := doJSON(t, handler, http.MethodPost, "/api/v1/auth/refresh",
-				fmt.Sprintf(`{"refresh_token":%q}`, t0.RefreshToken), "127.0.1.1:3100", nil)
+				fmt.Sprintf(`{"refresh_token":%q}`, t0.RefreshToken), roundIP, nil)
 			if r1.Code != http.StatusOK {
 				t.Fatalf("round %d refresh t0 = %d", round, r1.Code)
 			}
@@ -372,7 +374,7 @@ func TestRefreshRotationReplayDetectionAndConcurrency(t *testing.T) {
 			go func() {
 				defer roundWG.Done()
 				<-goCh
-				res := doJSON(t, handler, http.MethodPost, "/api/v1/auth/logout", "", "127.0.1.1:3100",
+				res := doJSON(t, handler, http.MethodPost, "/api/v1/auth/logout", "", roundIP,
 					map[string]string{"Authorization": "Bearer " + t1.AccessToken})
 				logoutCode = res.Code
 			}()
@@ -380,7 +382,7 @@ func TestRefreshRotationReplayDetectionAndConcurrency(t *testing.T) {
 				defer roundWG.Done()
 				<-goCh
 				res := doJSON(t, handler, http.MethodPost, "/api/v1/auth/refresh",
-					fmt.Sprintf(`{"refresh_token":%q}`, t1.RefreshToken), "127.0.1.1:3100", nil)
+					fmt.Sprintf(`{"refresh_token":%q}`, t1.RefreshToken), roundIP, nil)
 				rotCode = res.Code
 				if res.Code == http.StatusOK {
 					_ = json.Unmarshal(res.Body.Bytes(), &t2)
@@ -397,7 +399,7 @@ func TestRefreshRotationReplayDetectionAndConcurrency(t *testing.T) {
 			}
 			if logoutCode == http.StatusNoContent {
 				if rotCode == http.StatusOK {
-					if r := doJSON(t, handler, http.MethodGet, "/api/v1/auth/me", "", "127.0.1.1:3100",
+					if r := doJSON(t, handler, http.MethodGet, "/api/v1/auth/me", "", roundIP,
 						map[string]string{"Authorization": "Bearer " + t2.AccessToken}); r.Code != http.StatusUnauthorized {
 						t.Fatalf("round %d t2 survived logout 204: status = %d", round, r.Code)
 					}
@@ -406,8 +408,9 @@ func TestRefreshRotationReplayDetectionAndConcurrency(t *testing.T) {
 		}
 
 		for round := 0; round < 30; round++ {
+			roundIP := fmt.Sprintf("127.0.2.%d:3200", round+1)
 			rLogin := doJSON(t, handler, http.MethodPost, "/api/v1/auth/login",
-				`{"username":"alice","password":"CorrectPassword123!"}`, fmt.Sprintf("127.0.2.%d:3200", round+1), nil)
+				`{"username":"alice","password":"CorrectPassword123!"}`, roundIP, nil)
 			if rLogin.Code != http.StatusOK {
 				t.Fatalf("dual replay round %d login = %d", round, rLogin.Code)
 			}
@@ -416,12 +419,12 @@ func TestRefreshRotationReplayDetectionAndConcurrency(t *testing.T) {
 				t.Fatalf("unmarshal t0: %v", err)
 			}
 			r1 := doJSON(t, handler, http.MethodPost, "/api/v1/auth/refresh",
-				fmt.Sprintf(`{"refresh_token":%q}`, t0.RefreshToken), "127.0.2.1:3200", nil)
+				fmt.Sprintf(`{"refresh_token":%q}`, t0.RefreshToken), roundIP, nil)
 			if r1.Code != http.StatusOK || json.Unmarshal(r1.Body.Bytes(), &t1) != nil {
 				t.Fatalf("dual replay round %d refresh t0 = %d", round, r1.Code)
 			}
 			r2 := doJSON(t, handler, http.MethodPost, "/api/v1/auth/refresh",
-				fmt.Sprintf(`{"refresh_token":%q}`, t1.RefreshToken), "127.0.2.1:3200", nil)
+				fmt.Sprintf(`{"refresh_token":%q}`, t1.RefreshToken), roundIP, nil)
 			if r2.Code != http.StatusOK || json.Unmarshal(r2.Body.Bytes(), &t2) != nil {
 				t.Fatalf("dual replay round %d refresh t1 = %d", round, r2.Code)
 			}
@@ -437,13 +440,13 @@ func TestRefreshRotationReplayDetectionAndConcurrency(t *testing.T) {
 				defer roundWG.Done()
 				<-goCh
 				code0 = doJSON(t, handler, http.MethodPost, "/api/v1/auth/refresh",
-					fmt.Sprintf(`{"refresh_token":%q}`, t0.RefreshToken), "127.0.2.1:3200", nil).Code
+					fmt.Sprintf(`{"refresh_token":%q}`, t0.RefreshToken), roundIP, nil).Code
 			}()
 			go func() {
 				defer roundWG.Done()
 				<-goCh
 				code1 = doJSON(t, handler, http.MethodPost, "/api/v1/auth/refresh",
-					fmt.Sprintf(`{"refresh_token":%q}`, t1.RefreshToken), "127.0.2.1:3200", nil).Code
+					fmt.Sprintf(`{"refresh_token":%q}`, t1.RefreshToken), roundIP, nil).Code
 			}()
 			close(goCh)
 			roundWG.Wait()
@@ -451,7 +454,7 @@ func TestRefreshRotationReplayDetectionAndConcurrency(t *testing.T) {
 			if code0 != http.StatusUnauthorized || code1 != http.StatusUnauthorized {
 				t.Fatalf("dual replay round %d statuses = (%d, %d), want (401, 401)", round, code0, code1)
 			}
-			if r := doJSON(t, handler, http.MethodGet, "/api/v1/auth/me", "", "127.0.2.1:3200",
+			if r := doJSON(t, handler, http.MethodGet, "/api/v1/auth/me", "", roundIP,
 				map[string]string{"Authorization": "Bearer " + t2.AccessToken}); r.Code != http.StatusUnauthorized {
 				t.Fatalf("dual replay round %d t2 survived: status = %d", round, r.Code)
 			}
@@ -587,16 +590,19 @@ func TestRateLimitAntiXFFSpoofBurstAndArgon2ConcurrencyGuard(t *testing.T) {
 
 		var wg sync.WaitGroup
 		var got401, got503 atomic.Int32
+		var first503IPMu sync.Mutex
+		var first503IP string
 		start := make(chan struct{})
 		for i := 0; i < 4; i++ {
 			i := i
+			ip := fmt.Sprintf("127.0.0.%d:7000", 50+i)
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
 				<-start
 				r := doJSON(t, guardHandler, http.MethodPost, "/api/v1/auth/login",
 					fmt.Sprintf(`{"username":"nonexistent_%d","password":"SomePassword123!"}`, i),
-					"127.0.0.50:7000", nil)
+					ip, nil)
 				switch r.Code {
 				case http.StatusUnauthorized:
 					got401.Add(1)
@@ -604,6 +610,11 @@ func TestRateLimitAntiXFFSpoofBurstAndArgon2ConcurrencyGuard(t *testing.T) {
 					if r.Header().Get("Retry-After") != "1" {
 						t.Errorf("503 missing Retry-After: 1")
 					}
+					first503IPMu.Lock()
+					if first503IP == "" {
+						first503IP = ip
+					}
+					first503IPMu.Unlock()
 					got503.Add(1)
 				default:
 					t.Errorf("unexpected status %d: %s", r.Code, r.Body.String())
@@ -616,18 +627,17 @@ func TestRateLimitAntiXFFSpoofBurstAndArgon2ConcurrencyGuard(t *testing.T) {
 		if got401.Load() < 1 || got503.Load() < 1 {
 			t.Fatalf("expected both 401 and 503 under concurrency cap=1, got 401=%d 503=%d", got401.Load(), got503.Load())
 		}
-		remainingBudget := 5 - int(got401.Load())
-		for i := 0; i < remainingBudget; i++ {
+		for i := 0; i < 5; i++ {
 			r := doJSON(t, guardHandler, http.MethodPost, "/api/v1/auth/login",
-				`{"username":"nonexistent_follow","password":"SomePassword123!"}`,
-				"127.0.0.50:7000", nil)
+				fmt.Sprintf(`{"username":"nonexistent_follow_%d","password":"SomePassword123!"}`, i),
+				first503IP, nil)
 			if r.Code != http.StatusUnauthorized {
 				t.Fatalf("post-503 attempt %d status = %d, want 401 (503 should have released reservation)", i+1, r.Code)
 			}
 		}
 		rOver := doJSON(t, guardHandler, http.MethodPost, "/api/v1/auth/login",
-			`{"username":"nonexistent_follow","password":"SomePassword123!"}`,
-			"127.0.0.50:7000", nil)
+			`{"username":"nonexistent_follow_over","password":"SomePassword123!"}`,
+			first503IP, nil)
 		if rOver.Code != http.StatusTooManyRequests {
 			t.Fatalf("attempt after exhausting remaining budget = %d, want 429", rOver.Code)
 		}
@@ -714,3 +724,112 @@ func TestProtocolHardeningLogoutAndBearerStrictness(t *testing.T) {
 		}
 	})
 }
+
+func TestRegisterAndRefreshRateLimitsAndDuplicateSkipsArgon2(t *testing.T) {
+	forEachDriver(t, func(t *testing.T, st *store.Store) {
+		hasher, err := auth.NewPasswordHasher(fastTestArgon2, 1, 25*time.Millisecond)
+		if err != nil {
+			t.Fatalf("new hasher: %v", err)
+		}
+		svc := newTestService(t, st, auth.ServiceConfig{
+			AllowRegistration: true,
+			Hasher:            hasher,
+		})
+		handler := svc.Handler()
+
+		if r := doJSON(t, handler, http.MethodPost, "/api/v1/auth/register",
+			`{"username":"takenuser","password":"CorrectPassword123!"}`, "198.51.100.1:1000", nil); r.Code != http.StatusCreated {
+			t.Fatalf("seed register = %d: %s", r.Code, r.Body.String())
+		}
+
+		// Occupy the single Argon2id slot to prove duplicate username returns 409 without hashing.
+		slowHasher, err := auth.NewPasswordHasher(auth.DefaultArgon2Params(), 1, 20*time.Millisecond)
+		if err != nil {
+			t.Fatalf("slow hasher: %v", err)
+		}
+		svcSlow := newTestService(t, st, auth.ServiceConfig{
+			AllowRegistration: true,
+			Hasher:            slowHasher,
+		})
+		slowHandler := svcSlow.Handler()
+		holdDone := make(chan struct{})
+		go func() {
+			defer close(holdDone)
+			_, _ = slowHasher.Hash(context.Background(), "HoldingSlotPassword123!")
+		}()
+		time.Sleep(10 * time.Millisecond)
+		dup := doJSON(t, slowHandler, http.MethodPost, "/api/v1/auth/register",
+			`{"username":"takenuser","password":"CorrectPassword123!"}`, "198.51.100.2:1000", nil)
+		<-holdDone
+		if dup.Code != http.StatusConflict {
+			t.Fatalf("duplicate register under saturated hasher = %d, want 409 (body=%s)", dup.Code, dup.Body.String())
+		}
+
+		// Register endpoint must rate limit a single IP.
+		var sawReg429 bool
+		for i := 0; i < 15; i++ {
+			r := doJSON(t, handler, http.MethodPost, "/api/v1/auth/register",
+				fmt.Sprintf(`{"username":"reguser%d","password":"CorrectPassword123!"}`, i), "198.51.100.50:1000", nil)
+			if r.Code == http.StatusTooManyRequests {
+				sawReg429 = true
+				if r.Header().Get("Retry-After") == "" {
+					t.Fatal("register 429 missing Retry-After")
+				}
+				break
+			}
+		}
+		if !sawReg429 {
+			t.Fatal("expected /api/v1/auth/register to rate limit repeated requests from one IP")
+		}
+
+		// Login and verify /refresh rate limits per family across distinct IPs.
+		login := doJSON(t, handler, http.MethodPost, "/api/v1/auth/login",
+			`{"username":"takenuser","password":"CorrectPassword123!"}`, "198.51.100.60:1000", nil)
+		if login.Code != http.StatusOK {
+			t.Fatalf("login = %d: %s", login.Code, login.Body.String())
+		}
+		var tok authTokens
+		if err := json.Unmarshal(login.Body.Bytes(), &tok); err != nil {
+			t.Fatalf("unmarshal tok: %v", err)
+		}
+		var sawFamily429 bool
+		curRefresh := tok.RefreshToken
+		for i := 0; i < 15; i++ {
+			r := doJSON(t, handler, http.MethodPost, "/api/v1/auth/refresh",
+				fmt.Sprintf(`{"refresh_token":%q}`, curRefresh), fmt.Sprintf("198.51.101.%d:1000", i+1), nil)
+			if r.Code == http.StatusTooManyRequests {
+				sawFamily429 = true
+				if r.Header().Get("Retry-After") == "" {
+					t.Fatal("refresh 429 missing Retry-After")
+				}
+				break
+			}
+			if r.Code != http.StatusOK {
+				t.Fatalf("refresh %d = %d: %s", i, r.Code, r.Body.String())
+			}
+			var next authTokens
+			if err := json.Unmarshal(r.Body.Bytes(), &next); err != nil {
+				t.Fatalf("unmarshal next: %v", err)
+			}
+			curRefresh = next.RefreshToken
+		}
+		if !sawFamily429 {
+			t.Fatal("expected /api/v1/auth/refresh to rate limit rotations per family across distinct IPs")
+		}
+
+		// Verify /refresh rate limits repeated bogus token failures from one IP.
+		var sawRefreshFail429 bool
+		for i := 0; i < 15; i++ {
+			r := doJSON(t, handler, http.MethodPost, "/api/v1/auth/refresh",
+				fmt.Sprintf(`{"refresh_token":"bogus-token-%d"}`, i), "198.51.100.70:1000", nil)
+			if r.Code == http.StatusTooManyRequests {
+				sawRefreshFail429 = true
+				break
+			}
+		}
+		if !sawRefreshFail429 {
+			t.Fatal("expected /api/v1/auth/refresh to rate limit repeated invalid token failures per IP")
+		}
+	})
+}
+

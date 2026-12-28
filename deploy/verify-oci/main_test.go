@@ -123,7 +123,7 @@ func validEntries() []syntheticEntry {
 		{name: "usr/local/bin/lighthop-relay", typeflag: tar.TypeReg, mode: 0o755, body: []byte("rly")},
 		{name: "etc/ssl/certs/ca-certificates.crt", typeflag: tar.TypeReg, mode: 0o644, body: []byte("ca")},
 		{name: "var/lib/lighthop", typeflag: tar.TypeDir, mode: 0o700, uid: 65532, gid: 65532},
-		{name: "run/lighthop", typeflag: tar.TypeDir, mode: 0o700, uid: 65532, gid: 65532},
+		{name: "etc/lighthop", typeflag: tar.TypeDir, mode: 0o755, uid: 0, gid: 0},
 	}
 }
 
@@ -193,16 +193,67 @@ func TestVerifyOCILayoutRejectsViolations(t *testing.T) {
 		}
 	})
 
-	t.Run("wide runtime dir mode", func(t *testing.T) {
+	t.Run("wide data dir mode", func(t *testing.T) {
 		entries := validEntries()
 		for i := range entries {
-			if entries[i].name == "run/lighthop" {
+			if entries[i].name == "var/lib/lighthop" {
 				entries[i].mode = 0o755
 			}
 		}
 		dir := buildSyntheticOCI(t, "arm64", "65532:65532", entries)
 		if err := verifyOCILayout(dir, "arm64"); err == nil || !strings.Contains(err.Error(), "0700") {
 			t.Fatalf("err = %v, want 0700 mode error", err)
+		}
+	})
+
+	t.Run("missing etc/lighthop", func(t *testing.T) {
+		entries := validEntries()
+		filtered := make([]syntheticEntry, 0, len(entries)-1)
+		for _, e := range entries {
+			if e.name != "etc/lighthop" {
+				filtered = append(filtered, e)
+			}
+		}
+		dir := buildSyntheticOCI(t, "arm64", "65532:65532", filtered)
+		if err := verifyOCILayout(dir, "arm64"); err == nil || !strings.Contains(err.Error(), "etc/lighthop") {
+			t.Fatalf("err = %v, want missing etc/lighthop error", err)
+		}
+	})
+
+	t.Run("non-root etc/lighthop owner", func(t *testing.T) {
+		entries := validEntries()
+		for i := range entries {
+			if entries[i].name == "etc/lighthop" {
+				entries[i].uid = 65532
+				entries[i].gid = 65532
+			}
+		}
+		dir := buildSyntheticOCI(t, "arm64", "65532:65532", entries)
+		if err := verifyOCILayout(dir, "arm64"); err == nil || !strings.Contains(err.Error(), "0:0") {
+			t.Fatalf("err = %v, want 0:0 owner error", err)
+		}
+	})
+
+	t.Run("wide etc/lighthop mode", func(t *testing.T) {
+		entries := validEntries()
+		for i := range entries {
+			if entries[i].name == "etc/lighthop" {
+				entries[i].mode = 0o775
+			}
+		}
+		dir := buildSyntheticOCI(t, "arm64", "65532:65532", entries)
+		if err := verifyOCILayout(dir, "arm64"); err == nil || !strings.Contains(err.Error(), "0755") {
+			t.Fatalf("err = %v, want 0755 mode error", err)
+		}
+	})
+
+	t.Run("obsolete run/lighthop present", func(t *testing.T) {
+		entries := append(validEntries(), syntheticEntry{
+			name: "run/lighthop", typeflag: tar.TypeDir, mode: 0o700, uid: 65532, gid: 65532,
+		})
+		dir := buildSyntheticOCI(t, "arm64", "65532:65532", entries)
+		if err := verifyOCILayout(dir, "arm64"); err == nil || !strings.Contains(err.Error(), "run/lighthop") {
+			t.Fatalf("err = %v, want obsolete run/lighthop error", err)
 		}
 	})
 }

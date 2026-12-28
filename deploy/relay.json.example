@@ -2,6 +2,8 @@
   "listen_addr": "0.0.0.0:9443",
   "udp_listen_addr": "0.0.0.0:9444",
   "public_url": "https://relay.example.com:9443",
+  "tls_cert_file": "/etc/lighthop/tls/fullchain.pem",
+  "tls_key_file": "/etc/lighthop/tls/privkey.pem",
   "relay_id": "relay-1",
   "public_mode": true,
   "private_mode": false,

@@ -3,10 +3,20 @@ package server
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
+	"math/big"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func run(t *testing.T, args ...string) (int, string, string) {
@@ -183,3 +193,149 @@ func TestPrivateRelayRequiresTicketSigningSeed(t *testing.T) {
 		t.Fatalf("ticket-pubkey without seed exit=%d stderr=%q", code, stderr)
 	}
 }
+
+func TestNonLoopbackHTTPSValidationFailClosed(t *testing.T) {
+	cases := []struct {
+		name   string
+		body   string
+		wantOK bool
+	}{
+		{
+			name:   "non-loopback https without tls or trusted proxy fails",
+			body:   `{"listen_addr": "0.0.0.0:8443", "public_url": "https://control.example.com"}`,
+			wantOK: false,
+		},
+		{
+			name:   "wildcard port https without tls fails",
+			body:   `{"listen_addr": ":8443", "public_url": "https://control.example.com"}`,
+			wantOK: false,
+		},
+		{
+			name:   "non-loopback https with trusted_proxies passes",
+			body:   `{"listen_addr": "0.0.0.0:8443", "public_url": "https://control.example.com", "auth": {"trusted_proxies": ["10.0.0.0/8"]}}`,
+			wantOK: true,
+		},
+		{
+			name:   "non-loopback https with allow_insecure_http passes",
+			body:   `{"listen_addr": "0.0.0.0:8443", "public_url": "https://control.example.com", "allow_insecure_http": true}`,
+			wantOK: true,
+		},
+		{
+			name:   "loopback https without tls passes",
+			body:   `{"listen_addr": "127.0.0.1:8443", "public_url": "https://control.example.com"}`,
+			wantOK: true,
+		},
+		{
+			name:   "non-loopback http without tls passes",
+			body:   `{"listen_addr": "0.0.0.0:8443", "public_url": "http://control.example.com"}`,
+			wantOK: true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			path := writeConfig(t, tc.body)
+			code, _, stderr := run(t, "--config", path, "--validate-config")
+			if tc.wantOK && code != 0 {
+				t.Fatalf("exit = %d, want 0 (stderr=%q)", code, stderr)
+			}
+			if !tc.wantOK && code != 1 {
+				t.Fatalf("exit = %d, want 1 (stderr=%q)", code, stderr)
+			}
+		})
+	}
+}
+
+func generateSelfSignedCertFiles(t *testing.T, certPath, keyPath, cn string, modTime time.Time) {
+	t.Helper()
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("generate key: %v", err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: cn},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(24 * time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &priv.PublicKey, priv)
+	if err != nil {
+		t.Fatalf("create cert: %v", err)
+	}
+	keyDER, err := x509.MarshalECPrivateKey(priv)
+	if err != nil {
+		t.Fatalf("marshal key: %v", err)
+	}
+	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
+	if err := os.WriteFile(certPath, certPEM, 0o600); err != nil {
+		t.Fatalf("write cert: %v", err)
+	}
+	if err := os.WriteFile(keyPath, keyPEM, 0o600); err != nil {
+		t.Fatalf("write key: %v", err)
+	}
+	_ = os.Chtimes(certPath, modTime, modTime)
+	_ = os.Chtimes(keyPath, modTime, modTime)
+}
+
+func TestTLSCertificateHotReloadAndPartialWriteFallback(t *testing.T) {
+	dir := t.TempDir()
+	certPath := filepath.Join(dir, "cert.pem")
+	keyPath := filepath.Join(dir, "key.pem")
+	t0 := time.Now().Add(-10 * time.Minute).Truncate(time.Second)
+	generateSelfSignedCertFiles(t, certPath, keyPath, "cert-v1", t0)
+
+	cfg := DefaultConfig()
+	cfg.ListenAddr = "127.0.0.1:0"
+	cfg.TLSCertFile = certPath
+	cfg.TLSKeyFile = keyPath
+	cfg.Database.Path = filepath.Join(dir, "tls.db")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	srv, err := NewServer(ctx, cfg)
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- srv.Serve(ctx) }()
+	t.Cleanup(func() {
+		cancel()
+		_ = srv.Close()
+		<-done
+	})
+
+	fetchCN := func() string {
+		t.Helper()
+		conn, err := tls.Dial("tcp", srv.Addr(), &tls.Config{InsecureSkipVerify: true})
+		if err != nil {
+			t.Fatalf("tls.Dial: %v", err)
+		}
+		defer func() { _ = conn.Close() }()
+		return conn.ConnectionState().PeerCertificates[0].Subject.CommonName
+	}
+
+	if got := fetchCN(); got != "cert-v1" {
+		t.Fatalf("initial cert CN = %q, want cert-v1", got)
+	}
+
+	// Simulate partial write: should keep serving cert-v1.
+	t1 := t0.Add(1 * time.Minute)
+	if err := os.WriteFile(certPath, []byte("not-a-valid-pem"), 0o600); err != nil {
+		t.Fatalf("corrupt cert: %v", err)
+	}
+	_ = os.Chtimes(certPath, t1, t1)
+	if got := fetchCN(); got != "cert-v1" {
+		t.Fatalf("partial write cert CN = %q, want cached cert-v1", got)
+	}
+
+	// Complete rotation with newer mtime: must serve cert-v2 without restart.
+	t2 := t0.Add(2 * time.Minute)
+	generateSelfSignedCertFiles(t, certPath, keyPath, "cert-v2", t2)
+	if got := fetchCN(); got != "cert-v2" {
+		t.Fatalf("reloaded cert CN = %q, want cert-v2", got)
+	}
+}
+

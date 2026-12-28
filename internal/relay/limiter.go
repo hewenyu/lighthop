@@ -9,6 +9,21 @@ import (
 
 const defaultMinBurstBytes = 4800
 
+// bpsToBytesPerSec rounds positive bitrates up to at least 1 byte/sec so 1..7 bps cannot collapse to 0 (unlimited).
+func bpsToBytesPerSec(bps int64) int64 {
+	if bps <= 0 {
+		return 0
+	}
+	q := bps / 8
+	if bps%8 != 0 {
+		q++
+	}
+	if q < 1 {
+		return 1
+	}
+	return q
+}
+
 type TokenBucket struct {
 	mu              sync.Mutex
 	rateBytesPerSec float64
@@ -73,15 +88,54 @@ func normalizeAddrKey(addr netip.Addr) netip.Addr {
 }
 
 type ipBucketEntry struct {
+	addr       netip.Addr
 	tokens     float64
 	lastRefill time.Time
+	prev       *ipBucketEntry
+	next       *ipBucketEntry
 }
 
 type ipLimiterShard struct {
 	mu             sync.Mutex
 	entries        map[netip.Addr]*ipBucketEntry
+	head           *ipBucketEntry // most recently used
+	tail           *ipBucketEntry // least recently used
 	overflow       ipBucketEntry
 	overflowActive bool
+}
+
+func (sh *ipLimiterShard) pushFront(e *ipBucketEntry) {
+	e.prev = nil
+	e.next = sh.head
+	if sh.head != nil {
+		sh.head.prev = e
+	} else {
+		sh.tail = e
+	}
+	sh.head = e
+}
+
+func (sh *ipLimiterShard) remove(e *ipBucketEntry) {
+	if e.prev != nil {
+		e.prev.next = e.next
+	} else {
+		sh.head = e.next
+	}
+	if e.next != nil {
+		e.next.prev = e.prev
+	} else {
+		sh.tail = e.prev
+	}
+	e.prev = nil
+	e.next = nil
+}
+
+func (sh *ipLimiterShard) moveToFront(e *ipBucketEntry) {
+	if sh.head == e {
+		return
+	}
+	sh.remove(e)
+	sh.pushFront(e)
 }
 
 type IPLimiter struct {
@@ -135,18 +189,9 @@ func (l *IPLimiter) Allow(addr netip.Addr, now time.Time) bool {
 	e := sh.entries[addr]
 	if e == nil {
 		if len(sh.entries) >= l.maxPerShd {
-			var oldestKey netip.Addr
-			var oldestTime time.Time
-			first := true
-			for k, v := range sh.entries {
-				if first || v.lastRefill.Before(oldestTime) {
-					oldestKey = k
-					oldestTime = v.lastRefill
-					first = false
-				}
-			}
-			// Guard against eviction-reset attacks: if all entries are still active, spill into a shared shard bucket.
-			if !first && now.Sub(oldestTime) < ipLimiterActiveEvictGuard {
+			oldest := sh.tail
+			// Guard against eviction-reset attacks: if the LRU entry is still active, spill into a shared shard bucket.
+			if oldest != nil && now.Sub(oldest.lastRefill) < ipLimiterActiveEvictGuard {
 				if !sh.overflowActive {
 					sh.overflow = ipBucketEntry{
 						tokens:     l.burst,
@@ -156,16 +201,21 @@ func (l *IPLimiter) Allow(addr netip.Addr, now time.Time) bool {
 				}
 				return l.consumeEntry(&sh.overflow, now)
 			}
-			if !first {
-				delete(sh.entries, oldestKey)
+			if oldest != nil {
+				sh.remove(oldest)
+				delete(sh.entries, oldest.addr)
 			}
 		}
-		sh.entries[addr] = &ipBucketEntry{
+		entry := &ipBucketEntry{
+			addr:       addr,
 			tokens:     l.burst - 1,
 			lastRefill: now,
 		}
+		sh.entries[addr] = entry
+		sh.pushFront(entry)
 		return true
 	}
 
+	sh.moveToFront(e)
 	return l.consumeEntry(e, now)
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/tls"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -11,6 +12,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -229,6 +231,19 @@ func NewServer(ctx context.Context, cfg Config, opts ...Option) (*Server, error)
 		WriteTimeout:      15 * time.Second,
 		IdleTimeout:       60 * time.Second,
 	}
+	if cfg.TLSCertFile != "" && cfg.TLSKeyFile != "" {
+		reloader, err := newTLSCertReloader(cfg.TLSCertFile, cfg.TLSKeyFile, logger)
+		if err != nil {
+			_ = ln.Close()
+			presenceHub.Close()
+			_ = st.Close()
+			return nil, err
+		}
+		httpSrv.TLSConfig = &tls.Config{
+			MinVersion:     tls.VersionTLS12,
+			GetCertificate: reloader.GetCertificate,
+		}
+	}
 
 	return &Server{
 		cfg:          cfg,
@@ -243,6 +258,93 @@ func NewServer(ctx context.Context, cfg Config, opts ...Option) (*Server, error)
 		logger:       logger,
 		stopCh:       make(chan struct{}),
 	}, nil
+}
+
+type tlsCertReloader struct {
+	certFile string
+	keyFile  string
+	logger   *slog.Logger
+
+	mu          sync.RWMutex
+	cert        *tls.Certificate
+	certModTime time.Time
+	certSize    int64
+	keyModTime  time.Time
+	keySize     int64
+}
+
+func newTLSCertReloader(certFile, keyFile string, logger *slog.Logger) (*tlsCertReloader, error) {
+	r := &tlsCertReloader{
+		certFile: certFile,
+		keyFile:  keyFile,
+		logger:   logger,
+	}
+	if _, err := r.reloadLocked(); err != nil {
+		return nil, fmt.Errorf("load TLS certificate: %w", err)
+	}
+	return r, nil
+}
+
+func (r *tlsCertReloader) reloadLocked() (*tls.Certificate, error) {
+	certInfo, err := os.Stat(r.certFile)
+	if err != nil {
+		return r.cert, err
+	}
+	keyInfo, err := os.Stat(r.keyFile)
+	if err != nil {
+		return r.cert, err
+	}
+	if r.cert != nil &&
+		certInfo.ModTime().Equal(r.certModTime) && certInfo.Size() == r.certSize &&
+		keyInfo.ModTime().Equal(r.keyModTime) && keyInfo.Size() == r.keySize {
+		return r.cert, nil
+	}
+	pair, err := tls.LoadX509KeyPair(r.certFile, r.keyFile)
+	if err != nil {
+		return r.cert, err
+	}
+	r.cert = &pair
+	r.certModTime = certInfo.ModTime()
+	r.certSize = certInfo.Size()
+	r.keyModTime = keyInfo.ModTime()
+	r.keySize = keyInfo.Size()
+	return r.cert, nil
+}
+
+func (r *tlsCertReloader) GetCertificate(*tls.ClientHelloInfo) (*tls.Certificate, error) {
+	certInfo, certErr := os.Stat(r.certFile)
+	keyInfo, keyErr := os.Stat(r.keyFile)
+
+	r.mu.RLock()
+	cached := r.cert
+	unchanged := cached != nil && certErr == nil && keyErr == nil &&
+		certInfo.ModTime().Equal(r.certModTime) && certInfo.Size() == r.certSize &&
+		keyInfo.ModTime().Equal(r.keyModTime) && keyInfo.Size() == r.keySize
+	r.mu.RUnlock()
+
+	if unchanged {
+		return cached, nil
+	}
+	if certErr != nil || keyErr != nil {
+		if cached != nil {
+			r.logger.Warn("tls certificate stat failed; keeping last valid certificate", "cert_err", certErr, "key_err", keyErr)
+			return cached, nil
+		}
+		return nil, errors.Join(certErr, keyErr)
+	}
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	reloaded, err := r.reloadLocked()
+	if err != nil {
+		// Preserve the last valid certificate across transient partial writes during renewal.
+		if r.cert != nil {
+			r.logger.Warn("tls certificate reload failed; keeping last valid certificate", "err", err)
+			return r.cert, nil
+		}
+		return nil, err
+	}
+	return reloaded, nil
 }
 
 func (s *Server) Addr() string {
@@ -301,8 +403,8 @@ func (s *Server) Serve(ctx context.Context) error {
 	errCh := make(chan error, 1)
 	go func() {
 		var err error
-		if s.cfg.TLSCertFile != "" && s.cfg.TLSKeyFile != "" {
-			err = s.httpServer.ServeTLS(s.listener, s.cfg.TLSCertFile, s.cfg.TLSKeyFile)
+		if s.httpServer.TLSConfig != nil {
+			err = s.httpServer.ServeTLS(s.listener, "", "")
 		} else {
 			err = s.httpServer.Serve(s.listener)
 		}

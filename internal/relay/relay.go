@@ -12,6 +12,7 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"net/netip"
 	"net/url"
 	"os"
 	"strconv"
@@ -21,21 +22,23 @@ import (
 var Version = "0.1.0"
 
 type Config struct {
-	ListenAddr            string `json:"listen_addr"`
-	UDPListenAddr         string `json:"udp_listen_addr,omitempty"`
-	PublicURL             string `json:"public_url"`
-	TLSCertFile           string `json:"tls_cert_file,omitempty"`
-	TLSKeyFile            string `json:"tls_key_file,omitempty"`
-	RelayID               string `json:"relay_id,omitempty"`
-	PublicMode            bool   `json:"public_mode"`
-	PrivateMode           bool   `json:"private_mode"`
-	TicketVerifyPubKeyHex string `json:"ticket_verify_pubkey_hex,omitempty"`
-	SessionMaxBps         int64  `json:"session_max_bps,omitempty"`
-	GlobalMaxBps          int64  `json:"global_max_bps,omitempty"`
-	MaxSessions           int    `json:"max_sessions,omitempty"`
-	MaxSessionsPerOwner   int    `json:"max_sessions_per_owner,omitempty"`
-	HalfOpenTimeoutMs     int    `json:"half_open_timeout_ms,omitempty"`
-	IdleTimeoutMs         int    `json:"idle_timeout_ms,omitempty"`
+	ListenAddr            string   `json:"listen_addr"`
+	UDPListenAddr         string   `json:"udp_listen_addr,omitempty"`
+	PublicURL             string   `json:"public_url"`
+	TLSCertFile           string   `json:"tls_cert_file,omitempty"`
+	TLSKeyFile            string   `json:"tls_key_file,omitempty"`
+	AllowInsecureHTTP     bool     `json:"allow_insecure_http,omitempty"`
+	TrustedProxies        []string `json:"trusted_proxies,omitempty"`
+	RelayID               string   `json:"relay_id,omitempty"`
+	PublicMode            bool     `json:"public_mode"`
+	PrivateMode           bool     `json:"private_mode"`
+	TicketVerifyPubKeyHex string   `json:"ticket_verify_pubkey_hex,omitempty"`
+	SessionMaxBps         int64    `json:"session_max_bps,omitempty"`
+	GlobalMaxBps          int64    `json:"global_max_bps,omitempty"`
+	MaxSessions           int      `json:"max_sessions,omitempty"`
+	MaxSessionsPerOwner   int      `json:"max_sessions_per_owner,omitempty"`
+	HalfOpenTimeoutMs     int      `json:"half_open_timeout_ms,omitempty"`
+	IdleTimeoutMs         int      `json:"idle_timeout_ms,omitempty"`
 }
 
 func DefaultConfig() Config {
@@ -49,6 +52,16 @@ func DefaultConfig() Config {
 		HalfOpenTimeoutMs:   15000,
 		IdleTimeoutMs:       60000,
 	}
+}
+
+func isLoopbackHost(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	if addr, err := netip.ParseAddr(host); err == nil {
+		return addr.Unmap().IsLoopback()
+	}
+	return false
 }
 
 func parsePort(port string) error {
@@ -71,7 +84,7 @@ func (c Config) Validate() error {
 	if strings.TrimSpace(c.ListenAddr) == "" {
 		return errors.New("listen_addr is required")
 	}
-	_, port, err := net.SplitHostPort(c.ListenAddr)
+	listenHost, port, err := net.SplitHostPort(c.ListenAddr)
 	if err != nil {
 		return fmt.Errorf("listen_addr %q: %w", c.ListenAddr, err)
 	}
@@ -87,11 +100,13 @@ func (c Config) Validate() error {
 			return fmt.Errorf("udp_listen_addr %q: %w", c.UDPListenAddr, err)
 		}
 	}
+	var publicScheme string
 	if c.PublicURL != "" {
 		parsed, err := url.Parse(c.PublicURL)
 		if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Hostname() == "" {
 			return fmt.Errorf("public_url %q must be an absolute http or https URL with a host", c.PublicURL)
 		}
+		publicScheme = strings.ToLower(parsed.Scheme)
 		if parsed.User != nil {
 			return fmt.Errorf("public_url %q must not embed credentials", c.PublicURL)
 		}
@@ -106,6 +121,22 @@ func (c Config) Validate() error {
 	}
 	if (c.TLSCertFile == "") != (c.TLSKeyFile == "") {
 		return errors.New("tls_cert_file and tls_key_file must be set together")
+	}
+	for _, raw := range c.TrustedProxies {
+		entry := strings.TrimSpace(raw)
+		if entry == "" {
+			return errors.New("trusted_proxies entries must not be empty")
+		}
+		if _, err := netip.ParsePrefix(entry); err != nil {
+			return fmt.Errorf("trusted_proxies entry %q: %w", raw, err)
+		}
+	}
+	if (publicScheme == "https" || publicScheme == "wss") &&
+		!isLoopbackHost(listenHost) &&
+		c.TLSCertFile == "" &&
+		len(c.TrustedProxies) == 0 &&
+		!c.AllowInsecureHTTP {
+		return errors.New("non-loopback public https/wss requires tls_cert_file/tls_key_file, trusted_proxies, or allow_insecure_http")
 	}
 	if c.PrivateMode {
 		raw, err := hex.DecodeString(strings.TrimSpace(c.TicketVerifyPubKeyHex))

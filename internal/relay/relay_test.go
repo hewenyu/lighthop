@@ -163,3 +163,79 @@ func TestPrivateOnlyConfigDefaultsPublicModeFalse(t *testing.T) {
 		t.Fatalf("Validate: %v", err)
 	}
 }
+
+func TestRunPublicHTTPSRequiresTLSProxyOrOptIn(t *testing.T) {
+	rejectCases := []struct {
+		name string
+		body string
+	}{
+		{
+			name: "public https on 0.0.0.0 without tls",
+			body: `{"listen_addr": "0.0.0.0:9443", "public_url": "https://relay.example.com:9443"}`,
+		},
+		{
+			name: "invalid trusted proxy cidr",
+			body: `{"trusted_proxies": ["not-a-cidr"]}`,
+		},
+		{
+			name: "trusted proxy missing prefix length",
+			body: `{"trusted_proxies": ["10.0.0.1"]}`,
+		},
+		{
+			name: "empty trusted proxy entry",
+			body: `{"trusted_proxies": [""]}`,
+		},
+	}
+	for _, tc := range rejectCases {
+		t.Run("reject_"+tc.name, func(t *testing.T) {
+			path := writeConfig(t, tc.body)
+			code, stdout, stderr := run(t, "--config", path, "--validate-config")
+			if code != 1 {
+				t.Fatalf("exit = %d, want 1 (stdout: %s, stderr: %s)", code, stdout, stderr)
+			}
+		})
+	}
+
+	acceptCases := []struct {
+		name string
+		body string
+	}{
+		{
+			name: "allow_insecure_http opt-in",
+			body: `{"listen_addr": "0.0.0.0:9443", "public_url": "https://relay.example.com:9443", "allow_insecure_http": true}`,
+		},
+		{
+			name: "trusted_proxies configured",
+			body: `{"listen_addr": "0.0.0.0:9443", "public_url": "https://relay.example.com:9443", "trusted_proxies": ["10.0.0.0/8", "::1/128"]}`,
+		},
+		{
+			name: "loopback ipv4",
+			body: `{"listen_addr": "127.0.0.1:9443", "public_url": "https://relay.example.com:9443"}`,
+		},
+		{
+			name: "loopback ipv6",
+			body: `{"listen_addr": "[::1]:9443", "public_url": "https://relay.example.com:9443"}`,
+		},
+		{
+			name: "loopback localhost",
+			body: `{"listen_addr": "localhost:9443", "public_url": "https://relay.example.com:9443"}`,
+		},
+		{
+			name: "plain http public url",
+			body: `{"listen_addr": "0.0.0.0:9443", "public_url": "http://relay.example.com:9443"}`,
+		},
+		{
+			name: "tls configured",
+			body: `{"listen_addr": "0.0.0.0:9443", "public_url": "https://relay.example.com:9443", "tls_cert_file": "/etc/cert.pem", "tls_key_file": "/etc/key.pem"}`,
+		},
+	}
+	for _, tc := range acceptCases {
+		t.Run("accept_"+tc.name, func(t *testing.T) {
+			path := writeConfig(t, tc.body)
+			code, stdout, stderr := run(t, "--config", path, "--validate-config")
+			if code != 0 {
+				t.Fatalf("exit = %d, want 0 (stdout: %s, stderr: %s)", code, stdout, stderr)
+			}
+		})
+	}
+}

@@ -64,8 +64,8 @@ func TestDispatchServerAndRelay(t *testing.T) {
 		if err != nil {
 			t.Fatalf("stat runtime dir: %v", err)
 		}
-		if info.Mode().Perm() != 0o700 {
-			t.Fatalf("runtime dir perm = %04o, want 0700", info.Mode().Perm())
+		if info.Mode().Perm() != 0o755 {
+			t.Fatalf("runtime dir perm = %04o, want 0755 (legacy admin.runtime_dir must be ignored)", info.Mode().Perm())
 		}
 	}
 
