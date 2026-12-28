@@ -206,3 +206,61 @@ func TestVerifyOCILayoutRejectsViolations(t *testing.T) {
 		}
 	})
 }
+
+func TestVerifyOCIMultiArchIndexSelection(t *testing.T) {
+	amdDir := buildSyntheticOCI(t, "amd64", "65532:65532", validEntries())
+	armDir := buildSyntheticOCI(t, "arm64", "65532:65532", validEntries())
+
+	readIndex := func(d string) ociDescriptor {
+		data, err := os.ReadFile(filepath.Join(d, "index.json"))
+		if err != nil {
+			t.Fatalf("read index: %v", err)
+		}
+		var idx ociIndex
+		if err := json.Unmarshal(data, &idx); err != nil {
+			t.Fatalf("unmarshal index: %v", err)
+		}
+		return idx.Manifests[0]
+	}
+	copyBlobs := func(src, dst string) {
+		entries, err := filepath.Glob(filepath.Join(src, "blobs", "sha256", "*"))
+		if err != nil {
+			t.Fatalf("glob blobs: %v", err)
+		}
+		for _, p := range entries {
+			data, err := os.ReadFile(p)
+			if err != nil {
+				t.Fatalf("read blob: %v", err)
+			}
+			dstPath := filepath.Join(dst, "blobs", "sha256", filepath.Base(p))
+			if err := os.MkdirAll(filepath.Dir(dstPath), 0o755); err != nil {
+				t.Fatalf("mkdir blob: %v", err)
+			}
+			if err := os.WriteFile(dstPath, data, 0o600); err != nil {
+				t.Fatalf("write blob: %v", err)
+			}
+		}
+	}
+
+	dir := t.TempDir()
+	copyBlobs(amdDir, dir)
+	copyBlobs(armDir, dir)
+	amdDesc := readIndex(amdDir)
+	amdDesc.Platform = &ociPlatform{OS: "linux", Architecture: "amd64"}
+	armDesc := readIndex(armDir)
+	armDesc.Platform = &ociPlatform{OS: "linux", Architecture: "arm64"}
+	idxBytes, err := json.Marshal(ociIndex{Manifests: []ociDescriptor{amdDesc, armDesc}})
+	if err != nil {
+		t.Fatalf("marshal multi-arch index: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "index.json"), idxBytes, 0o600); err != nil {
+		t.Fatalf("write index: %v", err)
+	}
+
+	if err := verifyOCILayout(dir, "arm64"); err != nil {
+		t.Fatalf("expected arm64 selection to succeed, got: %v", err)
+	}
+	if err := verifyOCILayout(dir, "riscv64"); err == nil {
+		t.Fatal("expected missing arch riscv64 to fail")
+	}
+}

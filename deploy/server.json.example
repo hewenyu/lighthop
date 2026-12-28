@@ -9,9 +9,6 @@
     "allow_registration": false,
     "trusted_proxies": ["127.0.0.1/32", "::1/128"]
   },
-  "admin": {
-    "runtime_dir": "/run/lighthop"
-  },
   "relays": [
     {
       "id": "relay-1",

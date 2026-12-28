@@ -2,9 +2,9 @@
 
 #include <cctype>
 #include <charconv>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <cstdlib>
 #include <limits>
 #include <optional>
 #include <stdexcept>
@@ -61,30 +61,143 @@ private:
     std::variant<std::nullptr_t, bool, std::int64_t, double, std::string, Array, Object> data_;
 };
 
+inline void append_replacement_char(std::string& out) {
+    out += "\xEF\xBF\xBD";
+}
+
+inline std::size_t valid_utf8_len(std::string_view input, std::size_t pos) noexcept {
+    const std::size_t n = input.size();
+    const auto b0 = static_cast<unsigned char>(input[pos]);
+    if (b0 < 0x80u) return 1u;
+    auto is_cont = [&](std::size_t idx) noexcept -> bool {
+        if (idx >= n) return false;
+        const auto c = static_cast<unsigned char>(input[idx]);
+        return c >= 0x80u && c <= 0xBFu;
+    };
+    if (b0 >= 0xC2u && b0 <= 0xDFu) {
+        return is_cont(pos + 1u) ? 2u : 0u;
+    }
+    if (b0 == 0xE0u) {
+        if (pos + 2u >= n) return 0u;
+        const auto b1 = static_cast<unsigned char>(input[pos + 1u]);
+        return (b1 >= 0xA0u && b1 <= 0xBFu && is_cont(pos + 2u)) ? 3u : 0u;
+    }
+    if ((b0 >= 0xE1u && b0 <= 0xECu) || (b0 >= 0xEEu && b0 <= 0xEFu)) {
+        return (is_cont(pos + 1u) && is_cont(pos + 2u)) ? 3u : 0u;
+    }
+    if (b0 == 0xEDu) {
+        if (pos + 2u >= n) return 0u;
+        const auto b1 = static_cast<unsigned char>(input[pos + 1u]);
+        return (b1 >= 0x80u && b1 <= 0x9Fu && is_cont(pos + 2u)) ? 3u : 0u;
+    }
+    if (b0 == 0xF0u) {
+        if (pos + 3u >= n) return 0u;
+        const auto b1 = static_cast<unsigned char>(input[pos + 1u]);
+        return (b1 >= 0x90u && b1 <= 0xBFu && is_cont(pos + 2u) && is_cont(pos + 3u)) ? 4u : 0u;
+    }
+    if (b0 >= 0xF1u && b0 <= 0xF3u) {
+        return (is_cont(pos + 1u) && is_cont(pos + 2u) && is_cont(pos + 3u)) ? 4u : 0u;
+    }
+    if (b0 == 0xF4u) {
+        if (pos + 3u >= n) return 0u;
+        const auto b1 = static_cast<unsigned char>(input[pos + 1u]);
+        return (b1 >= 0x80u && b1 <= 0x8Fu && is_cont(pos + 2u) && is_cont(pos + 3u)) ? 4u : 0u;
+    }
+    return 0u;
+}
+
+inline std::size_t maximal_invalid_subpart_len(std::string_view input, std::size_t pos) noexcept {
+    const std::size_t n = input.size();
+    const auto b0 = static_cast<unsigned char>(input[pos]);
+    auto is_cont = [&](std::size_t idx) noexcept -> bool {
+        if (idx >= n) return false;
+        const auto c = static_cast<unsigned char>(input[idx]);
+        return c >= 0x80u && c <= 0xBFu;
+    };
+    if (b0 >= 0xC2u && b0 <= 0xDFu) {
+        return 1u;
+    }
+    if (b0 == 0xE0u) {
+        if (pos + 1u < n) {
+            const auto b1 = static_cast<unsigned char>(input[pos + 1u]);
+            if (b1 >= 0xA0u && b1 <= 0xBFu) return 2u;
+        }
+        return 1u;
+    }
+    if ((b0 >= 0xE1u && b0 <= 0xECu) || (b0 >= 0xEEu && b0 <= 0xEFu)) {
+        return is_cont(pos + 1u) ? 2u : 1u;
+    }
+    if (b0 == 0xEDu) {
+        if (pos + 1u < n) {
+            const auto b1 = static_cast<unsigned char>(input[pos + 1u]);
+            if (b1 >= 0x80u && b1 <= 0x9Fu) return 2u;
+        }
+        return 1u;
+    }
+    if (b0 == 0xF0u) {
+        if (pos + 1u < n) {
+            const auto b1 = static_cast<unsigned char>(input[pos + 1u]);
+            if (b1 >= 0x90u && b1 <= 0xBFu) {
+                return is_cont(pos + 2u) ? 3u : 2u;
+            }
+        }
+        return 1u;
+    }
+    if (b0 >= 0xF1u && b0 <= 0xF3u) {
+        if (is_cont(pos + 1u)) {
+            return is_cont(pos + 2u) ? 3u : 2u;
+        }
+        return 1u;
+    }
+    if (b0 == 0xF4u) {
+        if (pos + 1u < n) {
+            const auto b1 = static_cast<unsigned char>(input[pos + 1u]);
+            if (b1 >= 0x80u && b1 <= 0x8Fu) {
+                return is_cont(pos + 2u) ? 3u : 2u;
+            }
+        }
+        return 1u;
+    }
+    return 1u;
+}
+
 inline std::string escape_string(std::string_view input) {
     std::string out;
     out.reserve(input.size() + 2u);
     out.push_back('"');
     static constexpr char kHex[] = "0123456789abcdef";
-    for (char raw : input) {
-        const auto c = static_cast<unsigned char>(raw);
-        switch (c) {
-            case '"': out += "\\\""; break;
-            case '\\': out += "\\\\"; break;
-            case '\b': out += "\\b"; break;
-            case '\f': out += "\\f"; break;
-            case '\n': out += "\\n"; break;
-            case '\r': out += "\\r"; break;
-            case '\t': out += "\\t"; break;
-            default:
-                if (c < 0x20u) {
-                    out += "\\u00";
-                    out.push_back(kHex[(c >> 4) & 0x0fu]);
-                    out.push_back(kHex[c & 0x0fu]);
-                } else {
-                    out.push_back(static_cast<char>(c));
-                }
-                break;
+    std::size_t i = 0;
+    while (i < input.size()) {
+        const auto c = static_cast<unsigned char>(input[i]);
+        if (c < 0x80u) {
+            switch (c) {
+                case '"': out += "\\\""; break;
+                case '\\': out += "\\\\"; break;
+                case '\b': out += "\\b"; break;
+                case '\f': out += "\\f"; break;
+                case '\n': out += "\\n"; break;
+                case '\r': out += "\\r"; break;
+                case '\t': out += "\\t"; break;
+                default:
+                    if (c < 0x20u) {
+                        out += "\\u00";
+                        out.push_back(kHex[(c >> 4) & 0x0fu]);
+                        out.push_back(kHex[c & 0x0fu]);
+                    } else {
+                        out.push_back(static_cast<char>(c));
+                    }
+                    break;
+            }
+            ++i;
+            continue;
+        }
+        const std::size_t valid = valid_utf8_len(input, i);
+        if (valid > 0u) {
+            out.append(input.data() + i, valid);
+            i += valid;
+        } else {
+            append_replacement_char(out);
+            i += maximal_invalid_subpart_len(input, i);
         }
     }
     out.push_back('"');
@@ -262,10 +375,9 @@ private:
                 return Value(ival);
             }
         }
-        std::string owned(token);
-        char* end = nullptr;
-        const double dval = std::strtod(owned.c_str(), &end);
-        if (end != owned.c_str() + owned.size()) fail();
+        double dval = 0.0;
+        const auto res = std::from_chars(token.data(), token.data() + token.size(), dval);
+        if (res.ec != std::errc{} || res.ptr != token.data() + token.size() || !std::isfinite(dval)) fail();
         return Value(dval);
     }
 

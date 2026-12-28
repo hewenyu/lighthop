@@ -41,12 +41,34 @@ public final class AndroidNetBridge {
     private static final int LH_ERR_TIMEOUT = -18;
     private static final String WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
     private static final int MAX_WS_PAYLOAD = 256 * 1024;
+    private static final int MAX_WS_MESSAGE = 512 * 1024;
 
     private static final SecureRandom RNG = new SecureRandom();
     private static final AtomicLong NEXT_ID = new AtomicLong(1L);
     private static final ConcurrentHashMap<Long, WsConn> WS_CONNS = new ConcurrentHashMap<>();
 
     private AndroidNetBridge() {}
+
+    private static boolean hasCtl(String s) {
+        if (s == null) return false;
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c < 0x20 || c == 0x7F) return true;
+        }
+        return false;
+    }
+
+    private static boolean headersValid(String[] headerPairs) {
+        if (headerPairs == null) return true;
+        for (int i = 0; i + 1 < headerPairs.length; i += 2) {
+            String k = headerPairs[i];
+            String v = headerPairs[i + 1];
+            if (k == null || k.isEmpty() || v == null || k.indexOf(':') >= 0 || hasCtl(k) || hasCtl(v)) {
+                return false;
+            }
+        }
+        return true;
+    }
 
     private static final class WsConn {
         final long id = NEXT_ID.getAndIncrement();
@@ -57,6 +79,8 @@ public final class AndroidNetBridge {
         final ThreadPoolExecutor writer = new ThreadPoolExecutor(
             1, 1, 0L, TimeUnit.MILLISECONDS, new ArrayBlockingQueue<>(64),
             task -> new Thread(task, "lighthop-ws-writer"));
+        int fragOpcode;
+        ByteArrayOutputStream fragBuf;
         volatile boolean open = true;
 
         WsConn(Socket socket, InputStream in, OutputStream out) {
@@ -178,6 +202,9 @@ public final class AndroidNetBridge {
                     https.setSSLSocketFactory(buildSslSocketFactory(caCertPem));
                 }
             }
+            if (!headersValid(headerPairs)) {
+                return packHttpResult(LH_ERR_INVALID_ARG, null);
+            }
             if (headerPairs != null) {
                 for (int i = 0; i + 1 < headerPairs.length; i += 2) {
                     conn.setRequestProperty(headerPairs[i], headerPairs[i + 1]);
@@ -216,6 +243,9 @@ public final class AndroidNetBridge {
     ) {
         Socket sock = null;
         try {
+            if (!headersValid(headerPairs)) {
+                return LH_ERR_INVALID_ARG;
+            }
             URI uri = URI.create(urlStr);
             String scheme = uri.getScheme() == null ? "" : uri.getScheme().toLowerCase();
             boolean isTls = "wss".equals(scheme);
@@ -386,6 +416,7 @@ public final class AndroidNetBridge {
                         conn.close();
                         return null;
                     }
+                    boolean fin = (b0 & 0x80) != 0;
                     int op = b0 & 0x0F;
                     boolean masked = (b1 & 0x80) != 0;
                     long len = b1 & 0x7F;
@@ -401,7 +432,7 @@ public final class AndroidNetBridge {
                             len = (len << 8) | (ext[i] & 0xFFL);
                         }
                     }
-                    if (len < 0 || len > MAX_WS_PAYLOAD) {
+                    if (len < 0 || len > MAX_WS_PAYLOAD || (op >= 0x8 && (!fin || len > 125))) {
                         conn.close();
                         return null;
                     }
@@ -429,11 +460,42 @@ public final class AndroidNetBridge {
                         conn.close();
                         return null;
                     }
+                    if (op == 0x0) {
+                        if (conn.fragBuf == null || conn.fragBuf.size() + payload.length > MAX_WS_MESSAGE) {
+                            conn.close();
+                            return null;
+                        }
+                        conn.fragBuf.write(payload);
+                        if (fin) {
+                            byte[] full = conn.fragBuf.toByteArray();
+                            byte[] out = new byte[1 + full.length];
+                            out[0] = (byte) conn.fragOpcode;
+                            System.arraycopy(full, 0, out, 1, full.length);
+                            conn.fragOpcode = 0;
+                            conn.fragBuf = null;
+                            return out;
+                        }
+                        continue;
+                    }
                     if (op == 0x1 || op == 0x2) {
-                        byte[] out = new byte[1 + payload.length];
-                        out[0] = (byte) op;
-                        System.arraycopy(payload, 0, out, 1, payload.length);
-                        return out;
+                        if (conn.fragBuf != null) {
+                            conn.close();
+                            return null;
+                        }
+                        if (fin) {
+                            byte[] out = new byte[1 + payload.length];
+                            out[0] = (byte) op;
+                            System.arraycopy(payload, 0, out, 1, payload.length);
+                            return out;
+                        }
+                        if (payload.length > MAX_WS_MESSAGE) {
+                            conn.close();
+                            return null;
+                        }
+                        conn.fragOpcode = op;
+                        conn.fragBuf = new ByteArrayOutputStream(payload.length);
+                        conn.fragBuf.write(payload);
+                        continue;
                     }
                 }
                 return null;

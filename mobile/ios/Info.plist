@@ -13,6 +13,7 @@
     <key>CFBundleVersion</key><string>1</string>
     <key>LSRequiresIPhoneOS</key><true/>
     <key>MinimumOSVersion</key><string>15.0</string>
+    <key>NSLocalNetworkUsageDescription</key><string>Lighthop uses the local network to establish low-latency peer-to-peer remote desktop connections.</string>
     <key>UILaunchScreen</key><dict/>
     <key>UISupportedInterfaceOrientations</key>
     <array>

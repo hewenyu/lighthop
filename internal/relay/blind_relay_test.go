@@ -16,9 +16,11 @@ import (
 	"math/big"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -434,5 +436,98 @@ func TestAllowNRateLimiterDropsExcessWithoutBlocking(t *testing.T) {
 	}
 	if dropped == 0 || allowed > 115 {
 		t.Fatalf("rate limiter failed: allowed=%d dropped=%d", allowed, dropped)
+	}
+}
+
+func TestRelaySlotIsolationModeMismatchRebindAndOrigin(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+	baseNow := time.Unix(1_700_000_000, 0).UTC()
+	var clockUnix atomic.Int64
+	clockUnix.Store(baseNow.Unix())
+	cfg := DefaultConfig()
+	cfg.RelayID = "relay-iso"
+	cfg.PublicMode = true
+	cfg.PrivateMode = true
+	cfg.TicketVerifyPubKeyHex = hex.EncodeToString(pub)
+	srv, err := NewRelayServer(cfg, WithClock(func() time.Time { return time.Unix(clockUnix.Load(), 0).UTC() }), WithUDPListenAddr("127.0.0.1:0"), WithWSSListenAddr("127.0.0.1:0"))
+	if err != nil {
+		t.Fatalf("NewRelayServer: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _ = srv.Serve(ctx) }()
+	defer srv.Close()
+
+	// WSS Origin rejection.
+	badOrigin := http.Header{}
+	badOrigin.Set("Origin", "https://evil.example")
+	if _, resp, err := ws.Dial(ctx, "ws://"+srv.WSSAddr()+"/relay/v1/ws", badOrigin, nil, wire.MaxFrameBytes); err == nil || resp == nil || resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected WSS 403 for Origin header, resp=%v err=%v", resp, err)
+	}
+
+	udpAddr, _ := net.ResolveUDPAddr("udp", srv.UDPAddr())
+	cCtrl, _ := net.DialUDP("udp", nil, udpAddr)
+	defer cCtrl.Close()
+	cOther, _ := net.DialUDP("udp", nil, udpAddr)
+	defer cOther.Close()
+
+	var tag, sCtrl, sHost [16]byte
+	_, _ = rand.Read(tag[:])
+	_, _ = rand.Read(sCtrl[:])
+	_, _ = rand.Read(sHost[:])
+	sessHex := hex.EncodeToString(tag[:])
+
+	tokUserA, _ := ticket.Sign(priv, ticket.Claims{V: 1, RelayID: "relay-iso", SessionIDHex: sessHex, Role: ticket.RoleController, UserHash: strings.Repeat("a", 32), ExpMs: baseNow.Add(time.Minute).UnixMilli()})
+	tokUserB, _ := ticket.Sign(priv, ticket.Claims{V: 1, RelayID: "relay-iso", SessionIDHex: sessHex, Role: ticket.RoleHost, UserHash: strings.Repeat("b", 32), ExpMs: baseNow.Add(time.Minute).UnixMilli()})
+
+	if st := bindUDP(t, cCtrl, tag, BindModePrivate, RoleController, sCtrl, tokUserA); st != AckOK {
+		t.Fatalf("userA bind status=%d", st)
+	}
+	// Cross-user private hijack must return AckRoleTaken.
+	if st := bindUDP(t, cOther, tag, BindModePrivate, RoleHost, sHost, tokUserB); st != AckRoleTaken {
+		t.Fatalf("cross-user hijack status=%d, want AckRoleTaken", st)
+	}
+	// Public bind on a private session must return AckModeDisabled.
+	if st := bindUDP(t, cOther, tag, BindModePublic, RoleHost, sHost, ""); st != AckModeDisabled {
+		t.Fatalf("mode mismatch status=%d, want AckModeDisabled", st)
+	}
+
+	// NAT rebind from a new UDP socket using matching slot_secret after ticket expired must succeed.
+	clockUnix.Store(baseNow.Add(5 * time.Minute).Unix())
+	cCtrlRebind, _ := net.DialUDP("udp", nil, udpAddr)
+	defer cCtrlRebind.Close()
+	if st := bindUDP(t, cCtrlRebind, tag, BindModePrivate, RoleController, sCtrl, tokUserA); st != AckOK {
+		t.Fatalf("NAT rebind after ticket expiry status=%d, want AckOK", st)
+	}
+}
+
+func TestIPLimiterIPv6Prefix64AndActiveOverflowGuard(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0).UTC()
+	l := NewIPLimiter(1, 2, 16) // 1 entry/shard, burst 2
+
+	a1 := netip.MustParseAddr("2001:db8:1:2::1")
+	a2 := netip.MustParseAddr("2001:db8:1:2::9999")
+	if !l.Allow(a1, now) || !l.Allow(a2, now) {
+		t.Fatal("first two requests in /64 burst should pass")
+	}
+	if l.Allow(a2, now) {
+		t.Fatal("third request in same IPv6 /64 should be rate limited")
+	}
+
+	// Distinct /64 prefixes colliding on the same shard must hit overflow bucket instead of resetting active entries.
+	lSmall := NewIPLimiter(1, 1, 16)
+	allowed := 0
+	for i := 0; i < 64; i++ {
+		addr := netip.AddrFrom4([4]byte{10, 0, byte(i / 16), byte(i % 16)})
+		if lSmall.Allow(addr, now) {
+			allowed++
+		}
+	}
+	// At most 16 shard primary slots + 16 shard overflow slots (burst=1 each) = 32.
+	if allowed > 32 {
+		t.Fatalf("overflow eviction bypass allowed %d > 32 requests", allowed)
 	}
 }

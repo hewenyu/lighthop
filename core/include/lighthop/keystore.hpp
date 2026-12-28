@@ -118,6 +118,7 @@ private:
 class SealedFileKeyStore final : public IKeyStore {
 public:
     explicit SealedFileKeyStore(std::string directory_utf8, bool use_os_keychain = false);
+    ~SealedFileKeyStore() override;
 
     lh_error_t load_or_create_device_identity(std::string_view slot_name, Ed25519KeyPair& out) override;
     lh_error_t save_secret_blob(std::string_view key, std::span<const std::uint8_t> data) override;

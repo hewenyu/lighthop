@@ -1,7 +1,6 @@
 import { cleanup, effect, host, lifecycle, mount, platform, signal, Storage, View } from "nsh";
 import { BackHandler } from "nsh/mobile";
 import { Devices, TrustPrompt } from "./Devices";
-import { Diagnostics } from "./Diagnostics";
 import { missingPermissionsSummary } from "./HostPermissionGuide";
 import { Login } from "./Login";
 import { MobileSessionView } from "./MobileSessionView";
@@ -33,7 +32,7 @@ function readEffectiveEndpoint() {
 
 const idle: SessionMetricsSnapshot = {
   active: false, role: "", peerDeviceId: "", path: "", rttMs: 0,
-  fps: 0, bitrateKbps: 0, profile: "office", relativeMouse: false, muted: false,
+  fps: 0, bitrateKbps: 0, profile: "office", relativeMouse: false,
 };
 
 const serverAddress = /^https?:\/\/[^\s/?#@]+\/?$/;
@@ -113,6 +112,7 @@ function App() {
   let editedServer = false;
   let editedQuality = false;
   let latestRefresh = 0;
+  let presenceRefreshTimer: ReturnType<typeof setTimeout> | null = null;
   let changingSharing = false;
   let refreshingPermissions = false;
   let lastLifecycle = lifecycle();
@@ -132,8 +132,16 @@ function App() {
     void Storage.setItem("lighthop.quality", value).catch(() => notice.set("无法保存画质偏好"));
   }
 
+  function clearPresenceTimer() {
+    if (presenceRefreshTimer !== null) {
+      clearTimeout(presenceRefreshTimer);
+      presenceRefreshTimer = null;
+    }
+  }
+
   cleanup(() => {
     disposed = true;
+    clearPresenceTimer();
     void core()?.close();
   });
   host.on("app.backgrounded", () => backgroundToken.update((n) => n + 1));
@@ -203,6 +211,7 @@ function App() {
 
   function signOut() {
     latestRefresh++;
+    clearPresenceTimer();
     account.set(null);
     devices.set(null);
     syncError.set("");
@@ -232,7 +241,13 @@ function App() {
   function onEvent(event: SessionEvent) {
     switch (event.event) {
       case "presence.updated":
-        if ((event.online && !event.busy) || !devices()?.some((d) => d.id === event.deviceId)) void refresh();
+        if ((event.online && !event.busy) || !devices()?.some((d) => d.id === event.deviceId)) {
+          clearPresenceTimer();
+          presenceRefreshTimer = setTimeout(() => {
+            presenceRefreshTimer = null;
+            void refresh();
+          }, 200);
+        }
         devices.update((list) => list?.map((d) => d.id === event.deviceId
           ? { ...d, online: event.online, busy: event.busy } : d) ?? null);
         return;
@@ -248,6 +263,8 @@ function App() {
         if (!event.active && metrics().active && !changingSharing) void refresh();
         if (event.active && !metrics().active) settings.set(false);
         metrics.set(event);
+        return;
+      case "clipboard.received":
         return;
       case "session.error":
         notice.set("会话连接失败，请确认对方在线并允许远程控制");
@@ -349,23 +366,26 @@ function App() {
     return true;
   }
 
-  function submit(password: string, register: boolean) {
+  async function submit(password: string, register: boolean): Promise<boolean> {
     const name = username().trim();
     if (!name || !password) {
       notice.set("请填写用户名和密码");
-      return;
+      return false;
     }
     if (register && !/^[A-Za-z0-9][A-Za-z0-9._-]{1,30}[A-Za-z0-9]$/.test(name)) {
       notice.set("用户名为 3–32 位英文字母、数字、点、下划线或短横线，首尾须为字母或数字");
-      return;
+      return false;
     }
-    void run(async (client) => {
+    let ok = false;
+    await run(async (client) => {
       if (!(await configure(client))) return;
       const state = register ? await client.authRegister(name, password) : await client.authLogin(name, password);
       sharing.set(canShare() && state.canHost);
       account.set(state.username);
+      ok = true;
       await refresh();
     }, register ? "注册失败，请检查账号、密码和服务器注册权限" : "登录失败，请检查用户名和密码");
+    return ok;
   }
 
   function cyclePolicy() {
@@ -379,7 +399,7 @@ function App() {
     }, "中继策略更新失败");
   }
 
-  function controls(change: { profile?: QualityProfile; relativeMouse?: boolean; muted?: boolean }) {
+  function controls(change: { profile?: QualityProfile; relativeMouse?: boolean }) {
     void run(async (client) => {
       const updated = await client.setSessionControls(change);
       metrics.set(updated);
@@ -406,11 +426,19 @@ function App() {
   }
 
   function disconnect() {
-    void run(async (client) => {
-      await client.disconnectRemoteSession();
+    const client = core();
+    if (!client || client.isClosed) {
+      notice.set(missingCoreMessage);
+      return;
+    }
+    notice.set("");
+    void client.disconnectRemoteSession().then(() => {
+      connecting.set("");
       metrics.set(idle);
-      await refresh();
-    }, "断开远控失败");
+      void refresh();
+    }).catch((e) => {
+      notice.set(messageFor(e, "断开远控失败"));
+    });
   }
 
   function openPermission(target: HostPermissionTarget) {
@@ -525,8 +553,7 @@ function App() {
                   await client.authLogout();
                   signOut();
                 }, "退出登录失败")}
-                profile={profile()} policy={relay()} cycleProfile={cycleProfile} cyclePolicy={cyclePolicy}
-                diagnostics={!mobile && core() ? <Diagnostics bridge={core()!} /> : undefined} />
+                profile={profile()} policy={relay()} cycleProfile={cycleProfile} cyclePolicy={cyclePolicy} />
             </If>
             <If when={alert()}>
               <TrustPrompt alert={alert()!} disabled={busy()} notice={notice()}
@@ -546,8 +573,7 @@ function App() {
                 recheckPermissions={() => { void refreshPermissions(false); }}
                 connecting={connecting()} notice={notice()} syncError={syncError()} refresh={() => run(refresh, "刷新失败")}
                 connect={connect} disconnect={disconnect} openSettings={() => settings.set(true)}
-                profile={cycleProfile} mouse={() => controls({ relativeMouse: !metrics().relativeMouse })}
-                mute={() => controls({ muted: !metrics().muted })} />
+                profile={cycleProfile} mouse={() => controls({ relativeMouse: !metrics().relativeMouse })} />
             </If>
             <If when={inSession()}>
               <MobileSessionView sessionId={metrics().peerDeviceId} profile={metrics().profile}

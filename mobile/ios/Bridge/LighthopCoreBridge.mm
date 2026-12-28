@@ -29,7 +29,6 @@
 @implementation LighthopCoreBridge {
     std::mutex _mu;
     lh_engine_t* _engine;
-    lh_handle_t _session;
     std::string _endpointFile;
     VTDecompressionSessionRef _vtSession;
 }
@@ -64,6 +63,9 @@
 
     std::ifstream ifs(_endpointFile);
     if (!ifs.is_open()) {
+        (void)lh_ipc_stop(_engine);
+        (void)lh_engine_destroy(_engine);
+        _engine = nullptr;
         return nil;
     }
     std::stringstream ss;
@@ -74,8 +76,8 @@
 
 - (void)onAppBackgrounded {
     std::lock_guard<std::mutex> lock(_mu);
-    if (_engine != nullptr && _session != LH_INVALID_HANDLE) {
-        (void)lh_session_emit_event(_engine, _session, 0x10FFu, 0u);
+    if (_engine != nullptr) {
+        (void)lh_engine_reset_input(_engine);
     }
 }
 
@@ -97,7 +99,6 @@
         }
         engine = _engine;
         _engine = nullptr;
-        _session = LH_INVALID_HANDLE;
     }
     if (engine != nullptr) {
         (void)lh_ipc_stop(engine);

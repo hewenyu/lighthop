@@ -164,16 +164,18 @@ int main() {
         CHECK(held == std::vector<std::uint8_t>({1, 0, 0x1A, 0, 0xE1}));
         const auto key_count = sink.keys.size();
         const auto button_count = sink.buttons.size();
-        ledger.confirm_held(held, 1200000u);
+        ledger.confirm_held(held, 1200000u, sink);
         ledger.check_timeout(2000000u, sink);
         CHECK(ledger.held_key_count() == 2u && ledger.held_mouse_mask() == input::kMouseLeft);
         CHECK(sink.keys.size() == key_count && sink.buttons.size() == button_count);
-        ledger.confirm_held(input::encode_input_hold(0, {input::kHidLShift, kHidW}), 2100000u);
-        ledger.confirm_held(input::encode_input_hold(input::kMouseLeft, {input::kHidLShift}), 2200000u);
-        ledger.confirm_held({}, 2300000u);
-        ledger.check_timeout(2700000u, sink);
-        CHECK(ledger.empty());
-        ledger.confirm_held(held, 2800000u);
+        ledger.confirm_held(input::encode_input_hold(0, {input::kHidLShift, kHidW}), 2100000u, sink);
+        CHECK(ledger.held_mouse_mask() == 0u && sink.released_button(input::kMouseLeft));
+        CHECK(ledger.held_key_count() == 2u);
+        ledger.confirm_held(input::encode_input_hold(0, {input::kHidLShift}), 2200000u, sink);
+        CHECK(ledger.held_key_count() == 1u && sink.released_key(kHidW));
+        ledger.confirm_held({}, 2300000u, sink);
+        CHECK(ledger.empty() && sink.released_key(input::kHidLShift));
+        ledger.confirm_held(held, 2800000u, sink);
         CHECK(ledger.empty());
 
         CHECK(hold_combo(ledger, sink, 1u) == 0);
@@ -221,46 +223,48 @@ int main() {
         clipboard::ClipboardSyncEngine win_peer;
         clipboard::ClipboardSyncEngine mac_peer;
         std::vector<clipboard::OutgoingChunk> chunks;
-        CHECK(win_peer.prepare_outbound("line1\r\nline2\r\n", 10u, false, chunks) == clipboard::SyncStatus::Accepted);
+        CHECK(win_peer.prepare_outbound("line1\r\nline2\r\n", 10u, false, chunks, 1000000u) == clipboard::SyncStatus::Accepted);
         CHECK(!chunks.empty());
 
         std::string mac_applied;
         for (const auto& c : chunks) {
-            const auto st = mac_peer.ingest_inbound_chunk(c.bytes, mac_applied);
+            const auto st = mac_peer.ingest_inbound_chunk(c.bytes, mac_applied, 1000000u);
             CHECK(st == clipboard::SyncStatus::Accepted || st == clipboard::SyncStatus::Incomplete);
         }
         CHECK(mac_applied == "line1\nline2\n");
         mac_peer.mark_host_applied(mac_applied, 42u);
 
         // Readback on macOS with same sequence or same normalized text produces zero echo chunks.
-        CHECK(mac_peer.prepare_outbound("line1\nline2\n", 42u, false, chunks) == clipboard::SyncStatus::SkippedEcho);
+        CHECK(mac_peer.prepare_outbound("line1\nline2\n", 42u, false, chunks, 1100000u) == clipboard::SyncStatus::SkippedEcho);
         CHECK(chunks.empty());
-        CHECK(mac_peer.prepare_outbound("line1\r\nline2\r\n", 42u, false, chunks) == clipboard::SyncStatus::SkippedEcho);
+        CHECK(mac_peer.prepare_outbound("line1\r\nline2\r\n", 42u, false, chunks, 1200000u) == clipboard::SyncStatus::SkippedEcho);
         CHECK(chunks.empty());
-        // Same text read back on Windows also suppressed.
-        CHECK(win_peer.prepare_outbound("line1\r\nline2\r\n", 10u, false, chunks) == clipboard::SyncStatus::SkippedEcho);
+        // Same text read back on Windows within 2s cooldown is suppressed, after 2s is allowed.
+        CHECK(win_peer.prepare_outbound("line1\r\nline2\r\n", 10u, false, chunks, 2000000u) == clipboard::SyncStatus::SkippedEcho);
         CHECK(chunks.empty());
+        CHECK(win_peer.prepare_outbound("line1\r\nline2\r\n", 10u, false, chunks, 3100000u) == clipboard::SyncStatus::Accepted);
+        CHECK(!chunks.empty());
 
         // Copying a new value then re-copying the first value works cleanly.
-        CHECK(mac_peer.prepare_outbound("second-value", 43u, false, chunks) == clipboard::SyncStatus::Accepted);
+        CHECK(mac_peer.prepare_outbound("second-value", 43u, false, chunks, 3200000u) == clipboard::SyncStatus::Accepted);
         std::string win_applied;
-        CHECK(win_peer.ingest_inbound_chunk(chunks.front().bytes, win_applied) == clipboard::SyncStatus::Accepted);
+        CHECK(win_peer.ingest_inbound_chunk(chunks.front().bytes, win_applied, 3200000u) == clipboard::SyncStatus::Accepted);
         CHECK(win_applied == "second-value");
         win_peer.mark_host_applied(win_applied, 11u);
-        CHECK(win_peer.prepare_outbound("line1\r\nline2\r\n", 12u, false, chunks) == clipboard::SyncStatus::Accepted);
+        CHECK(win_peer.prepare_outbound("line1\r\nline2\r\n", 12u, false, chunks, 3300000u) == clipboard::SyncStatus::Accepted);
         CHECK(!chunks.empty());
         win_peer.outbound_failed();
-        CHECK(win_peer.prepare_outbound("line1\nline2\n", 12u, false, chunks) == clipboard::SyncStatus::Accepted);
+        CHECK(win_peer.prepare_outbound("line1\nline2\n", 12u, false, chunks, 3400000u) == clipboard::SyncStatus::Accepted);
         CHECK(!chunks.empty());
-        CHECK(win_peer.prepare_outbound("line1\nline2\n", 12u, false, chunks) == clipboard::SyncStatus::SkippedEcho);
+        CHECK(win_peer.prepare_outbound("line1\nline2\n", 12u, false, chunks, 3500000u) == clipboard::SyncStatus::SkippedEcho);
     }
 
-    // 5. Negative Case 3: 2 MiB oversize, invalid UTF-8, sensitive, secure desktop, and non-preemption of Lane 0.
+    // 5. Negative Case 3: oversize, invalid UTF-8, sensitive, secure desktop, TTL/cap, and non-preemption of Lane 0.
     {
         clipboard::ClipboardSyncEngine eng;
         std::vector<clipboard::OutgoingChunk> chunks;
-        const std::string two_mib(2u * 1024u * 1024u, 'A');
-        CHECK(eng.prepare_outbound(two_mib, 1u, false, chunks) == clipboard::SyncStatus::RejectedOversize);
+        const std::string oversize(clipboard::kMaxClipboardBytes + 1u, 'A');
+        CHECK(eng.prepare_outbound(oversize, 1u, false, chunks) == clipboard::SyncStatus::RejectedOversize);
         CHECK(eng.prepare_outbound(std::string("\xFF\xFE", 2), 2u, false, chunks) == clipboard::SyncStatus::RejectedInvalidUtf8);
         CHECK(eng.prepare_outbound(std::string("\xC0\xAF", 2), 3u, false, chunks) == clipboard::SyncStatus::RejectedInvalidUtf8);
         CHECK(eng.prepare_outbound(std::string("\xED\xA0\x80", 3), 4u, false, chunks) == clipboard::SyncStatus::RejectedInvalidUtf8);
@@ -269,21 +273,68 @@ int main() {
         CHECK(eng.prepare_outbound("normal-text", 6u, false, chunks) == clipboard::SyncStatus::SkippedSecureDesktop);
         eng.set_secure_desktop(false);
 
-        const std::string one_mib(clipboard::kMaxClipboardBytes, 'x');
-        CHECK(eng.prepare_outbound(one_mib, 7u, false, chunks) == clipboard::SyncStatus::Accepted);
-        CHECK(chunks.size() == 1024u);
+        // Zero-byte chunk for non-empty transfer must be rejected; concurrent transfers bounded to 4 and pruned after 10s.
+        const std::vector<std::uint8_t> empty_non_zero_chunk{0, 0, 0, 1, 0, 0, 0, 4, 0, 1, 0, 0, 0, 0};
+        std::string tmp_clip;
+        CHECK(eng.ingest_inbound_chunk(empty_non_zero_chunk, tmp_clip, 1000u) == clipboard::SyncStatus::RejectedInvalidUtf8);
+        for (std::uint8_t id = 1; id <= 6; ++id) {
+            const std::vector<std::uint8_t> part{0, 0, 0, id, 0, 0, 0, 2, 0, 2, 0, 0, 0, 1, 'x'};
+            CHECK(eng.ingest_inbound_chunk(part, tmp_clip, 1000000u + id) == clipboard::SyncStatus::Incomplete);
+        }
+        CHECK(eng.pending_transfer_count() == clipboard::kMaxIncomingTransfers);
+        const std::vector<std::uint8_t> later{0, 0, 0, 99, 0, 0, 0, 2, 0, 2, 0, 0, 0, 1, 'y'};
+        CHECK(eng.ingest_inbound_chunk(later, tmp_clip, 12000000u) == clipboard::SyncStatus::Incomplete);
+        CHECK(eng.pending_transfer_count() == 1u);
+
+        const std::string max_clip(clipboard::kMaxClipboardBytes, 'x');
+        CHECK(eng.prepare_outbound(max_clip, 7u, false, chunks) == clipboard::SyncStatus::Accepted);
+        CHECK(chunks.size() == 256u);
 
         mux::PriorityMux mux_tx(25);
         for (const auto& c : chunks) {
-            mux_tx.send_reliable(mux::Lane::BulkClipboard, c.bytes, 0u);
+            CHECK(mux_tx.send_reliable(mux::Lane::BulkClipboard, c.bytes, 0u));
         }
-        // Interleave a Lane 0 key event and assert poll_tx always schedules it ahead of remaining bulk chunks.
         auto first = mux_tx.poll_tx(0u);
         CHECK(first.has_value() && first->lane == static_cast<std::uint8_t>(mux::Lane::BulkClipboard));
-        mux_tx.send_reliable(mux::Lane::ControlInput, bytes_of("KEY_DOWN_ESC"), 1u);
+        CHECK(mux_tx.send_reliable(mux::Lane::ControlInput, bytes_of("KEY_DOWN_ESC"), 1u));
         auto next = mux_tx.poll_tx(1u);
         CHECK(next.has_value() && next->lane == static_cast<std::uint8_t>(mux::Lane::ControlInput));
-        CHECK(mux_tx.queued_count(mux::Lane::BulkClipboard) == 1023u);
+        CHECK(mux_tx.queued_count(mux::Lane::BulkClipboard) == 255u);
+    }
+
+    // 6. PriorityMux dynamic RTT RTO, inflight cap, and abs/rel motion separation.
+    {
+        mux::PriorityMux m(30);
+        m.update_rtt(100000u);
+        CHECK(m.rto_ms() == 170u);
+        m.update_rtt(2000000u);
+        CHECK(m.rto_ms() == 1000u);
+        m.update_rtt(1000u);
+        CHECK(m.rto_ms() == 30u);
+
+        for (int i = 0; i < 40; ++i) {
+            CHECK(m.send_reliable(mux::Lane::ControlInput, bytes_of("k"), 0u));
+        }
+        int sent = 0;
+        while (auto p = m.poll_tx(0u)) {
+            (void)p;
+            ++sent;
+        }
+        CHECK(sent == static_cast<int>(mux::kMaxInflightControl));
+        CHECK(m.inflight_count(mux::Lane::ControlInput) == mux::kMaxInflightControl);
+
+        mux::PriorityMux mm(30);
+        mm.queue_motion(mux::MotionEvent{5, -3, 0, 1, 0, 0, false});
+        mm.queue_motion(mux::MotionEvent{0, 0, 0, 2, 1000, 2000, true});
+        auto p1 = mm.poll_tx(0u);
+        auto p2 = mm.poll_tx(0u);
+        CHECK(p1.has_value() && p2.has_value());
+        mux::PriorityMux rx(30);
+        std::vector<mux::PriorityMux::Delivery> deliv;
+        std::optional<mux::MotionEvent> mot1, mot2;
+        std::vector<std::vector<std::uint8_t>> media;
+        CHECK(rx.on_rx(p1->bytes, 0u, deliv, mot1, media) && mot1.has_value() && mot1->is_absolute && mot1->abs_x == 1000 && mot1->abs_y == 2000);
+        CHECK(rx.on_rx(p2->bytes, 0u, deliv, mot2, media) && mot2.has_value() && !mot2->is_absolute && mot2->dx == 5 && mot2->dy == -3);
     }
 
     std::puts("mux_input_clipboard_test: ok");

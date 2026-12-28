@@ -45,6 +45,8 @@ public:
         XSelectInput(d, window_, KeyPressMask | KeyReleaseMask | PointerMotionMask | ButtonPressMask |
                      ButtonReleaseMask | StructureNotifyMask | FocusChangeMask | ExposureMask);
         XMapRaised(d, window_);
+        Bool detectable = False;
+        (void)XkbSetDetectableAutoRepeat(d, True, &detectable);
         XFlush(d);
         return LH_OK;
     }
@@ -64,21 +66,14 @@ public:
         if (libyuv::ARGBScale(frame.bgra.data(), static_cast<int>(frame.width) * 4,
             static_cast<int>(width_), static_cast<int>(height_), pixels_.data(), w * 4, w, h,
             libyuv::kFilterBilinear) != 0) return LH_ERR_CODEC;
-        auto* d = display_.get();
-        const int screen = DefaultScreen(d);
-        auto* image = XCreateImage(d, DefaultVisual(d, screen), 24, ZPixmap, 0,
-            reinterpret_cast<char*>(pixels_.data()), static_cast<unsigned>(w), static_cast<unsigned>(h), 32, w * 4);
-        if (!image) return LH_ERR_IO;
-        XPutImage(d, window_, DefaultGC(d, screen), image, 0, 0, (view_w_ - w) / 2, (view_h_ - h) / 2,
-                  static_cast<unsigned>(w), static_cast<unsigned>(h));
-        image->data = nullptr;
-        XDestroyImage(image);
-        XFlush(d);
-        return LH_OK;
+        scaled_w_ = w;
+        scaled_h_ = h;
+        return blit_cached();
     }
 
     bool process_events(const ViewerInput& input) override {
         auto* d = display_.get();
+        bool need_warp = false;
         for (int i = 0; i < 128 && XPending(d); ++i) {
             XEvent ev{};
             XNextEvent(d, &ev);
@@ -91,6 +86,8 @@ public:
                 view_w_ = ev.xconfigure.width;
                 view_h_ = ev.xconfigure.height;
                 XClearWindow(d, window_);
+            } else if (ev.type == Expose) {
+                if (ev.xexpose.count == 0) (void)blit_cached();
             } else if (ev.type == FocusOut) {
                 modifiers_ = 0;
                 focused_ = false;
@@ -101,11 +98,20 @@ public:
                 focused_ = true;
             } else if (ev.type == MotionNotify) {
                 if (locked_) {
-                    const int dx = ev.xmotion.x - view_w_ / 2;
-                    const int dy = ev.xmotion.y - view_h_ / 2;
-                    if (dx || dy) {
-                        input.pointer({LH_POINTER_RELATIVE, dx, dy});
-                        center();
+                    const int cx = view_w_ / 2;
+                    const int cy = view_h_ / 2;
+                    if (ev.xmotion.x == cx && ev.xmotion.y == cy) {
+                        last_x_ = cx;
+                        last_y_ = cy;
+                    } else {
+                        const int dx = ev.xmotion.x - last_x_;
+                        const int dy = ev.xmotion.y - last_y_;
+                        last_x_ = ev.xmotion.x;
+                        last_y_ = ev.xmotion.y;
+                        if (dx || dy) {
+                            input.pointer({LH_POINTER_RELATIVE, dx, dy});
+                            need_warp = true;
+                        }
                     }
                 } else {
                     point(input, ev.xmotion.x, ev.xmotion.y);
@@ -141,6 +147,10 @@ public:
                 }
             }
         }
+        if (locked_ && need_warp) {
+            center();
+            XFlush(d);
+        }
         return true;
     }
 
@@ -151,6 +161,8 @@ public:
         if (lock) {
             if (XGrabPointer(display_.get(), window_, True, PointerMotionMask | ButtonPressMask | ButtonReleaseMask,
                 GrabModeAsync, GrabModeAsync, window_, None, CurrentTime) != GrabSuccess) return LH_ERR_PERMISSION_DENIED;
+            last_x_ = view_w_ / 2;
+            last_y_ = view_h_ / 2;
             center();
         } else {
             XUngrabPointer(display_.get(), CurrentTime);
@@ -167,10 +179,28 @@ public:
         if (reset_) reset_();
         if (window_) XDestroyWindow(display_.get(), window_);
         window_ = 0;
+        scaled_w_ = 0;
+        scaled_h_ = 0;
+        pixels_.clear();
         display_.reset();
     }
 
 private:
+    lh_error_t blit_cached() {
+        if (!window_ || pixels_.empty() || scaled_w_ <= 0 || scaled_h_ <= 0) return LH_OK;
+        auto* d = display_.get();
+        const int screen = DefaultScreen(d);
+        auto* image = XCreateImage(d, DefaultVisual(d, screen), 24, ZPixmap, 0,
+            reinterpret_cast<char*>(pixels_.data()), static_cast<unsigned>(scaled_w_),
+            static_cast<unsigned>(scaled_h_), 32, scaled_w_ * 4);
+        if (!image) return LH_ERR_IO;
+        XPutImage(d, window_, DefaultGC(d, screen), image, 0, 0, (view_w_ - scaled_w_) / 2,
+                  (view_h_ - scaled_h_) / 2, static_cast<unsigned>(scaled_w_), static_cast<unsigned>(scaled_h_));
+        image->data = nullptr;
+        XDestroyImage(image);
+        XFlush(d);
+        return LH_OK;
+    }
     bool point(const ViewerInput& input, int x, int y) const {
         const auto p = map_view_point_to_remote(x, y, view_w_, view_h_, width_, height_);
         if (p.inside_video) input.pointer({LH_POINTER_ABSOLUTE, p.abs_x, p.abs_y});
@@ -182,6 +212,8 @@ private:
     Window window_ = 0;
     Atom quit_ = 0;
     int view_w_ = 0, view_h_ = 0;
+    int scaled_w_ = 0, scaled_h_ = 0;
+    int last_x_ = 0, last_y_ = 0;
     std::uint32_t width_ = 0, height_ = 0;
     std::uint8_t modifiers_ = 0;
     bool locked_ = false, focused_ = false, unlocking_ = false;

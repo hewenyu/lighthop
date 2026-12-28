@@ -75,16 +75,18 @@ public:
     UdpSocket& operator=(const UdpSocket&) = delete;
 
     lh_error_t bind_any(std::uint16_t port = 0);
-    std::uint16_t local_port() const noexcept { return port_; }
-    bool is_open() const noexcept { return open_; }
+    std::uint16_t local_port() const noexcept;
+    bool is_open() const noexcept;
     lh_error_t send_to(const std::string& ip, std::uint16_t port, std::span<const std::uint8_t> data);
     int recv_from(std::uint8_t* buf, std::size_t cap, std::string& out_ip, std::uint16_t& out_port, int timeout_ms);
     void close() noexcept;
 
 private:
+    mutable std::mutex sock_mu_;
     std::intptr_t fd_ = -1;
     std::uint16_t port_ = 0;
     bool open_ = false;
+    bool is_ipv6_ = false;
 };
 
 std::vector<std::uint8_t> build_bind_init_frame(
@@ -131,11 +133,13 @@ public:
     lh_error_t perform_handshake_controller(
         crypto::IKeyStore& keystore,
         crypto::TofuResult& tofu_out,
-        int timeout_ms = 3000
+        int timeout_ms = 3000,
+        std::atomic<bool>* cancel = nullptr
     );
     lh_error_t perform_handshake_host(
         e2ee::HostSessionAuthorizer& authorizer,
-        int phase_timeout_ms = 3000
+        int phase_timeout_ms = 3000,
+        std::atomic<bool>* cancel = nullptr
     );
 
     lh_error_t send_app_data(std::uint8_t inner_type, std::span<const std::uint8_t> payload);
@@ -188,6 +192,7 @@ private:
     std::unique_ptr<e2ee::E2eeSession> e2ee_;
     std::unique_ptr<net::IWsClient> wss_;
     UdpSocket udp_;
+    std::atomic<bool> closed_{false};
 
     mutable std::mutex mu_;
     std::vector<stun::Endpoint> p2p_candidates_;
@@ -210,6 +215,9 @@ private:
     std::optional<UdpBind> rebind_;
     std::future<RelayTicket> ticket_renewal_;
     std::future<lh_error_t> wss_rebind_;
+    std::vector<std::uint8_t> pending_ready_frame_;
+    int ready_retries_left_ = 0;
+    std::chrono::steady_clock::time_point next_ready_retry_{};
 
     std::vector<PendingChallenge> direct_challenges_;
     PendingChallenge relay_challenge_{};

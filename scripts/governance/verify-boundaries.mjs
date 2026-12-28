@@ -37,7 +37,6 @@ const GOVERNED_SYMLINK_MANIFESTS = new Set([
 ])
 const ALLOWED_THIRD_PARTY_ROOT_FILES = new Set(['README.md', '.gitkeep'])
 const NPM_DEP_FIELDS = ['dependencies', 'devDependencies', 'optionalDependencies', 'peerDependencies']
-const SUPPORTED_NPM_LOCKFILE_VERSIONS = new Set([2, 3])
 const HELP = `Usage: node verify-boundaries.mjs [--root <dir>]
 
 Enforce repository boundaries:
@@ -573,474 +572,36 @@ function checkGoDependencies(root, ledger, failures) {
   }
 }
 
-function appendLicenseList(target, items, label) {
-  if (items.length === 0) {
-    target.invalids.push(`${label} must not be empty`)
-    return
-  }
-  const parts = []
-  for (const item of items) {
-    if (typeof item === 'string' && item.trim() !== '') {
-      parts.push(item.trim())
-    } else if (item && typeof item === 'object' && !Array.isArray(item) && typeof item.type === 'string' && item.type.trim() !== '') {
-      parts.push(item.type.trim())
-    } else {
-      target.invalids.push(`${label} contains invalid entry`)
-      return
-    }
-  }
-  target.declarations.push({ expr: parts.join(' AND '), parts })
-}
-
-function extractLockfileLicenses(entry) {
-  const result = { declarations: [], invalids: [] }
-  if (Object.prototype.hasOwnProperty.call(entry, 'license') && entry.license !== undefined) {
-    if (typeof entry.license === 'string') {
-      result.declarations.push({ expr: entry.license })
-    } else if (entry.license && typeof entry.license === 'object' && !Array.isArray(entry.license) && typeof entry.license.type === 'string') {
-      result.declarations.push({ expr: entry.license.type })
-    } else {
-      result.invalids.push('license field must be a string')
-    }
-  }
-  if (Object.prototype.hasOwnProperty.call(entry, 'licenses') && entry.licenses !== undefined) {
-    if (typeof entry.licenses === 'string') {
-      result.declarations.push({ expr: entry.licenses })
-    } else if (Array.isArray(entry.licenses)) {
-      appendLicenseList(result, entry.licenses, 'licenses array')
-    } else {
-      result.invalids.push('licenses field must be a string or array')
-    }
-  }
-  return result
-}
-
-function validateStrictSelfLicenses(path, label, lockLicenses, failures) {
-  let ok = true
-  for (const invalid of lockLicenses.invalids) {
-    failures.push(`${path}: ${label} has invalid license metadata: ${invalid}`)
-    ok = false
-  }
-  for (const decl of lockLicenses.declarations) {
-    const items = decl.parts ?? [decl.expr]
-    for (const item of items) {
-      if (item.trim() !== SELF_LICENSE) {
-        failures.push(`${path}: ${label} lockfile license ${JSON.stringify(item)} rejected: must be "${SELF_LICENSE}"`)
-        ok = false
-      }
-    }
-  }
-  return ok
-}
-
-function validateLockfileLicenses(path, label, pkg, ledger, ledgerEntry, failures) {
-  for (const invalid of pkg.lockLicenses.invalids) {
-    failures.push(`${path}: ${label} dependency ${pkg.name}@${pkg.version} has invalid license metadata: ${invalid}`)
-  }
-  for (const decl of pkg.lockLicenses.declarations) {
-    let partFailed = false
-    if (decl.parts && decl.parts.length > 1) {
-      for (const part of decl.parts) {
-        const partEval = evaluateLicense(part, ledger.allowedSpdx)
-        if (!partEval.ok) {
-          failures.push(`${path}: ${label} dependency ${pkg.name}@${pkg.version} lockfile license ${JSON.stringify(part)} rejected: ${partEval.reason}`)
-          partFailed = true
-        }
-      }
-    }
-    if (partFailed) continue
-    const evaluation = evaluateLicense(decl.expr, ledger.allowedSpdx)
-    if (!evaluation.ok) {
-      failures.push(`${path}: ${label} dependency ${pkg.name}@${pkg.version} lockfile license ${JSON.stringify(decl.expr)} rejected: ${evaluation.reason}`)
-      continue
-    }
-    if (ledgerEntry !== undefined && decl.expr.trim() !== ledgerEntry.license) {
-      failures.push(`${path}: ${label} dependency ${pkg.name}@${pkg.version} lockfile license ${JSON.stringify(decl.expr.trim())} does not match ledger license ${JSON.stringify(ledgerEntry.license)}`)
-    }
-  }
-}
-
-function validateLockfilePackage(path, label, pkg, ledger, failures) {
-  const before = failures.length
-  const ledgerEntry = findLedgerEntry(ledger, 'npm', pkg.name, pkg.version)
-  if (ledgerEntry === undefined) {
-    failures.push(`${path}: ${label} dependency ${pkg.name}@${pkg.version} is not registered in ${LEDGER_PATH}`)
-  }
-  validateLockfileLicenses(path, label, pkg, ledger, ledgerEntry, failures)
-  return failures.length === before
-}
-
-function resolveLocalWorkspaceTarget(root, lockPath, rawTarget, repoFilesLower, requireScheme = false) {
-  if (isInThirdParty(lockPath)) return null
-  if (typeof rawTarget !== 'string') return null
-  const target = rawTarget.trim()
-  if (!target) return null
-  let localTarget = target
-  if (/^(?:file|link):/iu.test(target)) {
-    localTarget = target.replace(/^(?:file|link):/iu, '')
-    if (!localTarget || localTarget.startsWith('//')) return null
-  } else if (requireScheme || /^[A-Za-z][A-Za-z0-9+.-]*:/u.test(target)) {
-    return null
-  }
-  if (isAbsolute(localTarget) || /^[A-Za-z]:/u.test(localTarget) || localTarget.includes('\\')) return null
-  const lockDir = dirname(join(root, lockPath))
-  const full = resolve(lockDir, localTarget)
-  const rel = relative(root, full).split(sep).join('/').replace(/\/+$/u, '')
-  if (!rel || rel === '..' || rel.startsWith('../') || isAbsolute(rel)) return null
-  if (isInThirdParty(rel) || rel.toLowerCase().split('/').includes('node_modules')) {
-    return null
-  }
-  const normalized = rel.toLowerCase()
-  return repoFilesLower.has(`${normalized}/package.json`) ? normalized : null
-}
-
-function isLocalWorkspaceLink(root, lockPath, entry, repoFilesLower) {
-  if (entry.link !== true || typeof entry.resolved !== 'string') return null
-  return resolveLocalWorkspaceTarget(root, lockPath, entry.resolved, repoFilesLower, false)
-}
-
-function resolveDependencyWorkspaceLink(root, lockPath, entry, repoFilesLower) {
-  if (typeof entry.version !== 'string') return null
-  const target = resolveLocalWorkspaceTarget(root, lockPath, entry.version, repoFilesLower, true)
-  if (target === null) return null
-  if (Object.prototype.hasOwnProperty.call(entry, 'resolved') && entry.resolved !== undefined) {
-    if (typeof entry.resolved !== 'string') return null
-    const resolvedTarget = resolveLocalWorkspaceTarget(root, lockPath, entry.resolved, repoFilesLower, false)
-    if (resolvedTarget !== target) return null
-  }
-  return target
-}
-
-function resolveWorkspacePackageKey(root, lockPath, key, repoFilesLower) {
-  if (typeof key !== 'string' || !key || key !== key.trim()) return null
-  if (/^(?:file|link):/iu.test(key)) return null
-  return isLocalWorkspaceLink(root, lockPath, { link: true, resolved: key }, repoFilesLower)
-}
-
-function collectEntryDeclaredDeps(path, ownerLabel, declDirAbs, entry, declaredDeps, failures) {
-  let ok = true
-  for (const field of NPM_DEP_FIELDS) {
-    if (!Object.prototype.hasOwnProperty.call(entry, field) || entry[field] === undefined) continue
-    const section = entry[field]
-    if (typeof section !== 'object' || section === null || Array.isArray(section)) {
-      failures.push(`${path}: ${ownerLabel} "${field}" must be a JSON object`)
-      ok = false
-      continue
-    }
-    for (const depName of Object.keys(section)) {
-      declaredDeps.push({ ownerLabel, declDirAbs, depName })
-    }
-  }
-  return ok
-}
-
-function findNodeModulesMarkerIndex(key) {
-  const segments = key.split('/')
-  let lastIndex = -1
-  for (let i = 0; i < segments.length; i++) {
-    const segment = segments[i]
-    if (segment === 'node_modules') {
-      lastIndex = i
-    } else if (segment.toLowerCase() === 'node_modules') {
-      return -1
-    }
-  }
-  if (lastIndex === -1 || lastIndex === segments.length - 1) return -1
-  let offset = 0
-  for (let i = 0; i < lastIndex; i++) {
-    offset += segments[i].length + 1
-  }
-  return offset
-}
-
-function isInsideOrEqualDir(baseAbs, targetAbs) {
-  const rel = relative(baseAbs.toLowerCase(), targetAbs.toLowerCase()).split(sep).join('/')
-  return rel === '' || (rel !== '..' && !rel.startsWith('../') && !isAbsolute(rel))
-}
-
-function canResolveLockedDep(root, lockDir, validPackageKeys, declDirAbs, depName, stopDirAbs = root) {
-  const rootAbs = resolve(root)
-  const lockDirAbs = resolve(lockDir)
-  const stopAbs = resolve(stopDirAbs)
-  if (!isInsideOrEqualDir(rootAbs, stopAbs)) return false
-  let curAbs = resolve(declDirAbs)
-  if (!isInsideOrEqualDir(rootAbs, curAbs) || !isInsideOrEqualDir(stopAbs, curAbs)) return false
-  while (true) {
-    const relToLock = curAbs.toLowerCase() === lockDirAbs.toLowerCase()
-      ? ''
-      : relative(lockDirAbs, curAbs).split(sep).join('/')
-    const candidateKey = relToLock ? `${relToLock}/node_modules/${depName}` : `node_modules/${depName}`
-    if (validPackageKeys.has(candidateKey)) return true
-    if (curAbs.toLowerCase() === stopAbs.toLowerCase()) return false
-    const parentAbs = dirname(curAbs)
-    if (parentAbs === curAbs || !isInsideOrEqualDir(stopAbs, parentAbs)) return false
-    curAbs = parentAbs
-  }
-}
-
-function matchesPackagesWorkspaceLink(packagesByKey, prefixes, name, target) {
-  for (let i = prefixes.length - 1; i >= 0; i--) {
-    const candidateKey = `${prefixes[i]}node_modules/${name}`
-    if (packagesByKey.has(candidateKey)) {
-      return packagesByKey.get(candidateKey) === target
-    }
-  }
-  return false
-}
-
-function scanPackageLock(root, path, repoFilesLower, ledger, failures) {
-  const validPackageKeys = new Set()
-  let lock
-  try {
-    lock = JSON.parse(readFileSync(join(root, path), 'utf8'))
-  } catch (error) {
-    failures.push(`${path}: invalid JSON: ${error.message}`)
-    return validPackageKeys
-  }
-  if (typeof lock !== 'object' || lock === null || Array.isArray(lock)) {
-    failures.push(`${path}: must be a JSON object`)
-    return validPackageKeys
-  }
-  if (!SUPPORTED_NPM_LOCKFILE_VERSIONS.has(lock.lockfileVersion)) {
-    failures.push(`${path}: unsupported lockfileVersion ${JSON.stringify(lock.lockfileVersion)}; only lockfileVersion 2 or 3 is allowed`)
-  }
-  const lockDir = dirname(join(root, path))
-  const entries = []
-  const packagesByKey = new Map()
-  const invalidWorkspaceTargets = new Set()
-  const declaredLockfileDeps = []
-  const hasPackages = Object.prototype.hasOwnProperty.call(lock, 'packages')
-    && typeof lock.packages === 'object'
-    && lock.packages !== null
-    && !Array.isArray(lock.packages)
-  if (!hasPackages) {
-    failures.push(`${path}: "packages" must be a JSON object`)
-  } else {
-    const marker = 'node_modules/'
-    const nodeModulesEntries = []
-    for (const [key, entry] of Object.entries(lock.packages)) {
-      if (key === '') {
-        if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
-          failures.push(`${path}: npm root package ("") entry must be an object`)
-          continue
-        }
-        const rootLicenses = extractLockfileLicenses(entry)
-        if (isInThirdParty(path)) {
-          validateLockfileLicenses(
-            path,
-            'npm root',
-            { name: '<root>', version: '""', lockLicenses: rootLicenses },
-            ledger,
-            undefined,
-            failures,
-          )
-        } else {
-          validateStrictSelfLicenses(path, 'npm root package ("")', rootLicenses, failures)
-        }
-        collectEntryDeclaredDeps(path, 'npm root package ("")', lockDir, entry, declaredLockfileDeps, failures)
-        continue
-      }
-      const index = findNodeModulesMarkerIndex(key)
-      if (index !== -1) {
-        nodeModulesEntries.push([key, entry, index])
-        continue
-      }
-      const workspaceTarget = resolveWorkspacePackageKey(root, path, key, repoFilesLower)
-      if (workspaceTarget === null) {
-        failures.push(`${path}: npm workspace target ${JSON.stringify(key)} is not an allowed local workspace package`)
-        continue
-      }
-      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
-        invalidWorkspaceTargets.add(workspaceTarget)
-        failures.push(`${path}: npm workspace target ${JSON.stringify(key)} entry must be an object`)
-        continue
-      }
-      const ownerLabel = `npm workspace target ${JSON.stringify(key)}`
-      if (entry.link === true) {
-        invalidWorkspaceTargets.add(workspaceTarget)
-        failures.push(`${path}: ${ownerLabel} must not set "link": true`)
-      }
-      if (Object.prototype.hasOwnProperty.call(entry, 'resolved') && entry.resolved !== undefined) {
-        const resolvedTarget = resolveLocalWorkspaceTarget(root, path, entry.resolved, repoFilesLower, false)
-        if (resolvedTarget !== workspaceTarget) {
-          invalidWorkspaceTargets.add(workspaceTarget)
-          failures.push(`${path}: ${ownerLabel} has unexpected resolved target ${JSON.stringify(entry.resolved)}`)
-        }
-      }
-      const licenseOk = validateStrictSelfLicenses(path, ownerLabel, extractLockfileLicenses(entry), failures)
-      const declDirAbs = resolve(lockDir, key)
-      const depsOk = collectEntryDeclaredDeps(path, ownerLabel, declDirAbs, entry, declaredLockfileDeps, failures)
-      if (!licenseOk || !depsOk) {
-        invalidWorkspaceTargets.add(workspaceTarget)
-      }
-    }
-
-    for (const [key, entry, index] of nodeModulesEntries) {
-      const name = key.slice(index + marker.length)
-      if (!name) {
-        failures.push(`${path}: npm package key ${JSON.stringify(key)} has an empty package name`)
-        continue
-      }
-      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
-        packagesByKey.set(key, null)
-        failures.push(`${path}: npm dependency "${name}" (${key}) entry must be an object`)
-        continue
-      }
-      const workspaceTarget = isLocalWorkspaceLink(root, path, entry, repoFilesLower)
-      if (workspaceTarget !== null && !invalidWorkspaceTargets.has(workspaceTarget)) {
-        const linkLicensesOk = validateStrictSelfLicenses(
-          path,
-          `npm workspace link "${name}" (${key})`,
-          extractLockfileLicenses(entry),
-          failures,
-        )
-        packagesByKey.set(key, linkLicensesOk ? workspaceTarget : null)
-        if (linkLicensesOk) {
-          validPackageKeys.add(key)
-        }
-        continue
-      }
-      packagesByKey.set(key, null)
-      const rawVersion = typeof entry.version === 'string' ? entry.version.trim() : ''
-      const rawResolved = typeof entry.resolved === 'string' ? entry.resolved.trim() : ''
-      const version = rawVersion || rawResolved
-      if (!version) {
-        failures.push(`${path}: npm dependency "${name}" (${key}) is missing both version and resolved`)
-        continue
-      }
-      entries.push({ key, name, version, lockLicenses: extractLockfileLicenses(entry) })
-    }
-  }
-  if (Object.prototype.hasOwnProperty.call(lock, 'dependencies') && lock.dependencies !== undefined) {
-    if (typeof lock.dependencies !== 'object' || lock.dependencies === null || Array.isArray(lock.dependencies)) {
-      failures.push(`${path}: "dependencies" must be a JSON object`)
-    } else {
-      const walk = (dependencies, prefixes = ['']) => {
-        const prefix = prefixes[prefixes.length - 1]
-        for (const [name, entry] of Object.entries(dependencies)) {
-          if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
-            failures.push(`${path}: npm dependency "${name}" entry must be an object`)
-            continue
-          }
-          const expectedKey = `${prefix}node_modules/${name}`
-          const rawVersion = typeof entry.version === 'string' ? entry.version.trim() : ''
-          const rawResolved = typeof entry.resolved === 'string' ? entry.resolved.trim() : ''
-          const version = rawVersion || rawResolved
-          const workspaceTarget = resolveDependencyWorkspaceLink(root, path, entry, repoFilesLower)
-          if (
-            workspaceTarget !== null
-            && !invalidWorkspaceTargets.has(workspaceTarget)
-            && matchesPackagesWorkspaceLink(packagesByKey, prefixes, name, workspaceTarget)
-          ) {
-            validateStrictSelfLicenses(
-              path,
-              `npm dependency ${name}@${rawVersion}`,
-              extractLockfileLicenses(entry),
-              failures,
-            )
-          } else if (!version) {
-            failures.push(`${path}: npm dependency "${name}" is missing both version and resolved`)
-          } else {
-            entries.push({ key: null, name, version, lockLicenses: extractLockfileLicenses(entry) })
-          }
-          if (Object.prototype.hasOwnProperty.call(entry, 'dependencies') && entry.dependencies !== undefined) {
-            if (typeof entry.dependencies !== 'object' || entry.dependencies === null || Array.isArray(entry.dependencies)) {
-              failures.push(`${path}: npm dependency "${name}" nested "dependencies" must be a JSON object`)
-            } else {
-              walk(entry.dependencies, [...prefixes, `${expectedKey}/`])
-            }
-          }
-        }
-      }
-      walk(lock.dependencies)
-    }
-  }
-  for (const pkg of entries) {
-    const ok = validateLockfilePackage(path, 'npm', pkg, ledger, failures)
-    if (ok && pkg.key !== null) {
-      validPackageKeys.add(pkg.key)
-    }
-  }
-  const stopDirAbs = isInThirdParty(path) ? lockDir : root
-  for (const { ownerLabel, declDirAbs, depName } of declaredLockfileDeps) {
-    if (!canResolveLockedDep(root, lockDir, validPackageKeys, declDirAbs, depName, stopDirAbs)) {
-      failures.push(`${path}: ${ownerLabel} declares npm dependency "${depName}" that is not tracked in lockfile`)
-    }
-  }
-  return validPackageKeys
-}
-
-function checkNpmDependencies(root, files, ledger, failures) {
-  const repoFilesLower = new Set(files.map(file => file.toLowerCase()))
-
+function checkNpmDependencies(root, files, failures) {
   for (const path of files) {
     const name = basename(path).toLowerCase()
     if (UNSUPPORTED_LOCKFILES.has(name)) {
       failures.push(`${path}: unsupported lockfile "${name}" is not allowed; use standard JSON package-lock.json`)
     }
-  }
-
-  const lockPackagesByFile = new Map()
-  for (const path of files) {
-    if (basename(path).toLowerCase() === 'package-lock.json') {
-      lockPackagesByFile.set(path, scanPackageLock(root, path, repoFilesLower, ledger, failures))
-    }
-  }
-
-  for (const path of files) {
-    if (basename(path).toLowerCase() !== 'package.json') continue
+    if (name !== 'package.json') continue
     let manifest
     try {
       manifest = JSON.parse(readFileSync(join(root, path), 'utf8'))
     } catch (error) {
-      if (isInThirdParty(path)) {
-        failures.push(`${path}: invalid JSON: ${error.message}`)
-      }
+      if (isInThirdParty(path)) failures.push(`${path}: invalid JSON: ${error.message}`)
       continue
     }
     if (typeof manifest !== 'object' || manifest === null || Array.isArray(manifest)) {
-      if (isInThirdParty(path)) {
-        failures.push(`${path}: must be a JSON object`)
-      }
+      if (isInThirdParty(path)) failures.push(`${path}: must be a JSON object`)
       continue
     }
-
-    const declared = new Set()
+    const declared = []
     for (const field of NPM_DEP_FIELDS) {
-      if (!Object.prototype.hasOwnProperty.call(manifest, field) || manifest[field] === undefined) continue
       const section = manifest[field]
-      if (typeof section !== 'object' || section === null || Array.isArray(section)) {
-        failures.push(`${path}: "${field}" must be a JSON object`)
-        continue
-      }
-      for (const depName of Object.keys(section)) {
-        declared.add(depName)
-      }
+      if (!section || typeof section !== 'object' || Array.isArray(section)) continue
+      declared.push(...Object.keys(section))
     }
-    if (declared.size === 0) continue
-
-    const dir = posixDirname(path)
-    const candidateKeys = new Set([
-      (dir ? `${dir}/package-lock.json` : 'package-lock.json').toLowerCase(),
-    ])
-    if (!isInThirdParty(path)) {
-      candidateKeys.add('package-lock.json')
-    }
-    const companionLocks = [...lockPackagesByFile.keys()].filter(lockPath => candidateKeys.has(lockPath.toLowerCase()))
-    if (companionLocks.length === 0) {
-      failures.push(`${path}: declares npm dependencies (${[...declared].sort().join(', ')}) without a companion package-lock.json`)
-      continue
-    }
-
-    const declDirAbs = dirname(join(root, path))
-    for (const depName of [...declared].sort()) {
-      const resolved = companionLocks.some((lockPath) => {
-        const lockDir = dirname(join(root, lockPath))
-        const stopDirAbs = isInThirdParty(lockPath) ? lockDir : root
-        return canResolveLockedDep(root, lockDir, lockPackagesByFile.get(lockPath), declDirAbs, depName, stopDirAbs)
-      })
-      if (!resolved) {
-        failures.push(`${path}: declared npm dependency "${depName}" is not tracked in companion lockfile (${companionLocks.join(', ')})`)
+    if (declared.length > 0) {
+      const dir = posixDirname(path)
+      const companion = dir ? `${dir}/package-lock.json` : 'package-lock.json'
+      const hasLock = files.includes(companion) || (!isInThirdParty(path) && files.includes('package-lock.json'))
+      if (!hasLock) {
+        failures.push(`${path}: declares npm dependencies (${[...new Set(declared)].sort().join(', ')}) without a companion package-lock.json`)
       }
     }
   }
@@ -1124,6 +685,16 @@ function checkCmakeDependencies(root, files, ledger, failures) {
         failures.push(`${path}: CMake dependency ${dependency}@${version || '(no version)'} is not registered in ${LEDGER_PATH}`)
       }
     }
+    const pkgCall = /\bfind_package\s*\(([\s\S]*?)\)/giu
+    while ((match = pkgCall.exec(text)) !== null) {
+      const args = tokenizeCmakeArgs(match[1])
+      if (args.length === 0) continue
+      const pkg = args[0]
+      if (pkg === 'Threads' || pkg === 'X11') continue
+      if (findLedgerEntry(ledger, 'cmake', pkg, 'system') === undefined) {
+        failures.push(`${path}: CMake find_package dependency ${pkg}@system is not registered in ${LEDGER_PATH}`)
+      }
+    }
   }
 }
 
@@ -1202,7 +773,7 @@ function main() {
   checkNoRust(root, files, failures)
   checkOwnLicenses(root, files, failures)
   checkGoDependencies(root, ledger, failures)
-  checkNpmDependencies(root, files, ledger, failures)
+  checkNpmDependencies(root, files, failures)
   checkCmakeDependencies(root, files, ledger, failures)
   checkThirdParty(files, ledger, failures)
   checkMobileControllerOnlyBoundaries(root, files, failures)

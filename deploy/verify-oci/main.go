@@ -14,10 +14,16 @@ import (
 	"strings"
 )
 
+type ociPlatform struct {
+	OS           string `json:"os"`
+	Architecture string `json:"architecture"`
+}
+
 type ociDescriptor struct {
-	MediaType string `json:"mediaType"`
-	Digest    string `json:"digest"`
-	Size      int64  `json:"size"`
+	MediaType string       `json:"mediaType"`
+	Digest    string       `json:"digest"`
+	Size      int64        `json:"size"`
+	Platform  *ociPlatform `json:"platform,omitempty"`
 }
 
 type ociIndex struct {
@@ -92,9 +98,12 @@ func readJSONBlob(dir, digest string, dst any) error {
 	return json.Unmarshal(data, dst)
 }
 
-func resolveImageManifest(dir string, desc ociDescriptor, depth int) (ociManifest, error) {
+func resolveImageManifest(dir string, desc ociDescriptor, expectedArch string, depth int) (ociManifest, error) {
 	if depth > 4 {
 		return ociManifest{}, errors.New("OCI manifest index nesting exceeded")
+	}
+	if desc.Platform != nil && desc.Platform.Architecture != "" && desc.Platform.Architecture != expectedArch {
+		return ociManifest{}, fmt.Errorf("descriptor %s targets %s/%s, want linux/%s", desc.Digest, desc.Platform.OS, desc.Platform.Architecture, expectedArch)
 	}
 	if strings.Contains(desc.MediaType, "index") || strings.Contains(desc.MediaType, "manifest.list") {
 		var nested ociIndex
@@ -102,12 +111,12 @@ func resolveImageManifest(dir string, desc ociDescriptor, depth int) (ociManifes
 			return ociManifest{}, fmt.Errorf("read nested index %s: %w", desc.Digest, err)
 		}
 		for _, child := range nested.Manifests {
-			manifest, err := resolveImageManifest(dir, child, depth+1)
+			manifest, err := resolveImageManifest(dir, child, expectedArch, depth+1)
 			if err == nil {
 				return manifest, nil
 			}
 		}
-		return ociManifest{}, fmt.Errorf("no image manifest found under index %s", desc.Digest)
+		return ociManifest{}, fmt.Errorf("no image manifest matching linux/%s found under index %s", expectedArch, desc.Digest)
 	}
 	var manifest ociManifest
 	if err := readJSONBlob(dir, desc.Digest, &manifest); err != nil {
@@ -229,7 +238,7 @@ func verifyOCILayout(dir, expectedArch string) error {
 	var manifest ociManifest
 	var resolveErr error
 	for _, desc := range idx.Manifests {
-		manifest, resolveErr = resolveImageManifest(dir, desc, 0)
+		manifest, resolveErr = resolveImageManifest(dir, desc, expectedArch, 0)
 		if resolveErr == nil {
 			break
 		}

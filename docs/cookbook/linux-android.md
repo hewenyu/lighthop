@@ -57,8 +57,8 @@ adb install -r build/mobile-android/x86_64/lighthop-mobile-debug.apk
 
 ```sh
 run_dir="$(mktemp -d)"
-printf '{"listen_addr":"127.0.0.1:19365","database":{"driver":"sqlite","path":"%s/demo.db"},"auth":{"allow_registration":true},"admin":{"runtime_dir":"%s/admin"},"relays":[]}' \
-  "$run_dir" "$run_dir" > "$run_dir/server.json"
+printf '{"listen_addr":"127.0.0.1:19365","database":{"driver":"sqlite","path":"%s/demo.db"},"auth":{"allow_registration":true},"relays":[]}' \
+  "$run_dir" > "$run_dir/server.json"
 adb reverse tcp:19365 tcp:19365
 go run ./cmd/lighthop-server serve --config "$run_dir/server.json"
 ```

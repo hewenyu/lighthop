@@ -150,14 +150,42 @@ public:
         if (::getaddrinfo(url.host.c_str(), port_str.c_str(), &hints, &res) != 0 || res == nullptr) {
             return LH_ERR_IO;
         }
+        const int connect_timeout_ms = tls.timeout_ms > 0 ? tls.timeout_ms : 5000;
         for (auto* p = res; p != nullptr; p = p->ai_next) {
             NativeSock s = ::socket(p->ai_family, p->ai_socktype, p->ai_protocol);
             if (s == kBadSock) continue;
 #ifdef _WIN32
-            if (::connect(s, p->ai_addr, static_cast<int>(p->ai_addrlen)) == 0) {
+            u_long nonblock = 1;
+            (void)::ioctlsocket(s, FIONBIO, &nonblock);
+            const int rc = ::connect(s, p->ai_addr, static_cast<int>(p->ai_addrlen));
+            bool connected = (rc == 0);
+            if (!connected && ::WSAGetLastError() == WSAEWOULDBLOCK) {
+                WSAPOLLFD pfd{s, POLLWRNORM, 0};
+                if (::WSAPoll(&pfd, 1, connect_timeout_ms) > 0) {
+                    int err = 0;
+                    int err_len = sizeof(err);
+                    connected = (::getsockopt(s, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&err), &err_len) == 0 && err == 0);
+                }
+            }
+            nonblock = 0;
+            (void)::ioctlsocket(s, FIONBIO, &nonblock);
 #else
-            if (::connect(s, p->ai_addr, p->ai_addrlen) == 0) {
+            (void)::fcntl(s, F_SETFD, FD_CLOEXEC);
+            const int orig_flags = ::fcntl(s, F_GETFL, 0);
+            if (orig_flags >= 0) (void)::fcntl(s, F_SETFL, orig_flags | O_NONBLOCK);
+            const int rc = ::connect(s, p->ai_addr, p->ai_addrlen);
+            bool connected = (rc == 0);
+            if (!connected && errno == EINPROGRESS) {
+                struct pollfd pfd{s, POLLOUT, 0};
+                if (::poll(&pfd, 1, connect_timeout_ms) > 0) {
+                    int err = 0;
+                    socklen_t err_len = sizeof(err);
+                    connected = (::getsockopt(s, SOL_SOCKET, SO_ERROR, &err, &err_len) == 0 && err == 0);
+                }
+            }
+            if (orig_flags >= 0) (void)::fcntl(s, F_SETFL, orig_flags);
 #endif
+            if (connected) {
                 sock_ = s;
                 break;
             }
@@ -312,6 +340,22 @@ public:
         if (!parse_url(url, parsed)) return LH_ERR_INVALID_ARG;
         if (parsed.scheme != "http" && parsed.scheme != "https") return LH_ERR_INVALID_ARG;
 
+        auto has_ctl_or_crlf = [](std::string_view sv) noexcept {
+            for (unsigned char c : sv) {
+                if (c < 0x20u || c == 0x7Fu) return true;
+            }
+            return false;
+        };
+        if (method.empty() || has_ctl_or_crlf(method) || method.find(' ') != std::string_view::npos) {
+            return LH_ERR_INVALID_ARG;
+        }
+        for (const auto& [k, v] : headers) {
+            if (k.empty() || has_ctl_or_crlf(k) || k.find(' ') != std::string::npos || k.find(':') != std::string::npos ||
+                has_ctl_or_crlf(v)) {
+                return LH_ERR_INVALID_ARG;
+            }
+        }
+
         TcpTlsStream stream;
         const lh_error_t crc = stream.connect(parsed, tls);
         if (crc != LH_OK) return crc;
@@ -339,6 +383,7 @@ public:
             return LH_ERR_IO;
         }
 
+        constexpr std::size_t kMaxHttpBodyBytes = 4u << 20;
         std::string raw;
         char buf[4096];
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(tls.timeout_ms > 0 ? tls.timeout_ms : 5000);
@@ -352,7 +397,7 @@ public:
             if (n == 0) break;
             if (n < 0) return LH_ERR_IO;
             raw.append(buf, static_cast<std::size_t>(n));
-            if (raw.size() > (4u << 20)) return LH_ERR_IO;
+            if (raw.size() > kMaxHttpBodyBytes + 65536u) return LH_ERR_IO;
         }
 
         const std::size_t header_end = raw.find("\r\n\r\n");
@@ -389,15 +434,32 @@ public:
             std::size_t off = 0;
             while (off < body_raw.size()) {
                 const std::size_t crlf = body_raw.find("\r\n", off);
-                if (crlf == std::string::npos) break;
-                const std::size_t len = static_cast<std::size_t>(std::strtoull(body_raw.substr(off, crlf - off).c_str(), nullptr, 16));
+                if (crlf == std::string::npos) return LH_ERR_IO;
+                std::string_view size_tok(body_raw.data() + off, crlf - off);
+                if (const auto semi = size_tok.find(';'); semi != std::string_view::npos) {
+                    size_tok = size_tok.substr(0, semi);
+                }
+                if (size_tok.empty()) return LH_ERR_IO;
+                std::size_t len = 0;
+                for (char ch : size_tok) {
+                    if (len > (kMaxHttpBodyBytes >> 4)) return LH_ERR_IO;
+                    unsigned digit = 0;
+                    if (ch >= '0' && ch <= '9') digit = static_cast<unsigned>(ch - '0');
+                    else if (ch >= 'a' && ch <= 'f') digit = static_cast<unsigned>(ch - 'a' + 10);
+                    else if (ch >= 'A' && ch <= 'F') digit = static_cast<unsigned>(ch - 'A' + 10);
+                    else return LH_ERR_IO;
+                    len = (len << 4) | digit;
+                }
                 if (len == 0u) break;
                 off = crlf + 2u;
-                if (off + len > body_raw.size()) break;
+                if (off > body_raw.size() || len > body_raw.size() - off) return LH_ERR_IO;
+                if (out.body.size() + len > kMaxHttpBodyBytes) return LH_ERR_IO;
                 out.body.append(body_raw, off, len);
+                if (body_raw.size() - (off + len) < 2u) return LH_ERR_IO;
                 off += len + 2u;
             }
         } else {
+            if (body_raw.size() > kMaxHttpBodyBytes) return LH_ERR_IO;
             out.body = std::move(body_raw);
         }
         return LH_OK;
@@ -418,6 +480,18 @@ public:
         ParsedUrl parsed{};
         if (!parse_url(url, parsed)) return LH_ERR_INVALID_ARG;
         if (parsed.scheme != "ws" && parsed.scheme != "wss") return LH_ERR_INVALID_ARG;
+        auto has_ctl = [](std::string_view sv) noexcept {
+            for (unsigned char c : sv) {
+                if (c < 0x20u || c == 0x7Fu) return true;
+            }
+            return false;
+        };
+        for (const auto& [k, v] : headers) {
+            if (k.empty() || has_ctl(k) || k.find(' ') != std::string::npos || k.find(':') != std::string::npos ||
+                has_ctl(v)) {
+                return LH_ERR_INVALID_ARG;
+            }
+        }
 
         const lh_error_t crc = stream_.connect(parsed, tls);
         if (crc != LH_OK) return crc;
@@ -525,8 +599,11 @@ public:
     }
 
     lh_error_t recv(WsMessage& out, int timeout_ms) override {
+        constexpr std::size_t kMaxWsMessageBytes = 512u << 10;
         out = {};
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms > 0 ? timeout_ms : 500);
+        const auto wait_ms = (timeout_ms >= 0) ? timeout_ms : 500;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(wait_ms);
+        bool first_poll = true;
         while (true) {
             bool tls_ready = false;
             NativeSock sock = kBadSock;
@@ -536,6 +613,7 @@ public:
                 if (buf_.size() >= 2u) {
                     const std::uint8_t b0 = static_cast<std::uint8_t>(buf_[0]);
                     const std::uint8_t b1 = static_cast<std::uint8_t>(buf_[1]);
+                    const bool fin = (b0 & 0x80u) != 0u;
                     const std::uint8_t op = static_cast<std::uint8_t>(b0 & 0x0Fu);
                     const bool masked = (b1 & 0x80u) != 0u;
                     std::uint64_t len = b1 & 0x7Fu;
@@ -560,7 +638,7 @@ public:
                     }
                     if (complete_hdr) {
                         if (masked) hdr += 4u;
-                        if (len > (256u << 10)) {
+                        if (len > kMaxWsMessageBytes || (op >= 0x8u && (!fin || len > 125u))) {
                             close_locked();
                             return LH_ERR_IO;
                         }
@@ -585,11 +663,37 @@ public:
                                 return LH_ERR_IO;
                             }
                             if (op == 0x1u || op == 0x2u) {
-                                out.opcode = (op == 0x1u) ? WsOpcode::Text : WsOpcode::Binary;
-                                out.data = std::move(payload);
-                                return LH_OK;
+                                if (frag_active_) {
+                                    close_locked();
+                                    return LH_ERR_IO;
+                                }
+                                if (fin) {
+                                    out.opcode = (op == 0x1u) ? WsOpcode::Text : WsOpcode::Binary;
+                                    out.data = std::move(payload);
+                                    return LH_OK;
+                                }
+                                frag_active_ = true;
+                                frag_opcode_ = op;
+                                frag_buf_ = std::move(payload);
+                                continue;
                             }
-                            continue;
+                            if (op == 0x0u) {
+                                if (!frag_active_ || frag_buf_.size() + payload.size() > kMaxWsMessageBytes) {
+                                    close_locked();
+                                    return LH_ERR_IO;
+                                }
+                                frag_buf_.insert(frag_buf_.end(), payload.begin(), payload.end());
+                                if (fin) {
+                                    frag_active_ = false;
+                                    out.opcode = (frag_opcode_ == 0x1u) ? WsOpcode::Text : WsOpcode::Binary;
+                                    out.data = std::move(frag_buf_);
+                                    frag_buf_.clear();
+                                    return LH_OK;
+                                }
+                                continue;
+                            }
+                            close_locked();
+                            return LH_ERR_IO;
                         }
                     }
                 }
@@ -597,8 +701,16 @@ public:
                 sock = stream_.raw_socket();
             }
             const auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now()).count();
-            if (rem <= 0) return LH_ERR_TIMEOUT;
-            if (!tls_ready && !TcpTlsStream::poll_socket_readable(sock, static_cast<int>(std::min<std::int64_t>(rem, 100)))) continue;
+            if (!tls_ready) {
+                if (wait_ms == 0) {
+                    if (!first_poll) return LH_ERR_TIMEOUT;
+                    first_poll = false;
+                    if (!TcpTlsStream::poll_socket_readable(sock, 0)) return LH_ERR_TIMEOUT;
+                } else {
+                    if (rem <= 0) return LH_ERR_TIMEOUT;
+                    if (!TcpTlsStream::poll_socket_readable(sock, static_cast<int>(std::min<std::int64_t>(rem, 100)))) continue;
+                }
+            }
             std::lock_guard<std::mutex> lock(io_mu_);
             if (!stream_.is_open() || stream_.raw_socket() != sock) return LH_ERR_IO;
             char tmp[4096];
@@ -625,11 +737,17 @@ private:
     void close_locked() noexcept {
         stream_.close();
         buf_.clear();
+        frag_active_ = false;
+        frag_opcode_ = 0;
+        frag_buf_.clear();
     }
 
     mutable std::mutex io_mu_;
     TcpTlsStream stream_;
     std::string buf_;
+    bool frag_active_ = false;
+    std::uint8_t frag_opcode_ = 0;
+    std::vector<std::uint8_t> frag_buf_;
 };
 
 #endif
@@ -638,6 +756,9 @@ private:
 
 bool parse_url(std::string_view url, ParsedUrl& out) {
     out = {};
+    for (unsigned char c : url) {
+        if (c <= 0x20u || c == 0x7Fu) return false;
+    }
     const std::size_t scheme_end = url.find("://");
     if (scheme_end == std::string_view::npos) return false;
     out.scheme = to_lower_ascii(url.substr(0, scheme_end));

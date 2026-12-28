@@ -5,6 +5,7 @@
 #include "lighthop/control_client.hpp"
 #include "lighthop/e2ee.hpp"
 #include "lighthop/keystore.hpp"
+#include "lighthop/mux.hpp"
 #include "lighthop/transport.hpp"
 #include "lighthop_core.h"
 
@@ -16,6 +17,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -56,7 +58,6 @@ struct SessionMetrics {
     std::uint32_t bitrate_kbps = 0;
     std::string profile = "office";
     bool relative_mouse = false;
-    bool muted = false;
 };
 
 class ControlRuntime {
@@ -97,9 +98,10 @@ public:
     lh_error_t set_session_controls(
         std::optional<std::string_view> profile,
         std::optional<bool> relative_mouse,
-        std::optional<bool> muted,
         SessionMetrics& out_metrics
     );
+    lh_error_t request_keyframe();
+    void request_cancel_connect() noexcept;
     lh_error_t send_clipboard_text(std::string_view utf8_text, bool& sent);
     lh_error_t probe_p2p(std::string_view ip, std::uint16_t port);
     lh_error_t start_hosting();
@@ -123,15 +125,40 @@ private:
         std::string error_message;
     };
 
+    struct DeviceSnapshot {
+        std::string device_id;
+        std::string device_name;
+        bool can_host = false;
+        crypto::Ed25519KeyPair identity;
+    };
+
+    struct PendingAbs {
+        bool has = false;
+        std::uint16_t x = 0;
+        std::uint16_t y = 0;
+    };
+
     void ensure_keystore_and_identity_locked();
     lh_error_t login(std::string_view username, std::string_view password, RuntimeStatus& out_status);
-    lh_error_t refresh_devices_locked(control::ControlClient& client, std::vector<control::DeviceInfo>& devices);
+    lh_error_t refresh_devices_with_snapshot(
+        control::ControlClient& client,
+        const DeviceSnapshot& snap,
+        std::vector<control::DeviceInfo>& devices
+    );
     void read_status_locked(RuntimeStatus& out_status);
     void setup_signal_handlers();
     void handle_signal_event(const control::SignalEvent& ev);
     void handle_incoming_offer(const control::SignalEvent& ev);
     void configure_private_ticket(transport::TransportConfig& cfg, const std::shared_ptr<control::ControlClient>& client,
         const std::string& relay_id, const e2ee::SessionContext& context, std::uint64_t generation);
+    lh_error_t send_mux_control(
+        const std::shared_ptr<transport::TransportSession>& session,
+        std::uint8_t inner_type,
+        std::span<const std::uint8_t> body,
+        bool is_controller_input
+    );
+    void flush_mux_tx(transport::TransportSession& session, std::size_t max_pkts = 16);
+    void reset_mux_state();
     bool start_session_pump(
         std::shared_ptr<transport::TransportSession> session,
         std::string role,
@@ -143,6 +170,7 @@ private:
         bool peer_key_tap = false
     );
     void stop_active_session(bool notify_peer, std::string_view expected_id = {});
+    void join_host_offer_thread();
     void broadcast_event(std::string_view event_name, const std::string& fields_json);
     void broadcast_metrics_snapshot(const SessionMetrics& m);
     std::string next_seq();
@@ -170,11 +198,17 @@ private:
 
     std::mutex sig_mu_;
     std::condition_variable sig_cv_;
+    std::string pending_connecting_sid_;
     PendingOffer pending_answer_;
 
+    std::atomic<bool> cancel_connect_{false};
+    std::atomic<bool> shutting_down_{false};
+    std::atomic<bool> offer_in_progress_{false};
+    std::atomic<bool> cancel_offer_{false};
     std::mutex offers_mu_;
     std::condition_variable offers_cv_;
-    int inflight_offers_ = 0;
+    std::string pending_offer_sid_;
+    std::thread host_offer_thread_;
 
     std::string pending_tofu_device_id_;
     std::string pending_tofu_received_hex_;
@@ -182,6 +216,7 @@ private:
     mutable std::mutex session_mu_;
     std::atomic<std::uint64_t> session_gen_{0};
     std::shared_ptr<transport::TransportSession> active_transport_;
+    std::shared_ptr<DesktopStream> active_stream_;
     bool peer_key_tap_ = false;
     std::thread pump_thread_;
     std::future<void> ticket_worker_;
@@ -189,6 +224,12 @@ private:
     std::string active_session_id_hex_;
     std::vector<std::string> early_bye_sids_;
     clipboard::ClipboardSyncEngine clipboard_;
+
+    mutable std::mutex mux_mu_;
+    mux::PriorityMux mux_;
+    PendingAbs pending_click_abs_{};
+    std::set<std::uint16_t> ctrl_held_keys_;
+    std::uint8_t ctrl_held_buttons_ = 0;
 };
 
 }

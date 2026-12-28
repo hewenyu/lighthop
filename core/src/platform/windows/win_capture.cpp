@@ -7,10 +7,8 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
-#include <audioclient.h>
 #include <d3d11.h>
 #include <dxgi1_2.h>
-#include <mmdeviceapi.h>
 
 #include <algorithm>
 #include <atomic>
@@ -69,7 +67,7 @@ bool probe_gdi_screen_readable() noexcept {
 }
 
 void compute_target_size(std::uint32_t src_w, std::uint32_t src_h, std::uint32_t& out_w, std::uint32_t& out_h) noexcept {
-    const double scale = std::min({1.0, 1600.0 / static_cast<double>(src_w), 900.0 / static_cast<double>(src_h)});
+    const double scale = std::min({1.0, 1920.0 / static_cast<double>(src_w), 1080.0 / static_cast<double>(src_h)});
     out_w = static_cast<std::uint32_t>(static_cast<double>(src_w) * scale) & ~1u;
     out_h = static_cast<std::uint32_t>(static_cast<double>(src_h) * scale) & ~1u;
 }
@@ -90,25 +88,45 @@ void scale_bgra_bilinear(
         }
         return;
     }
+    std::vector<std::uint32_t> x0_lut(dst_w);
+    std::vector<std::uint32_t> x1_lut(dst_w);
+    std::vector<std::uint32_t> wx_lut(dst_w);
+    for (std::uint32_t x = 0u; x < dst_w; ++x) {
+        const std::int64_t num = (static_cast<std::int64_t>(x) * 2 + 1) * src_w - dst_w;
+        const std::int64_t denom = static_cast<std::int64_t>(dst_w) * 2;
+        if (num <= 0) {
+            x0_lut[x] = 0u;
+            x1_lut[x] = 0u;
+            wx_lut[x] = 0u;
+        } else {
+            const std::uint32_t fx256 = static_cast<std::uint32_t>((num * 256) / denom);
+            const std::uint32_t x0 = std::min(src_w - 1u, fx256 >> 8);
+            x0_lut[x] = x0;
+            x1_lut[x] = std::min(src_w - 1u, x0 + 1u);
+            wx_lut[x] = (x0 == src_w - 1u) ? 0u : (fx256 & 0xFFu);
+        }
+    }
+    const std::int64_t y_denom = static_cast<std::int64_t>(dst_h) * 2;
     for (std::uint32_t y = 0u; y < dst_h; ++y) {
-        const double fy = (static_cast<double>(y) + 0.5) * static_cast<double>(src_h) / static_cast<double>(dst_h) - 0.5;
-        const std::uint32_t y0 = fy <= 0.0 ? 0u : std::min(src_h - 1u, static_cast<std::uint32_t>(fy));
-        const std::uint32_t y1 = std::min(src_h - 1u, y0 + 1u);
-        const std::uint32_t wy = fy <= 0.0 ? 0u : static_cast<std::uint32_t>((fy - static_cast<double>(y0)) * 256.0);
+        const std::int64_t y_num = (static_cast<std::int64_t>(y) * 2 + 1) * src_h - dst_h;
+        std::uint32_t y0 = 0u, y1 = 0u, wy = 0u;
+        if (y_num > 0) {
+            const std::uint32_t fy256 = static_cast<std::uint32_t>((y_num * 256) / y_denom);
+            y0 = std::min(src_h - 1u, fy256 >> 8);
+            y1 = std::min(src_h - 1u, y0 + 1u);
+            wy = (y0 == src_h - 1u) ? 0u : (fy256 & 0xFFu);
+        }
         const std::uint32_t iwy = 256u - wy;
         const std::uint8_t* row0 = src + static_cast<std::size_t>(y0) * src_stride;
         const std::uint8_t* row1 = src + static_cast<std::size_t>(y1) * src_stride;
         std::uint8_t* out = dst + static_cast<std::size_t>(y) * dst_w * 4u;
         for (std::uint32_t x = 0u; x < dst_w; ++x) {
-            const double fx = (static_cast<double>(x) + 0.5) * static_cast<double>(src_w) / static_cast<double>(dst_w) - 0.5;
-            const std::uint32_t x0 = fx <= 0.0 ? 0u : std::min(src_w - 1u, static_cast<std::uint32_t>(fx));
-            const std::uint32_t x1 = std::min(src_w - 1u, x0 + 1u);
-            const std::uint32_t wx = fx <= 0.0 ? 0u : static_cast<std::uint32_t>((fx - static_cast<double>(x0)) * 256.0);
+            const std::uint32_t wx = wx_lut[x];
             const std::uint32_t iwx = 256u - wx;
-            const std::uint8_t* p00 = row0 + static_cast<std::size_t>(x0) * 4u;
-            const std::uint8_t* p10 = row0 + static_cast<std::size_t>(x1) * 4u;
-            const std::uint8_t* p01 = row1 + static_cast<std::size_t>(x0) * 4u;
-            const std::uint8_t* p11 = row1 + static_cast<std::size_t>(x1) * 4u;
+            const std::uint8_t* p00 = row0 + static_cast<std::size_t>(x0_lut[x]) * 4u;
+            const std::uint8_t* p10 = row0 + static_cast<std::size_t>(x1_lut[x]) * 4u;
+            const std::uint8_t* p01 = row1 + static_cast<std::size_t>(x0_lut[x]) * 4u;
+            const std::uint8_t* p11 = row1 + static_cast<std::size_t>(x1_lut[x]) * 4u;
             for (int c = 0; c < 4; ++c) {
                 const std::uint32_t top = p00[c] * iwx + p10[c] * wx;
                 const std::uint32_t bot = p01[c] * iwx + p11[c] * wx;
@@ -116,6 +134,70 @@ void scale_bgra_bilinear(
             }
         }
     }
+}
+
+void composite_cursor_bgra(VideoFrameRaw& vf, std::uint32_t src_w, std::uint32_t src_h) noexcept {
+    CURSORINFO ci{};
+    ci.cbSize = sizeof(ci);
+    if (!::GetCursorInfo(&ci) || (ci.flags & CURSOR_SHOWING) == 0u || !ci.hCursor) return;
+    if (src_w == 0u || src_h == 0u || vf.width == 0u || vf.height == 0u) return;
+    ICONINFO ii{};
+    int cx = ci.ptScreenPos.x;
+    int cy = ci.ptScreenPos.y;
+    if (::GetIconInfo(ci.hCursor, &ii)) {
+        cx -= static_cast<int>(ii.xHotspot);
+        cy -= static_cast<int>(ii.yHotspot);
+        if (ii.hbmMask) (void)::DeleteObject(ii.hbmMask);
+        if (ii.hbmColor) (void)::DeleteObject(ii.hbmColor);
+    }
+    const int dst_x = static_cast<int>((static_cast<std::int64_t>(cx) * vf.width) / src_w);
+    const int dst_y = static_cast<int>((static_cast<std::int64_t>(cy) * vf.height) / src_h);
+    constexpr int kSize = 32;
+    HDC sdc = ::GetDC(nullptr);
+    if (!sdc) return;
+    HDC mdc = ::CreateCompatibleDC(sdc);
+    if (!mdc) {
+        (void)::ReleaseDC(nullptr, sdc);
+        return;
+    }
+    BITMAPINFO bmi{};
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = kSize;
+    bmi.bmiHeader.biHeight = -kSize;
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+    void* bits = nullptr;
+    HBITMAP dib = ::CreateDIBSection(sdc, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0u);
+    if (dib && bits) {
+        HGDIOBJ old = ::SelectObject(mdc, dib);
+        auto* cbuf = static_cast<std::uint8_t*>(bits);
+        for (int y = 0; y < kSize; ++y) {
+            const int py = dst_y + y;
+            if (py < 0 || py >= static_cast<int>(vf.height)) continue;
+            for (int x = 0; x < kSize; ++x) {
+                const int px = dst_x + x;
+                if (px < 0 || px >= static_cast<int>(vf.width)) continue;
+                std::memcpy(cbuf + (y * kSize + x) * 4,
+                    vf.bgra.data() + (static_cast<std::size_t>(py) * vf.width + px) * 4u, 4u);
+            }
+        }
+        (void)::DrawIconEx(mdc, 0, 0, ci.hCursor, 0, 0, 0, nullptr, DI_NORMAL);
+        for (int y = 0; y < kSize; ++y) {
+            const int py = dst_y + y;
+            if (py < 0 || py >= static_cast<int>(vf.height)) continue;
+            for (int x = 0; x < kSize; ++x) {
+                const int px = dst_x + x;
+                if (px < 0 || px >= static_cast<int>(vf.width)) continue;
+                std::memcpy(vf.bgra.data() + (static_cast<std::size_t>(py) * vf.width + px) * 4u,
+                    cbuf + (y * kSize + x) * 4, 4u);
+            }
+        }
+        (void)::SelectObject(mdc, old);
+        (void)::DeleteObject(dib);
+    }
+    (void)::DeleteDC(mdc);
+    (void)::ReleaseDC(nullptr, sdc);
 }
 
 void draw_cursor_on_dc(HDC dc, int origin_x, int origin_y) noexcept {
@@ -273,6 +355,7 @@ public:
             };
 
             (void)rebuild();
+            VideoFrameRaw last_dxgi_frame{};
             while (running_.load()) {
                 if (!dup && !rebuild()) {
                     const auto start_t = std::chrono::steady_clock::now();
@@ -292,6 +375,10 @@ public:
                     continue;
                 }
                 if (hr == DXGI_ERROR_WAIT_TIMEOUT) {
+                    if (!last_dxgi_frame.bgra.empty()) {
+                        last_dxgi_frame.pts_us = steady_now_us();
+                        cb(last_dxgi_frame);
+                    }
                     continue;
                 }
                 if (SUCCEEDED(hr) && res != nullptr) {
@@ -338,6 +425,8 @@ public:
                                             dst_w,
                                             dst_h);
                                         ctx->Unmap(staging, 0u);
+                                        composite_cursor_bgra(vf, td.Width, td.Height);
+                                        last_dxgi_frame = vf;
                                         cb(vf);
                                     } else {
                                         ctx->Unmap(staging, 0u);
@@ -370,168 +459,10 @@ private:
     std::atomic<bool> running_{false};
     std::atomic<std::uint64_t> access_lost_rebuilds_{0};
     std::thread worker_;
-};
-
-bool is_ieee_float_format(const WAVEFORMATEX* wf) noexcept {
-    if (wf == nullptr) return false;
-    if (wf->wFormatTag == WAVE_FORMAT_IEEE_FLOAT) return true;
-    if (wf->wFormatTag == WAVE_FORMAT_EXTENSIBLE && wf->cbSize >= 22u) {
-        static constexpr std::uint8_t kFloatGuid[16] = {
-            0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00,
-            0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71
-        };
-        const auto* ext = reinterpret_cast<const WAVEFORMATEXTENSIBLE*>(wf);
-        return std::memcmp(&ext->SubFormat, kFloatGuid, sizeof(kFloatGuid)) == 0;
-    }
-    return false;
-}
-
-class WinAudioCapturer final : public IAudioCapturer {
-public:
-    ~WinAudioCapturer() override { stop(); }
-
-    lh_error_t start(std::function<void(const AudioChunkPcm&)> on_audio) override {
-        stop();
-        running_.store(true);
-        worker_ = std::thread([this, cb = std::move(on_audio)]() {
-            const HRESULT com_hr = ::CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-            IMMDeviceEnumerator* enumerator = nullptr;
-            IMMDevice* device = nullptr;
-            IAudioClient* audio_client = nullptr;
-            IAudioCaptureClient* capture_client = nullptr;
-            WAVEFORMATEX* mix_fmt = nullptr;
-            bool wasapi_active = false;
-
-            if (SUCCEEDED(::CoCreateInstance(
-                    __uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
-                    __uuidof(IMMDeviceEnumerator), reinterpret_cast<void**>(&enumerator))) && enumerator != nullptr) {
-                if (SUCCEEDED(enumerator->GetDefaultAudioEndpoint(eRender, eConsole, &device)) && device != nullptr) {
-                    if (SUCCEEDED(device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr,
-                            reinterpret_cast<void**>(&audio_client))) && audio_client != nullptr) {
-                        if (SUCCEEDED(audio_client->GetMixFormat(&mix_fmt)) && mix_fmt != nullptr) {
-                            const REFERENCE_TIME hns_buf = 200000;
-                            if (SUCCEEDED(audio_client->Initialize(
-                                    AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK,
-                                    hns_buf, 0, mix_fmt, nullptr))) {
-                                if (SUCCEEDED(audio_client->GetService(__uuidof(IAudioCaptureClient),
-                                        reinterpret_cast<void**>(&capture_client))) && capture_client != nullptr) {
-                                    wasapi_active = SUCCEEDED(audio_client->Start());
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            if (wasapi_active && mix_fmt != nullptr && capture_client != nullptr) {
-                const bool is_float = is_ieee_float_format(mix_fmt);
-                const std::uint32_t sample_rate = mix_fmt->nSamplesPerSec;
-                const std::uint16_t channels = mix_fmt->nChannels;
-                while (running_.load()) {
-                    UINT32 packet_frames = 0;
-                    if (FAILED(capture_client->GetNextPacketSize(&packet_frames))) break;
-                    if (packet_frames == 0u) {
-                        std::this_thread::sleep_for(std::chrono::milliseconds(5));
-                        continue;
-                    }
-                    while (packet_frames > 0u && running_.load()) {
-                        BYTE* data = nullptr;
-                        UINT32 num_frames = 0;
-                        DWORD flags = 0;
-                        if (FAILED(capture_client->GetBuffer(&data, &num_frames, &flags, nullptr, nullptr))) break;
-                        if (cb && num_frames > 0u && channels > 0u) {
-                            AudioChunkPcm chunk{};
-                            chunk.sample_rate = static_cast<int>(sample_rate);
-                            chunk.channels = static_cast<int>(channels);
-                            chunk.pts_us = steady_now_us();
-                            const std::size_t sample_count = static_cast<std::size_t>(num_frames) * channels;
-                            chunk.samples.resize(sample_count, 0);
-                            if ((flags & AUDCLNT_BUFFERFLAGS_SILENT) == 0 && data != nullptr) {
-                                if (is_float && mix_fmt->wBitsPerSample == 32u) {
-                                    const auto* f = reinterpret_cast<const float*>(data);
-                                    for (std::size_t i = 0; i < sample_count; ++i) {
-                                        const float clamped = std::clamp(f[i], -1.0f, 1.0f);
-                                        chunk.samples[i] = static_cast<std::int16_t>(clamped * 32767.0f);
-                                    }
-                                } else if (!is_float && mix_fmt->wBitsPerSample == 16u) {
-                                    std::memcpy(chunk.samples.data(), data, sample_count * sizeof(std::int16_t));
-                                }
-                            }
-                            cb(chunk);
-                        }
-                        (void)capture_client->ReleaseBuffer(num_frames);
-                        if (FAILED(capture_client->GetNextPacketSize(&packet_frames))) break;
-                    }
-                }
-                (void)audio_client->Stop();
-            } else {
-                while (running_.load()) {
-                    AudioChunkPcm silent{};
-                    silent.sample_rate = 48000;
-                    silent.channels = 2;
-                    silent.pts_us = steady_now_us();
-                    silent.samples.assign(960u * 2u, 0);
-                    if (cb) cb(silent);
-                    std::this_thread::sleep_for(std::chrono::milliseconds(20));
-                }
-            }
-
-            if (mix_fmt) ::CoTaskMemFree(mix_fmt);
-            if (capture_client) capture_client->Release();
-            if (audio_client) audio_client->Release();
-            if (device) device->Release();
-            if (enumerator) enumerator->Release();
-            if (SUCCEEDED(com_hr)) ::CoUninitialize();
-        });
-        return LH_OK;
-    }
-
-    void stop() noexcept override {
-        running_.store(false);
-        if (worker_.joinable()) worker_.join();
-    }
-
-private:
-    std::atomic<bool> running_{false};
-    std::thread worker_;
-};
-
-}
-
-struct DxgiRecoveryState {
-    bool needs_rebuild = false;
-    std::uint64_t rebuild_count = 0;
-
-    bool handle_acquire_hresult(long hr) noexcept {
-        if (hr == static_cast<long>(DXGI_ERROR_ACCESS_LOST) ||
-            hr == static_cast<long>(DXGI_ERROR_INVALID_CALL)) {
-            needs_rebuild = true;
-            ++rebuild_count;
-            return true;
-        }
-        return false;
-    }
-
-    void mark_rebuilt() noexcept {
-        needs_rebuild = false;
-    }
-};
-
-bool win_test_dxgi_access_lost_transition(std::uint64_t& out_rebuilds) noexcept {
-    DxgiRecoveryState st{};
-    const bool triggered = st.handle_acquire_hresult(static_cast<long>(DXGI_ERROR_ACCESS_LOST));
-    if (!triggered || !st.needs_rebuild) return false;
-    st.mark_rebuilt();
-    out_rebuilds = st.rebuild_count;
-    return !st.needs_rebuild && out_rebuilds == 1u;
 }
 
 std::unique_ptr<IScreenCapturer> create_platform_screen_capturer() {
     return std::make_unique<WinScreenCapturer>();
-}
-
-std::unique_ptr<IAudioCapturer> create_platform_audio_capturer() {
-    return std::make_unique<WinAudioCapturer>();
 }
 
 lh_error_t open_host_permission_settings(std::string_view target) {

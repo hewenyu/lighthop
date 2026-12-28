@@ -44,8 +44,11 @@ std::vector<NSData*> parse_pem_certs(const std::string& pem) {
 
 }
 
-@interface LHTrustDelegate : NSObject <NSURLSessionDelegate>
+@interface LHTrustDelegate : NSObject <NSURLSessionDelegate, NSURLSessionWebSocketDelegate, NSURLSessionTaskDelegate>
 @property (nonatomic, copy) NSString* customPem;
+@property (nonatomic, copy) void (^onWsOpen)(void);
+@property (nonatomic, copy) void (^onWsClose)(NSURLSessionWebSocketCloseCode code);
+@property (nonatomic, copy) void (^onWsError)(NSError* error);
 @end
 
 @implementation LHTrustDelegate
@@ -92,11 +95,48 @@ didReceiveChallenge:(NSURLAuthenticationChallenge*)challenge
     }
 }
 
+- (void)URLSession:(NSURLSession*)session
+     webSocketTask:(NSURLSessionWebSocketTask*)webSocketTask
+didOpenWithProtocol:(NSString*)protocol {
+    (void)session;
+    (void)webSocketTask;
+    (void)protocol;
+    if (self.onWsOpen) self.onWsOpen();
+}
+
+- (void)URLSession:(NSURLSession*)session
+     webSocketTask:(NSURLSessionWebSocketTask*)webSocketTask
+  didCloseWithCode:(NSURLSessionWebSocketCloseCode)closeCode
+            reason:(NSData*)reason {
+    (void)session;
+    (void)webSocketTask;
+    (void)reason;
+    if (self.onWsClose) self.onWsClose(closeCode);
+}
+
+- (void)URLSession:(NSURLSession*)session
+              task:(NSURLSessionTask*)task
+didCompleteWithError:(NSError*)error {
+    (void)session;
+    (void)task;
+    if (error != nil && self.onWsError) self.onWsError(error);
+}
+
 @end
 
 namespace lighthop::net {
 
 namespace {
+
+constexpr std::size_t kMaxWsInbox = 256u;
+
+bool has_ctl(std::string_view sv) noexcept {
+    for (char ch : sv) {
+        const auto c = static_cast<unsigned char>(ch);
+        if (c < 0x20u || c == 0x7Fu) return true;
+    }
+    return false;
+}
 
 class AppleHttpClient final : public IHttpClient {
 public:
@@ -113,17 +153,23 @@ public:
             ParsedUrl parsed{};
             if (!parse_url(url, parsed)) return LH_ERR_INVALID_ARG;
             if (!parsed.is_tls && !tls.allow_insecure_http) return LH_ERR_AUTH_FAILED;
+            if (has_ctl(method)) return LH_ERR_INVALID_ARG;
 
             NSString* urlStr = [[NSString alloc] initWithBytes:url.data() length:url.size() encoding:NSUTF8StringEncoding];
+            if (urlStr == nil) return LH_ERR_INVALID_ARG;
             NSURL* nsurl = [NSURL URLWithString:urlStr];
             if (nsurl == nil) return LH_ERR_INVALID_ARG;
 
+            NSString* methodStr = [[NSString alloc] initWithBytes:method.data() length:method.size() encoding:NSUTF8StringEncoding];
+            if (methodStr == nil) return LH_ERR_INVALID_ARG;
             NSMutableURLRequest* req = [NSMutableURLRequest requestWithURL:nsurl];
-            req.HTTPMethod = [[NSString alloc] initWithBytes:method.data() length:method.size() encoding:NSUTF8StringEncoding];
+            req.HTTPMethod = methodStr;
             req.timeoutInterval = static_cast<NSTimeInterval>(tls.timeout_ms > 0 ? tls.timeout_ms : 5000) / 1000.0;
             for (const auto& [k, v] : headers) {
+                if (k.empty() || has_ctl(k) || has_ctl(v)) return LH_ERR_INVALID_ARG;
                 NSString* nk = [[NSString alloc] initWithBytes:k.data() length:k.size() encoding:NSUTF8StringEncoding];
                 NSString* nv = [[NSString alloc] initWithBytes:v.data() length:v.size() encoding:NSUTF8StringEncoding];
+                if (nk == nil || nv == nil) return LH_ERR_INVALID_ARG;
                 [req setValue:nv forHTTPHeaderField:nk];
             }
             if (!body.empty()) {
@@ -199,15 +245,28 @@ public:
             if (!parsed.is_tls && !tls.allow_insecure_http) return LH_ERR_AUTH_FAILED;
 
             NSString* urlStr = [[NSString alloc] initWithBytes:url.data() length:url.size() encoding:NSUTF8StringEncoding];
+            if (urlStr == nil) return LH_ERR_INVALID_ARG;
             NSURL* nsurl = [NSURL URLWithString:urlStr];
             if (nsurl == nil) return LH_ERR_INVALID_ARG;
 
             NSMutableURLRequest* req = [NSMutableURLRequest requestWithURL:nsurl];
             for (const auto& [k, v] : headers) {
+                if (k.empty() || has_ctl(k) || has_ctl(v)) return LH_ERR_INVALID_ARG;
                 NSString* nk = [[NSString alloc] initWithBytes:k.data() length:k.size() encoding:NSUTF8StringEncoding];
                 NSString* nv = [[NSString alloc] initWithBytes:v.data() length:v.size() encoding:NSUTF8StringEncoding];
+                if (nk == nil || nv == nil) return LH_ERR_INVALID_ARG;
                 [req setValue:nv forHTTPHeaderField:nk];
             }
+
+            struct OpenState {
+                std::mutex mu;
+                std::condition_variable cv;
+                bool done = false;
+                lh_error_t rc = LH_OK;
+            };
+            auto open_st = std::make_shared<OpenState>();
+            auto conn = std::make_shared<Connection>();
+            std::weak_ptr<Connection> weak_conn = conn;
 
             LHTrustDelegate* delegate = [[LHTrustDelegate alloc] init];
             if (!tls.ca_cert_pem.empty()) {
@@ -215,19 +274,66 @@ public:
                                                               length:tls.ca_cert_pem.size()
                                                             encoding:NSUTF8StringEncoding];
             }
+            delegate.onWsOpen = ^{
+                std::lock_guard<std::mutex> lock(open_st->mu);
+                if (!open_st->done) {
+                    open_st->rc = LH_OK;
+                    open_st->done = true;
+                    open_st->cv.notify_all();
+                }
+            };
+            delegate.onWsClose = ^(NSURLSessionWebSocketCloseCode) {
+                if (auto cur = weak_conn.lock()) cur->mark_closed();
+                std::lock_guard<std::mutex> lock(open_st->mu);
+                if (!open_st->done) {
+                    open_st->rc = LH_ERR_IO;
+                    open_st->done = true;
+                    open_st->cv.notify_all();
+                }
+            };
+            delegate.onWsError = ^(NSError* err) {
+                if (auto cur = weak_conn.lock()) cur->mark_closed();
+                lh_error_t mapped = LH_ERR_IO;
+                if (err.code == NSURLErrorTimedOut) mapped = LH_ERR_TIMEOUT;
+                else if (err.code == NSURLErrorServerCertificateUntrusted ||
+                         err.code == NSURLErrorClientCertificateRejected ||
+                         err.code == NSURLErrorUserAuthenticationRequired ||
+                         err.code == NSURLErrorSecureConnectionFailed) mapped = LH_ERR_AUTH_FAILED;
+                std::lock_guard<std::mutex> lock(open_st->mu);
+                if (!open_st->done) {
+                    open_st->rc = mapped;
+                    open_st->done = true;
+                    open_st->cv.notify_all();
+                }
+            };
+
             NSURLSessionConfiguration* cfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
-            auto conn = std::make_shared<Connection>();
             conn->session = [NSURLSession sessionWithConfiguration:cfg delegate:delegate delegateQueue:nil];
             conn->task = [conn->session webSocketTaskWithRequest:req];
             if (!conn->task) {
                 [conn->session invalidateAndCancel];
                 return LH_ERR_IO;
             }
+            [conn->task resume];
+
+            const int wait_ms = tls.timeout_ms > 0 ? tls.timeout_ms : 5000;
+            {
+                std::unique_lock<std::mutex> lock(open_st->mu);
+                if (!open_st->cv.wait_for(lock, std::chrono::milliseconds(wait_ms), [&open_st]() { return open_st->done; })) {
+                    [conn->task cancelWithCloseCode:NSURLSessionWebSocketCloseCodeGoingAway reason:nil];
+                    [conn->session invalidateAndCancel];
+                    return LH_ERR_TIMEOUT;
+                }
+                if (open_st->rc != LH_OK) {
+                    [conn->task cancel];
+                    [conn->session invalidateAndCancel];
+                    return open_st->rc;
+                }
+            }
             {
                 std::lock_guard<std::mutex> lock(mu_);
                 connection_ = conn;
             }
-            [conn->task resume];
             schedule_recv(conn);
             return LH_OK;
         }
@@ -236,6 +342,7 @@ public:
     lh_error_t send_text(std::string_view text) override {
         @autoreleasepool {
             NSString* s = [[NSString alloc] initWithBytes:text.data() length:text.size() encoding:NSUTF8StringEncoding];
+            if (s == nil) return LH_ERR_INVALID_ARG;
             NSURLSessionWebSocketMessage* msg = [[NSURLSessionWebSocketMessage alloc] initWithString:s];
             return send_message(msg);
         }
@@ -361,12 +468,23 @@ private:
                     wm.data.assign(p, p + static_cast<std::size_t>(message.data.length));
                 }
             }
+            bool overflow = false;
             {
                 std::lock_guard<std::mutex> lock(current->mu);
                 if (!current->open) return;
-                current->inbox.push(std::move(wm));
+                if (current->inbox.size() >= kMaxWsInbox) {
+                    current->open = false;
+                    overflow = true;
+                } else {
+                    current->inbox.push(std::move(wm));
+                }
             }
             current->cv.notify_all();
+            if (overflow) {
+                [current->task cancelWithCloseCode:NSURLSessionWebSocketCloseCodePolicyViolation reason:nil];
+                [current->session invalidateAndCancel];
+                return;
+            }
             schedule_recv(current);
         }];
     }

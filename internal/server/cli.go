@@ -270,7 +270,21 @@ func runUserList(ctx context.Context, args []string, stdout, stderr io.Writer) i
 		return 2
 	}
 
-	_, st, err := openMigratedStore(ctx, *configPath)
+	cfg, err := loadConfig(*configPath)
+	if err != nil {
+		fmt.Fprintf(stderr, "lighthop-server user list: %v\n", err)
+		return 1
+	}
+	if err := cfg.Validate(); err != nil {
+		fmt.Fprintf(stderr, "lighthop-server user list: invalid configuration: %v\n", err)
+		return 1
+	}
+	if cfg.Database.Driver == store.DriverSQLite {
+		if _, err := os.Stat(cfg.Database.Path); errors.Is(err, os.ErrNotExist) {
+			return 0
+		}
+	}
+	st, err := store.Open(ctx, cfg.Database)
 	if err != nil {
 		fmt.Fprintf(stderr, "lighthop-server user list: %v\n", err)
 		return 1
@@ -326,7 +340,7 @@ func runUserPasswd(ctx context.Context, args []string, stdin io.Reader, stdout, 
 		return code
 	}
 
-	cfg, st, err := openMigratedStore(ctx, *configPath)
+	_, st, err := openMigratedStore(ctx, *configPath)
 	if err != nil {
 		fmt.Fprintf(stderr, "lighthop-server user passwd: %v\n", err)
 		return 1
@@ -347,9 +361,6 @@ func runUserPasswd(ctx context.Context, args []string, stdin io.Reader, stdout, 
 	if err != nil {
 		fmt.Fprintf(stderr, "lighthop-server user passwd: %v\n", err)
 		return 1
-	}
-	if err := notifyAdminRevocationBestEffort(ctx, cfg, user.ID); err != nil {
-		fmt.Fprintf(stderr, "lighthop-server user passwd: warning: admin notify failed: %v\n", err)
 	}
 	fmt.Fprintf(stdout, "updated password for %s\n", user.Username)
 	return 0
@@ -383,7 +394,7 @@ func runUserDisable(ctx context.Context, args []string, stdout, stderr io.Writer
 		return 2
 	}
 
-	cfg, st, err := openMigratedStore(ctx, *configPath)
+	_, st, err := openMigratedStore(ctx, *configPath)
 	if err != nil {
 		fmt.Fprintf(stderr, "lighthop-server user disable: %v\n", err)
 		return 1
@@ -394,9 +405,6 @@ func runUserDisable(ctx context.Context, args []string, stdout, stderr io.Writer
 	if err != nil {
 		fmt.Fprintf(stderr, "lighthop-server user disable: %v\n", err)
 		return 1
-	}
-	if err := notifyAdminRevocationBestEffort(ctx, cfg, user.ID); err != nil {
-		fmt.Fprintf(stderr, "lighthop-server user disable: warning: admin notify failed: %v\n", err)
 	}
 	fmt.Fprintf(stdout, "disabled user %s\n", user.Username)
 	return 0
@@ -443,5 +451,43 @@ func runUserEnable(ctx context.Context, args []string, stdout, stderr io.Writer)
 		return 1
 	}
 	fmt.Fprintf(stdout, "enabled user %s\n", user.Username)
+	return 0
+}
+
+func runTicketPubKey(_ context.Context, args []string, stdout, stderr io.Writer) int {
+	flags := flag.NewFlagSet("lighthop-server ticket-pubkey", flag.ContinueOnError)
+	flags.SetOutput(io.Discard)
+	configPath := flags.String("config", "", "path to a JSON configuration file")
+	usage := func() {
+		fmt.Fprintln(stderr, "usage: lighthop-server ticket-pubkey --config <path>")
+	}
+	if err := flags.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			usage()
+			return 0
+		}
+		fmt.Fprintf(stderr, "lighthop-server ticket-pubkey: %s\n", sanitizeFlagError(err))
+		usage()
+		return 2
+	}
+	if flags.NArg() > 0 || strings.TrimSpace(*configPath) == "" {
+		usage()
+		return 2
+	}
+	cfg, err := loadConfig(*configPath)
+	if err != nil {
+		fmt.Fprintf(stderr, "lighthop-server ticket-pubkey: %v\n", err)
+		return 1
+	}
+	if strings.TrimSpace(cfg.TicketSigningSeedHex) == "" {
+		fmt.Fprintln(stderr, "lighthop-server ticket-pubkey: ticket_signing_seed_hex is not configured")
+		return 1
+	}
+	_, pubHex, err := resolveTicketKey(cfg.TicketSigningSeedHex)
+	if err != nil {
+		fmt.Fprintf(stderr, "lighthop-server ticket-pubkey: %v\n", err)
+		return 1
+	}
+	fmt.Fprintln(stdout, pubHex)
 	return 0
 }

@@ -56,6 +56,25 @@ int main() {
         CHECK(platform::hid_to_win_scancode(0x4C, del_ext).has_value() && del_ext);
         bool ext = false;
         CHECK(platform::hid_to_win_scancode(0xE4, ext).has_value() && ext);
+
+        auto check_round_trip = [](std::uint16_t hid) {
+            const auto mac = platform::hid_to_macos_keycode(hid);
+            if (!mac.has_value() || platform::macos_keycode_to_hid(*mac) != hid) return false;
+            bool is_ext = false;
+            const auto win = platform::hid_to_win_scancode(hid, is_ext);
+            if (!win.has_value() || platform::win_scancode_to_hid(*win, is_ext) != hid) return false;
+            return true;
+        };
+        for (std::uint16_t hid = 0x2D; hid <= 0x39; ++hid) {
+            if (hid == 0x32) continue;
+            CHECK(check_round_trip(hid));
+        }
+        for (std::uint16_t hid = 0x46; hid <= 0x4E; ++hid) {
+            CHECK(check_round_trip(hid));
+        }
+        for (std::uint16_t hid = 0x53; hid <= 0x63; ++hid) {
+            CHECK(check_round_trip(hid));
+        }
     }
 
     // 3. Concealed/sensitive clipboard UTI and format filtering.
@@ -68,21 +87,7 @@ int main() {
         CHECK(!platform::is_concealed_clipboard_type("public.utf8-plain-text"));
     }
 
-    // 4. Unattended token-authenticated framing.
-    {
-        std::array<std::uint8_t, 32> token{};
-        token.fill(0x42u);
-        std::vector<std::uint8_t> frame;
-        CHECK(platform::build_unattended_auth_frame(token, "PING", frame));
-        std::string cmd;
-        CHECK(platform::verify_unattended_auth_frame(frame, token, cmd) && cmd == "PING");
-
-        std::array<std::uint8_t, 32> wrong = token;
-        wrong[0] ^= 0x01u;
-        CHECK(!platform::verify_unattended_auth_frame(frame, wrong, cmd));
-    }
-
-    // 5. Role support check.
+    // 4. Role support check.
     {
         CHECK(platform::check_role_supported(LH_ROLE_CONTROLLER) == LH_OK);
         CHECK(platform::check_role_supported(99u) == LH_ERR_INVALID_ARG);

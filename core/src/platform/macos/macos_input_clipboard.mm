@@ -42,18 +42,31 @@ public:
 
         CGEventType type = kCGEventLeftMouseDown;
         CGMouseButton btn = kCGMouseButtonLeft;
+        std::uint8_t tracked = button_bit;
         if (button_bit == input::kMouseRight) {
             type = pressed ? kCGEventRightMouseDown : kCGEventRightMouseUp;
             btn = kCGMouseButtonRight;
         } else if (button_bit == input::kMouseMiddle) {
             type = pressed ? kCGEventOtherMouseDown : kCGEventOtherMouseUp;
             btn = kCGMouseButtonCenter;
+        } else if (button_bit == input::kMouseBack) {
+            type = pressed ? kCGEventOtherMouseDown : kCGEventOtherMouseUp;
+            btn = static_cast<CGMouseButton>(3);
+        } else if (button_bit == input::kMouseFwd) {
+            type = pressed ? kCGEventOtherMouseDown : kCGEventOtherMouseUp;
+            btn = static_cast<CGMouseButton>(4);
         } else {
+            tracked = input::kMouseLeft;
             type = pressed ? kCGEventLeftMouseDown : kCGEventLeftMouseUp;
             btn = kCGMouseButtonLeft;
         }
+        if (pressed) pressed_buttons_.fetch_or(tracked, std::memory_order_relaxed);
+        else pressed_buttons_.fetch_and(static_cast<std::uint8_t>(~tracked), std::memory_order_relaxed);
         CGEventRef ev = CGEventCreateMouseEvent(NULL, type, loc, btn);
         if (ev == NULL) return LH_ERR_IO;
+        if (button_bit == input::kMouseBack || button_bit == input::kMouseFwd) {
+            CGEventSetIntegerValueField(ev, kCGMouseEventButtonNumber, static_cast<int64_t>(btn));
+        }
         CGEventPost(kCGHIDEventTap, ev);
         CFRelease(ev);
         return LH_OK;
@@ -73,8 +86,30 @@ public:
             loc.x += static_cast<double>(dx);
             loc.y += static_cast<double>(dy);
         }
-        CGEventRef ev = CGEventCreateMouseEvent(NULL, kCGEventMouseMoved, loc, kCGMouseButtonLeft);
+        const std::uint8_t held = pressed_buttons_.load(std::memory_order_relaxed);
+        CGEventType type = kCGEventMouseMoved;
+        CGMouseButton btn = kCGMouseButtonLeft;
+        if ((held & input::kMouseLeft) != 0u) {
+            type = kCGEventLeftMouseDragged;
+            btn = kCGMouseButtonLeft;
+        } else if ((held & input::kMouseRight) != 0u) {
+            type = kCGEventRightMouseDragged;
+            btn = kCGMouseButtonRight;
+        } else if ((held & input::kMouseMiddle) != 0u) {
+            type = kCGEventOtherMouseDragged;
+            btn = kCGMouseButtonCenter;
+        } else if ((held & input::kMouseBack) != 0u) {
+            type = kCGEventOtherMouseDragged;
+            btn = static_cast<CGMouseButton>(3);
+        } else if ((held & input::kMouseFwd) != 0u) {
+            type = kCGEventOtherMouseDragged;
+            btn = static_cast<CGMouseButton>(4);
+        }
+        CGEventRef ev = CGEventCreateMouseEvent(NULL, type, loc, btn);
         if (ev == NULL) return LH_ERR_IO;
+        if (type == kCGEventOtherMouseDragged) {
+            CGEventSetIntegerValueField(ev, kCGMouseEventButtonNumber, static_cast<int64_t>(btn));
+        }
         if (!is_absolute) {
             CGEventSetIntegerValueField(ev, kCGMouseEventDeltaX, dx);
             CGEventSetIntegerValueField(ev, kCGMouseEventDeltaY, dy);
@@ -86,12 +121,15 @@ public:
 
     lh_error_t inject_scroll(std::int32_t wheel_x, std::int32_t wheel_y) override {
         if (!AXIsProcessTrusted()) return LH_ERR_PERMISSION_DENIED;
-        CGEventRef ev = CGEventCreateScrollWheelEvent2(NULL, kCGScrollEventUnitPixel, 2, wheel_y, wheel_x, 0);
+        CGEventRef ev = CGEventCreateScrollWheelEvent2(NULL, kCGScrollEventUnitLine, 2, wheel_y, wheel_x, 0);
         if (ev == NULL) return LH_ERR_IO;
         CGEventPost(kCGHIDEventTap, ev);
         CFRelease(ev);
         return LH_OK;
     }
+
+private:
+    std::atomic<std::uint8_t> pressed_buttons_{0};
 };
 #endif
 

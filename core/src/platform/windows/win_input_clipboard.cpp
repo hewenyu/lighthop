@@ -61,6 +61,12 @@ public:
             in.mi.dwFlags = pressed ? MOUSEEVENTF_RIGHTDOWN : MOUSEEVENTF_RIGHTUP;
         } else if (button_bit == input::kMouseMiddle) {
             in.mi.dwFlags = pressed ? MOUSEEVENTF_MIDDLEDOWN : MOUSEEVENTF_MIDDLEUP;
+        } else if (button_bit == input::kMouseBack) {
+            in.mi.dwFlags = pressed ? MOUSEEVENTF_XDOWN : MOUSEEVENTF_XUP;
+            in.mi.mouseData = XBUTTON1;
+        } else if (button_bit == input::kMouseFwd) {
+            in.mi.dwFlags = pressed ? MOUSEEVENTF_XDOWN : MOUSEEVENTF_XUP;
+            in.mi.mouseData = XBUTTON2;
         } else {
             in.mi.dwFlags = pressed ? MOUSEEVENTF_LEFTDOWN : MOUSEEVENTF_LEFTUP;
         }
@@ -87,14 +93,14 @@ public:
             INPUT in{};
             in.type = INPUT_MOUSE;
             in.mi.dwFlags = MOUSEEVENTF_WHEEL;
-            in.mi.mouseData = static_cast<DWORD>(wheel_y);
+            in.mi.mouseData = static_cast<DWORD>(static_cast<std::int64_t>(wheel_y) * WHEEL_DELTA);
             if (::SendInput(1, &in, sizeof(in)) != 1u) return LH_ERR_PERMISSION_DENIED;
         }
         if (wheel_x != 0) {
             INPUT in{};
             in.type = INPUT_MOUSE;
             in.mi.dwFlags = MOUSEEVENTF_HWHEEL;
-            in.mi.mouseData = static_cast<DWORD>(wheel_x);
+            in.mi.mouseData = static_cast<DWORD>(static_cast<std::int64_t>(wheel_x) * WHEEL_DELTA);
             if (::SendInput(1, &in, sizeof(in)) != 1u) return LH_ERR_PERMISSION_DENIED;
         }
         return LH_OK;

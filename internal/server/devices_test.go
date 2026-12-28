@@ -8,9 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -59,18 +57,6 @@ func startControlTestServer(t *testing.T, drv string) (*Server, string, ed25519.
 
 	cfg := DefaultConfig()
 	cfg.ListenAddr = "127.0.0.1:0"
-	var runDir string
-	if runtime.GOOS == "windows" {
-		runDir = filepath.Join(t.TempDir(), "run")
-	} else {
-		var err error
-		runDir, err = os.MkdirTemp("/tmp", "lh-dev-*")
-		if err != nil {
-			t.Fatalf("MkdirTemp: %v", err)
-		}
-		t.Cleanup(func() { _ = os.RemoveAll(runDir) })
-	}
-	cfg.Admin.RuntimeDir = runDir
 	cfg.Auth.AllowRegistration = true
 	cfg.TicketSigningSeedHex = hex.EncodeToString(seed[:])
 	cfg.Relays = []RelayDirectoryEntry{

@@ -18,6 +18,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 const (
@@ -130,6 +131,7 @@ func Upgrade(w http.ResponseWriter, r *http.Request, opts UpgradeOptions) (*Conn
 		_ = netConn.Close()
 		return nil, err
 	}
+	_ = netConn.SetReadDeadline(time.Time{})
 	_ = netConn.SetWriteDeadline(time.Time{})
 
 	maxBytes := opts.MaxMessageBytes
@@ -146,9 +148,15 @@ func Upgrade(w http.ResponseWriter, r *http.Request, opts UpgradeOptions) (*Conn
 }
 
 func Dial(ctx context.Context, rawURL string, headers http.Header, tlsCfg *tls.Config, maxMessageBytes int) (*Conn, *http.Response, error) {
+	if strings.ContainsAny(rawURL, "\r\n") {
+		return nil, nil, fmt.Errorf("%w: invalid control character in URL", ErrBadHandshake)
+	}
 	u, err := url.Parse(rawURL)
 	if err != nil {
 		return nil, nil, fmt.Errorf("%w: %v", ErrBadHandshake, err)
+	}
+	if strings.ContainsAny(u.Host, "\r\n") {
+		return nil, nil, fmt.Errorf("%w: invalid control character in host", ErrBadHandshake)
 	}
 	var isTLS bool
 	switch u.Scheme {
@@ -200,6 +208,10 @@ func Dial(ctx context.Context, rawURL string, headers http.Header, tlsCfg *tls.C
 	if path == "" {
 		path = "/"
 	}
+	if strings.ContainsAny(path, "\r\n") {
+		_ = netConn.Close()
+		return nil, nil, fmt.Errorf("%w: invalid control character in request path", ErrBadHandshake)
+	}
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "GET %s HTTP/1.1\r\n", path)
 	fmt.Fprintf(&sb, "Host: %s\r\n", u.Host)
@@ -208,12 +220,20 @@ func Dial(ctx context.Context, rawURL string, headers http.Header, tlsCfg *tls.C
 	sb.WriteString("Sec-WebSocket-Version: 13\r\n")
 	fmt.Fprintf(&sb, "Sec-WebSocket-Key: %s\r\n", secKey)
 	for k, vals := range headers {
+		if strings.ContainsAny(k, "\r\n") {
+			_ = netConn.Close()
+			return nil, nil, fmt.Errorf("%w: invalid header name", ErrBadHandshake)
+		}
 		if strings.EqualFold(k, "Host") || strings.EqualFold(k, "Upgrade") ||
 			strings.EqualFold(k, "Connection") || strings.EqualFold(k, "Sec-WebSocket-Version") ||
 			strings.EqualFold(k, "Sec-WebSocket-Key") {
 			continue
 		}
 		for _, v := range vals {
+			if strings.ContainsAny(v, "\r\n") {
+				_ = netConn.Close()
+				return nil, nil, fmt.Errorf("%w: invalid header value for %q", ErrBadHandshake, k)
+			}
 			fmt.Fprintf(&sb, "%s: %s\r\n", k, v)
 		}
 	}
@@ -297,22 +317,31 @@ func (c *Conn) CloseWithCode(code uint16, reason string) error {
 	payload := make([]byte, 2+len(reason))
 	binary.BigEndian.PutUint16(payload[:2], code)
 	copy(payload[2:], reason)
-	_ = c.SetWriteDeadline(time.Now().Add(2 * time.Second))
-	_ = c.writeFrame(OpcodeClose, payload)
+	_ = c.WriteMessageTimeout(OpcodeClose, payload, 2*time.Second)
 	return c.Close()
 }
 
 func (c *Conn) WriteMessage(opcode byte, payload []byte) error {
+	return c.WriteMessageTimeout(opcode, payload, 0)
+}
+
+func (c *Conn) WriteMessageTimeout(opcode byte, payload []byte, timeout time.Duration) error {
 	if opcode != OpcodeText && opcode != OpcodeBinary && opcode != OpcodePing && opcode != OpcodePong && opcode != OpcodeClose {
 		return ErrProtocol
 	}
-	return c.writeFrame(opcode, payload)
-}
-
-func (c *Conn) writeFrame(opcode byte, payload []byte) error {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
 
+	if timeout > 0 {
+		_ = c.conn.SetWriteDeadline(time.Now().Add(timeout))
+		defer func() {
+			_ = c.conn.SetWriteDeadline(time.Time{})
+		}()
+	}
+	return c.writeFrameLocked(opcode, payload)
+}
+
+func (c *Conn) writeFrameLocked(opcode byte, payload []byte) error {
 	select {
 	case <-c.closed:
 		return ErrClosed
@@ -364,6 +393,18 @@ func (c *Conn) writeFrame(opcode byte, payload []byte) error {
 	return err
 }
 
+func isValidCloseCode(code uint16) bool {
+	if code < 1000 || code > 4999 {
+		return false
+	}
+	switch code {
+	case 1004, 1005, 1006, 1015:
+		return false
+	default:
+		return true
+	}
+}
+
 func (c *Conn) readSingleFrame() (fin bool, opcode byte, payload []byte, err error) {
 	var hdr [2]byte
 	if _, err = io.ReadFull(c.br, hdr[:]); err != nil {
@@ -406,6 +447,9 @@ func (c *Conn) readSingleFrame() (fin bool, opcode byte, payload []byte, err err
 	if isControl && (!fin || length > 125) {
 		return false, 0, nil, fmt.Errorf("%w: invalid control frame", ErrProtocol)
 	}
+	if opcode == OpcodeClose && length == 1 {
+		return false, 0, nil, fmt.Errorf("%w: invalid 1-byte close frame", ErrProtocol)
+	}
 	if length > uint64(c.maxBytes) {
 		return false, 0, nil, ErrFrameTooLarge
 	}
@@ -417,15 +461,40 @@ func (c *Conn) readSingleFrame() (fin bool, opcode byte, payload []byte, err err
 		}
 	}
 
-	payload = make([]byte, int(length))
 	if length > 0 {
-		if _, err = io.ReadFull(c.br, payload); err != nil {
-			return false, 0, nil, err
+		const initialChunk = 4096
+		target := int(length)
+		initCap := target
+		if initCap > initialChunk {
+			initCap = initialChunk
+		}
+		payload = make([]byte, 0, initCap)
+		var scratch [initialChunk]byte
+		remaining := target
+		for remaining > 0 {
+			step := remaining
+			if step > len(scratch) {
+				step = len(scratch)
+			}
+			if _, err = io.ReadFull(c.br, scratch[:step]); err != nil {
+				return false, 0, nil, err
+			}
+			payload = append(payload, scratch[:step]...)
+			remaining -= step
 		}
 		if masked {
 			for i := range payload {
 				payload[i] ^= mask[i&3]
 			}
+		}
+	}
+	if opcode == OpcodeClose && len(payload) >= 2 {
+		code := binary.BigEndian.Uint16(payload[:2])
+		if !isValidCloseCode(code) {
+			return false, 0, nil, fmt.Errorf("%w: invalid close code %d", ErrProtocol, code)
+		}
+		if !utf8.Valid(payload[2:]) {
+			return false, 0, nil, fmt.Errorf("%w: invalid UTF-8 in close reason", ErrProtocol)
 		}
 	}
 	return fin, opcode, payload, nil
@@ -449,9 +518,7 @@ func (c *Conn) ReadMessage() (opcode byte, payload []byte, err error) {
 
 		switch op {
 		case OpcodePing:
-			_ = c.conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
-			_ = c.writeFrame(OpcodePong, data)
-			_ = c.conn.SetWriteDeadline(time.Time{})
+			_ = c.WriteMessageTimeout(OpcodePong, data, 5*time.Second)
 			continue
 		case OpcodePong:
 			c.pongMu.Lock()
@@ -462,9 +529,7 @@ func (c *Conn) ReadMessage() (opcode byte, payload []byte, err error) {
 			}
 			continue
 		case OpcodeClose:
-			_ = c.conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
-			_ = c.writeFrame(OpcodeClose, nil)
-			_ = c.conn.SetWriteDeadline(time.Time{})
+			_ = c.WriteMessageTimeout(OpcodeClose, nil, 5*time.Second)
 			_ = c.Close()
 			return 0, nil, io.EOF
 		case OpcodeText, OpcodeBinary:
@@ -472,6 +537,9 @@ func (c *Conn) ReadMessage() (opcode byte, payload []byte, err error) {
 				return 0, nil, fmt.Errorf("%w: nested data frame", ErrProtocol)
 			}
 			if fin {
+				if op == OpcodeText && !utf8.Valid(data) {
+					return 0, nil, fmt.Errorf("%w: invalid UTF-8 in text frame", ErrProtocol)
+				}
 				return op, data, nil
 			}
 			inFrag = true
@@ -486,6 +554,9 @@ func (c *Conn) ReadMessage() (opcode byte, payload []byte, err error) {
 			}
 			fragBuf = append(fragBuf, data...)
 			if fin {
+				if fragOpcode == OpcodeText && !utf8.Valid(fragBuf) {
+					return 0, nil, fmt.Errorf("%w: invalid UTF-8 in text frame", ErrProtocol)
+				}
 				return fragOpcode, fragBuf, nil
 			}
 		default:

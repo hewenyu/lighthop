@@ -126,20 +126,27 @@ void HostSessionAuthorizer::preauthorize(
     pending_[ctx.session_id] = std::move(entry);
 }
 
+bool HostSessionAuthorizer::peek(
+    const std::array<std::uint8_t, 16>& session_id,
+    PreAuthEntry& out,
+    std::chrono::steady_clock::time_point now
+) {
+    std::lock_guard<std::mutex> lock(mu_);
+    prune(now);
+    if (consumed_.count(session_id) != 0u) return false;
+    auto it = pending_.find(session_id);
+    if (it == pending_.end()) return false;
+    out = it->second;
+    return true;
+}
+
 bool HostSessionAuthorizer::consume(
     const std::array<std::uint8_t, 16>& session_id,
     PreAuthEntry& out,
     std::chrono::steady_clock::time_point now
 ) {
     std::lock_guard<std::mutex> lock(mu_);
-    for (auto it = pending_.begin(); it != pending_.end(); ) {
-        if (now >= it->second.expires_at) it = pending_.erase(it);
-        else ++it;
-    }
-    for (auto it = consumed_.begin(); it != consumed_.end(); ) {
-        if (now >= it->second) it = consumed_.erase(it);
-        else ++it;
-    }
+    prune(now);
     if (consumed_.count(session_id) != 0u) return false;
     auto it = pending_.find(session_id);
     if (it == pending_.end()) return false;
@@ -269,7 +276,7 @@ lh_error_t E2eeSession::accept_handshake_msg1_and_create_msg2(
     }
 
     PreAuthEntry preauth{};
-    if (!authorizer.consume(decoded.header.session_tag, preauth, now)) {
+    if (!authorizer.peek(decoded.header.session_tag, preauth, now)) {
         return LH_ERR_HANDSHAKE_FAILED;
     }
     if (preauth.ctx.user_id != ctx_.user_id ||
@@ -294,6 +301,9 @@ lh_error_t E2eeSession::accept_handshake_msg1_and_create_msg2(
     const auto prologue = build_prologue(ctx_);
     const auto d1 = hs1_digest(prologue, eph_c_pk, nonce_c);
     if (!crypto::ed25519_verify(ctrl_pk, d1, sig_c)) {
+        return LH_ERR_HANDSHAKE_FAILED;
+    }
+    if (!authorizer.consume(decoded.header.session_tag, preauth, now)) {
         return LH_ERR_HANDSHAKE_FAILED;
     }
 
@@ -367,14 +377,17 @@ lh_error_t E2eeSession::process_handshake_msg2(
     std::copy_n(p.begin() + 64, 16, nonce_h.begin());
     std::copy_n(p.begin() + 80, 64, sig_h.begin());
 
-    if (has_expected_peer_pk_ && sodium_memcmp(host_pk.data(), expected_peer_pk_.data(), 32) != 0) {
-        return LH_ERR_PEER_KEY_MISMATCH;
-    }
-
     const auto prologue = build_prologue(ctx_);
     const auto d2 = hs2_digest(prologue, eph_self_pk_, nonce_c_, eph_h_pk, nonce_h);
     if (!crypto::ed25519_verify(host_pk, d2, sig_h)) {
         return LH_ERR_HANDSHAKE_FAILED;
+    }
+
+    if (has_expected_peer_pk_ && sodium_memcmp(host_pk.data(), expected_peer_pk_.data(), 32) != 0) {
+        tofu_out.status = crypto::TofuStatus::Mismatch;
+        tofu_out.existing_pk = expected_peer_pk_;
+        tofu_out.received_pk = host_pk;
+        return LH_ERR_PEER_KEY_MISMATCH;
     }
 
     const lh_error_t tofu_rc = keystore.check_or_pin_peer(ctx_.server_origin, ctx_.host_device_id, host_pk, tofu_out);
@@ -632,14 +645,15 @@ lh_error_t E2eeSession::decrypt_frame(
             return LH_ERR_HANDSHAKE_FAILED;
         }
         ready_ = true;
-    } else if (role_ == Role::Host && !ready_ &&
-               inner_type != kInnerPathChallenge && inner_type != kInnerPathResponse &&
-               inner_type != kInnerPing && inner_type != kInnerPong) {
-        return LH_ERR_INVALID_STATE;
-    } else if (inner_type == kInnerRekeyAnnounce && inner_body.size() == 4u) {
-        const std::uint32_t announced = read_u32_be(inner_body.data());
-        if (announced > active_key_.key_id && (announced - active_key_.key_id) <= 8u) {
-            advance_to_key_id(announced, now);
+    } else {
+        if (role_ == Role::Host && !ready_) {
+            ready_ = true;
+        }
+        if (inner_type == kInnerRekeyAnnounce && inner_body.size() == 4u) {
+            const std::uint32_t announced = read_u32_be(inner_body.data());
+            if (announced > active_key_.key_id && (announced - active_key_.key_id) <= 8u) {
+                advance_to_key_id(announced, now);
+            }
         }
     }
 

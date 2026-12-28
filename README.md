@@ -27,8 +27,8 @@ Android 在直连、UDP 中继和 WebSocket 中继下都可以用触控板移动
 
 - **P2P 优先 + 盲中继兜底**：打洞直连优先；中继节点（`Relay`）与控制服务端（`Server`）独立部署，公共与私有中继仅盲转发端到端加密密文。
 - **私有化控制面**：自托管 `Server` 管理个人账号与在线设备列表，支持免设备码直连。
-- **跨平台角色**：Linux 支持 X11 桌面主控与被控，Windows / macOS 支持主控端与被控端（涵盖开机自启、锁屏远程唤醒与 Windows UAC 交互）；iOS / Android 支持主控端（触控板指针模式与触屏直点模式切换）。
-- **办公与娱乐兼顾**：同时面向清晰文字显示、高帧率低延迟画面、系统音频同步与纯文本剪贴板同步。
+- **跨平台角色**：Linux（X11）、Windows 与 macOS 支持交互式桌面主控端与被控端；iOS / Android 仅支持主控端（触控板指针模式与触屏直点模式切换）。
+- **办公与娱乐兼顾**：面向清晰文字显示、高帧率低延迟画面与纯文本剪贴板同步，并在 `core/` 内保留 `libopus` 48kHz 低延迟音频编解码基础以供后续音频管线接入。
 
 ## 仓库模块
 
@@ -62,7 +62,7 @@ docker run -d --name lighthop-relay --restart unless-stopped \
   hewenyulucky/lighthop:latest relay serve --config /etc/lighthop/relay.json
 ```
 
-环境依赖、构建与测试命令见 [docs/development.md](docs/development.md)；组件边界见 [docs/architecture.md](docs/architecture.md)；完整 Docker / 二进制部署、升级、备份与回滚指南见 [deploy-server.md](docs/cookbook/deploy-server.md)、[deploy-relay.md](docs/cookbook/deploy-relay.md) 与 [desktop-unattended.md](docs/cookbook/desktop-unattended.md)。
+环境依赖、构建与测试命令见 [docs/development.md](docs/development.md)；组件边界见 [docs/architecture.md](docs/architecture.md)；完整 Docker / 二进制部署、升级、备份与回滚指南见 [deploy-server.md](docs/cookbook/deploy-server.md) 与 [deploy-relay.md](docs/cookbook/deploy-relay.md)。
 
 ## 许可证 (License)
 

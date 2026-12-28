@@ -128,21 +128,18 @@ export function mapDirectTouchPoint(
 
 export interface MobileInputSnapshot {
   mode: TouchMode;
-  transform: ViewportTransform;
   stickyModifiers: readonly StickyModifier[];
   resetCount: number;
 }
 
 export class MobileTouchController {
   private mode: TouchMode = "trackpad";
-  private transform: ViewportTransform = { scale: 1, panX: 0, panY: 0 };
   private sticky = new Set<StickyModifier>();
   private resetCount = 0;
 
   snapshot(): MobileInputSnapshot {
     return {
       mode: this.mode,
-      transform: { ...this.transform },
       stickyModifiers: [...this.sticky],
       resetCount: this.resetCount,
     };
@@ -169,24 +166,6 @@ export class MobileTouchController {
     const active = [...this.sticky];
     this.sticky.clear();
     return active;
-  }
-
-  applyPinchPan(scaleFactor: number, panDx: number, panDy: number, view: ViewportSize): MobileInputSnapshot {
-    if (scaleFactor <= 0) return this.snapshot();
-    this.transform = clampTransform(
-      {
-        scale: this.transform.scale * scaleFactor,
-        panX: this.transform.panX + panDx,
-        panY: this.transform.panY + panDy,
-      },
-      view,
-    );
-    return this.snapshot();
-  }
-
-  resetZoom(): MobileInputSnapshot {
-    this.transform = { scale: 1, panX: 0, panY: 0 };
-    return this.snapshot();
   }
 
   resetInput(): MobileInputSnapshot {
