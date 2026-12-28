@@ -141,8 +141,8 @@ public:
 private:
     lh_error_t ensure_master_key_locked(std::array<std::uint8_t, 32>& key_out);
     std::string blob_path(std::string_view kind, std::string_view name) const;
-    lh_error_t write_sealed_locked(const std::string& path, std::span<const std::uint8_t> plaintext);
-    lh_error_t read_sealed_locked(const std::string& path, std::vector<std::uint8_t>& out, bool& found);
+    lh_error_t write_sealed_locked(std::string_view kind, std::string_view name, std::span<const std::uint8_t> plaintext);
+    lh_error_t read_sealed_locked(std::string_view kind, std::string_view name, std::vector<std::uint8_t>& out, bool& found);
 
     std::string dir_;
     bool use_os_keychain_ = false;

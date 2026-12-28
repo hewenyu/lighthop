@@ -88,6 +88,7 @@ private:
     std::uint64_t last_heartbeat_us_ = 0;
     std::uint32_t desktop_generation_ = 1;
     std::set<std::uint16_t> held_keys_;
+    std::uint8_t explicit_modifiers_ = 0;
     std::uint8_t held_mouse_buttons_ = 0;
 };
 

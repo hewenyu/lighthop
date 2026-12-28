@@ -62,6 +62,11 @@ std::vector<std::uint8_t> encode_motion(const MotionEvent& ev) {
     return out;
 }
 
+std::uint64_t entry_rto_ms(std::uint32_t base_rto_ms, std::uint32_t retries) noexcept {
+    const std::uint32_t shift = std::min<std::uint32_t>(retries, 6u);
+    return std::min<std::uint64_t>(2000u, static_cast<std::uint64_t>(base_rto_ms) << shift);
+}
+
 }
 
 PriorityMux::PriorityMux(std::uint32_t rto_ms) : rto_ms_(rto_ms == 0 ? 1 : rto_ms) {}
@@ -78,24 +83,14 @@ void PriorityMux::update_rtt(std::uint64_t rtt_us) noexcept {
 }
 
 bool PriorityMux::send_reliable(Lane lane, std::span<const std::uint8_t> payload, std::uint64_t) {
-    auto& q = tx_[lane_idx(lane)].pending;
-    const std::size_t needed = payload.empty()
-        ? 1u
-        : ((payload.size() + kMaxReliableChunkBytes - 1u) / kMaxReliableChunkBytes);
-    if (q.size() + needed > kMaxPendingPerLane) {
+    if (payload.size() > kMaxReliableChunkBytes) {
         return false;
     }
-    if (payload.empty()) {
-        q.emplace_back();
-        return true;
+    auto& q = tx_[lane_idx(lane)].pending;
+    if (q.size() >= kMaxPendingPerLane) {
+        return false;
     }
-    std::size_t offset = 0;
-    while (offset < payload.size()) {
-        const std::size_t chunk = std::min(kMaxReliableChunkBytes, payload.size() - offset);
-        q.emplace_back(payload.begin() + static_cast<std::ptrdiff_t>(offset),
-            payload.begin() + static_cast<std::ptrdiff_t>(offset + chunk));
-        offset += chunk;
-    }
+    q.emplace_back(payload.begin(), payload.end());
     return true;
 }
 
@@ -199,8 +194,7 @@ std::optional<OutgoingPacket> PriorityMux::poll_tx(std::uint64_t now_ms) {
             return OutgoingPacket{encode_ack(lane), static_cast<std::uint8_t>(lane), 0, false};
         }
         for (auto& [seq, entry] : ltx.inflight) {
-            const std::uint32_t shift = std::min<std::uint32_t>(entry.retries, 6u);
-            const std::uint64_t entry_rto = std::min<std::uint64_t>(2000u, static_cast<std::uint64_t>(rto_ms_) << shift);
+            const std::uint64_t entry_rto = entry_rto_ms(rto_ms_, entry.retries);
             if (now_ms >= entry.sent_ms + entry_rto) {
                 entry.sent_ms = now_ms;
                 ++entry.retries;
@@ -247,6 +241,33 @@ std::optional<OutgoingPacket> PriorityMux::poll_tx(std::uint64_t now_ms) {
     return poll_lane(Lane::BulkClipboard);
 }
 
+std::uint64_t PriorityMux::next_wakeup_ms(std::uint64_t now_ms) const noexcept {
+    if (has_abs_motion_ || has_rel_motion_ || !media_tx_.empty()) {
+        return 0u;
+    }
+    std::uint64_t min_wait = std::numeric_limits<std::uint64_t>::max();
+    for (const Lane lane : {Lane::ControlInput, Lane::BulkClipboard}) {
+        const auto& ltx = tx_[lane_idx(lane)];
+        if (ltx.need_ack) return 0u;
+        if (!ltx.pending.empty() && ltx.inflight.size() < max_inflight(lane)) return 0u;
+        for (const auto& [_, entry] : ltx.inflight) {
+            const std::uint64_t entry_rto = entry_rto_ms(rto_ms_, entry.retries);
+            if (now_ms >= entry.sent_ms) {
+                const std::uint64_t elapsed = now_ms - entry.sent_ms;
+                if (elapsed >= entry_rto) return 0u;
+                min_wait = std::min(min_wait, entry_rto - elapsed);
+            } else {
+                const std::uint64_t ahead = entry.sent_ms - now_ms;
+                const std::uint64_t wait = (ahead > std::numeric_limits<std::uint64_t>::max() - entry_rto)
+                    ? std::numeric_limits<std::uint64_t>::max()
+                    : entry_rto + ahead;
+                min_wait = std::min(min_wait, wait);
+            }
+        }
+    }
+    return min_wait;
+}
+
 bool PriorityMux::on_rx(
     std::span<const std::uint8_t> packet,
     std::uint64_t,
@@ -272,9 +293,9 @@ bool PriorityMux::on_rx(
         if (seq < rx.expected_seq || seq == 0u) {
             return true;
         }
-        std::vector<std::uint8_t> payload(
-            packet.begin() + static_cast<std::ptrdiff_t>(kReliableHeaderBytes), packet.end());
         if (seq == rx.expected_seq) {
+            std::vector<std::uint8_t> payload(
+                packet.begin() + static_cast<std::ptrdiff_t>(kReliableHeaderBytes), packet.end());
             out_reliable.push_back(Delivery{lane, std::move(payload)});
             ++rx.expected_seq;
             while (true) {
@@ -284,8 +305,11 @@ bool PriorityMux::on_rx(
                 rx.ooo.erase(it);
                 ++rx.expected_seq;
             }
-        } else if (rx.ooo.size() < 256u) {
-            rx.ooo.emplace(seq, std::move(payload));
+        } else if (seq - rx.expected_seq <= kMaxOooWindow &&
+                   rx.ooo.size() < kMaxOooWindow &&
+                   rx.ooo.find(seq) == rx.ooo.end()) {
+            rx.ooo.emplace(seq, std::vector<std::uint8_t>(
+                packet.begin() + static_cast<std::ptrdiff_t>(kReliableHeaderBytes), packet.end()));
         }
         return true;
     }

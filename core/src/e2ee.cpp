@@ -62,6 +62,8 @@ std::array<std::uint8_t, 32> blake2b_kdf(std::span<const std::uint8_t> material,
     crypto_generichash_blake2b_state st;
     (void)crypto_generichash_blake2b_init(&st, nullptr, 0, out.size());
     (void)crypto_generichash_blake2b_update(&st, reinterpret_cast<const unsigned char*>(label.data()), label.size());
+    const unsigned char sep = 0;
+    (void)crypto_generichash_blake2b_update(&st, &sep, 1);
     if (!material.empty()) {
         (void)crypto_generichash_blake2b_update(&st, material.data(), material.size());
     }
@@ -72,32 +74,40 @@ std::array<std::uint8_t, 32> blake2b_kdf(std::span<const std::uint8_t> material,
 
 std::array<std::uint8_t, 32> hs1_digest(
     const std::vector<std::uint8_t>& prologue,
+    std::span<const std::uint8_t, 32> ctrl_pk,
     std::span<const std::uint8_t, 32> eph_c_pk,
     std::span<const std::uint8_t, 16> nonce_c
 ) {
     std::vector<std::uint8_t> buf;
-    buf.reserve(prologue.size() + eph_c_pk.size() + nonce_c.size());
+    buf.reserve(prologue.size() + ctrl_pk.size() + eph_c_pk.size() + nonce_c.size());
     buf.insert(buf.end(), prologue.begin(), prologue.end());
+    buf.insert(buf.end(), ctrl_pk.begin(), ctrl_pk.end());
     buf.insert(buf.end(), eph_c_pk.begin(), eph_c_pk.end());
     buf.insert(buf.end(), nonce_c.begin(), nonce_c.end());
-    return blake2b_kdf(buf, "lh-hs1-v1\0");
+    return blake2b_kdf(buf, "lh-hs1-v2");
 }
 
 std::array<std::uint8_t, 32> hs2_digest(
     const std::vector<std::uint8_t>& prologue,
+    std::span<const std::uint8_t, 32> ctrl_pk,
     std::span<const std::uint8_t, 32> eph_c_pk,
     std::span<const std::uint8_t, 16> nonce_c,
+    std::span<const std::uint8_t, 64> sig_c,
+    std::span<const std::uint8_t, 32> host_pk,
     std::span<const std::uint8_t, 32> eph_h_pk,
     std::span<const std::uint8_t, 16> nonce_h
 ) {
     std::vector<std::uint8_t> buf;
-    buf.reserve(prologue.size() + 96u);
+    buf.reserve(prologue.size() + 224u);
     buf.insert(buf.end(), prologue.begin(), prologue.end());
+    buf.insert(buf.end(), ctrl_pk.begin(), ctrl_pk.end());
     buf.insert(buf.end(), eph_c_pk.begin(), eph_c_pk.end());
     buf.insert(buf.end(), nonce_c.begin(), nonce_c.end());
+    buf.insert(buf.end(), sig_c.begin(), sig_c.end());
+    buf.insert(buf.end(), host_pk.begin(), host_pk.end());
     buf.insert(buf.end(), eph_h_pk.begin(), eph_h_pk.end());
     buf.insert(buf.end(), nonce_h.begin(), nonce_h.end());
-    return blake2b_kdf(buf, "lh-hs2-v1\0");
+    return blake2b_kdf(buf, "lh-hs2-v2");
 }
 
 }
@@ -207,6 +217,7 @@ void E2eeSession::set_expected_peer_pk(std::span<const std::uint8_t, crypto::kEd
 void E2eeSession::wipe() noexcept {
     std::lock_guard<std::mutex> lock(mu_);
     crypto::secure_zero(eph_self_sk_.data(), eph_self_sk_.size());
+    crypto::secure_zero(sig_c_.data(), sig_c_.size());
     crypto::secure_zero(ready_token_.data(), ready_token_.size());
     active_key_.wipe();
     for (auto& slot : prev_keys_) {
@@ -231,7 +242,7 @@ lh_error_t E2eeSession::create_handshake_msg1(std::vector<std::uint8_t>& out_fra
     crypto_scalarmult_base(eph_self_pk_.data(), eph_self_sk_.data());
 
     const auto prologue = build_prologue(ctx_);
-    const auto digest = hs1_digest(prologue, eph_self_pk_, nonce_c_);
+    const auto digest = hs1_digest(prologue, local_id_.pk, eph_self_pk_, nonce_c_);
     std::array<std::uint8_t, crypto::kEd25519SignatureBytes> sig{};
     if (local_id_.sign(digest, sig) != LH_OK) return LH_ERR_CRYPTO;
 
@@ -249,6 +260,7 @@ lh_error_t E2eeSession::create_handshake_msg1(std::vector<std::uint8_t>& out_fra
     frame.payload = std::move(payload);
 
     if (wire::encode_frame(frame, out_frame) != wire::WireError::Ok) return LH_ERR_INTERNAL;
+    sig_c_ = sig;
     msg1_sent_ = true;
     return LH_OK;
 }
@@ -299,7 +311,7 @@ lh_error_t E2eeSession::accept_handshake_msg1_and_create_msg2(
         return LH_ERR_HANDSHAKE_FAILED;
     }
     const auto prologue = build_prologue(ctx_);
-    const auto d1 = hs1_digest(prologue, eph_c_pk, nonce_c);
+    const auto d1 = hs1_digest(prologue, ctrl_pk, eph_c_pk, nonce_c);
     if (!crypto::ed25519_verify(ctrl_pk, d1, sig_c)) {
         return LH_ERR_HANDSHAKE_FAILED;
     }
@@ -320,7 +332,7 @@ lh_error_t E2eeSession::accept_handshake_msg1_and_create_msg2(
     }
     crypto::secure_zero(eph_self_sk_.data(), eph_self_sk_.size());
 
-    const auto d2 = hs2_digest(prologue, eph_c_pk, nonce_c, eph_self_pk_, nonce_h_);
+    const auto d2 = hs2_digest(prologue, ctrl_pk, eph_c_pk, nonce_c, sig_c, local_id_.pk, eph_self_pk_, nonce_h_);
     std::array<std::uint8_t, 64> sig_h{};
     if (local_id_.sign(d2, sig_h) != LH_OK) {
         crypto::secure_zero(shared.data(), shared.size());
@@ -329,7 +341,8 @@ lh_error_t E2eeSession::accept_handshake_msg1_and_create_msg2(
 
     peer_pk_ = ctrl_pk;
     nonce_c_ = nonce_c;
-    const lh_error_t krc = derive_initial_keys(shared, eph_c_pk, eph_self_pk_, nonce_c, nonce_h_, now);
+    const lh_error_t krc = derive_initial_keys(
+        shared, ctrl_pk, local_id_.pk, eph_c_pk, eph_self_pk_, nonce_c, nonce_h_, sig_c, sig_h, now);
     crypto::secure_zero(shared.data(), shared.size());
     if (krc != LH_OK) return krc;
 
@@ -377,36 +390,37 @@ lh_error_t E2eeSession::process_handshake_msg2(
     std::copy_n(p.begin() + 64, 16, nonce_h.begin());
     std::copy_n(p.begin() + 80, 64, sig_h.begin());
 
+    // Drop unexpected peer keys without mutating TOFU or wiping eph_self_sk_ so a genuine Msg2 can still arrive.
+    if (has_expected_peer_pk_ && sodium_memcmp(host_pk.data(), expected_peer_pk_.data(), 32) != 0) {
+        return LH_ERR_HANDSHAKE_FAILED;
+    }
+
     const auto prologue = build_prologue(ctx_);
-    const auto d2 = hs2_digest(prologue, eph_self_pk_, nonce_c_, eph_h_pk, nonce_h);
+    const auto d2 = hs2_digest(prologue, local_id_.pk, eph_self_pk_, nonce_c_, sig_c_, host_pk, eph_h_pk, nonce_h);
     if (!crypto::ed25519_verify(host_pk, d2, sig_h)) {
         return LH_ERR_HANDSHAKE_FAILED;
     }
 
-    if (has_expected_peer_pk_ && sodium_memcmp(host_pk.data(), expected_peer_pk_.data(), 32) != 0) {
-        tofu_out.status = crypto::TofuStatus::Mismatch;
-        tofu_out.existing_pk = expected_peer_pk_;
-        tofu_out.received_pk = host_pk;
-        return LH_ERR_PEER_KEY_MISMATCH;
+    // Validate X25519 (rejecting low-order points) before touching the TOFU pin store or clearing eph_self_sk_.
+    std::array<std::uint8_t, 32> shared{};
+    if (crypto_scalarmult(shared.data(), eph_self_sk_.data(), eph_h_pk.data()) != 0) {
+        crypto::secure_zero(shared.data(), shared.size());
+        return LH_ERR_HANDSHAKE_FAILED;
     }
 
     const lh_error_t tofu_rc = keystore.check_or_pin_peer(ctx_.server_origin, ctx_.host_device_id, host_pk, tofu_out);
     if (tofu_rc != LH_OK) {
-        crypto::secure_zero(eph_self_sk_.data(), eph_self_sk_.size());
+        crypto::secure_zero(shared.data(), shared.size());
         return tofu_rc;
-    }
-
-    std::array<std::uint8_t, 32> shared{};
-    if (crypto_scalarmult(shared.data(), eph_self_sk_.data(), eph_h_pk.data()) != 0) {
-        crypto::secure_zero(eph_self_sk_.data(), eph_self_sk_.size());
-        return LH_ERR_HANDSHAKE_FAILED;
     }
     crypto::secure_zero(eph_self_sk_.data(), eph_self_sk_.size());
 
     peer_pk_ = host_pk;
     nonce_h_ = nonce_h;
-    const lh_error_t krc = derive_initial_keys(shared, eph_self_pk_, eph_h_pk, nonce_c_, nonce_h, now);
+    const lh_error_t krc = derive_initial_keys(
+        shared, local_id_.pk, host_pk, eph_self_pk_, eph_h_pk, nonce_c_, nonce_h, sig_c_, sig_h, now);
     crypto::secure_zero(shared.data(), shared.size());
+    crypto::secure_zero(sig_c_.data(), sig_c_.size());
     if (krc != LH_OK) return krc;
 
     ready_ = true;
@@ -415,28 +429,36 @@ lh_error_t E2eeSession::process_handshake_msg2(
 
 lh_error_t E2eeSession::derive_initial_keys(
     std::span<const std::uint8_t, crypto::kX25519KeyBytes> shared_secret,
+    std::span<const std::uint8_t, crypto::kEd25519PublicKeyBytes> ctrl_pk,
+    std::span<const std::uint8_t, crypto::kEd25519PublicKeyBytes> host_pk,
     std::span<const std::uint8_t, crypto::kX25519KeyBytes> eph_c_pk,
     std::span<const std::uint8_t, crypto::kX25519KeyBytes> eph_h_pk,
     std::span<const std::uint8_t, kNonceBytes> nonce_c,
     std::span<const std::uint8_t, kNonceBytes> nonce_h,
+    std::span<const std::uint8_t, crypto::kEd25519SignatureBytes> sig_c,
+    std::span<const std::uint8_t, crypto::kEd25519SignatureBytes> sig_h,
     std::chrono::steady_clock::time_point now
 ) {
     const auto prologue = build_prologue(ctx_);
     std::vector<std::uint8_t> ikm;
-    ikm.reserve(shared_secret.size() + prologue.size() + 96u);
+    ikm.reserve(shared_secret.size() + prologue.size() + 288u);
     ikm.insert(ikm.end(), shared_secret.begin(), shared_secret.end());
     ikm.insert(ikm.end(), prologue.begin(), prologue.end());
+    ikm.insert(ikm.end(), ctrl_pk.begin(), ctrl_pk.end());
+    ikm.insert(ikm.end(), host_pk.begin(), host_pk.end());
     ikm.insert(ikm.end(), eph_c_pk.begin(), eph_c_pk.end());
     ikm.insert(ikm.end(), eph_h_pk.begin(), eph_h_pk.end());
     ikm.insert(ikm.end(), nonce_c.begin(), nonce_c.end());
     ikm.insert(ikm.end(), nonce_h.begin(), nonce_h.end());
+    ikm.insert(ikm.end(), sig_c.begin(), sig_c.end());
+    ikm.insert(ikm.end(), sig_h.begin(), sig_h.end());
 
     active_key_.key_id = 1;
-    active_key_.c2h = blake2b_kdf(ikm, "lh-kdf-c2h-v1\0");
-    active_key_.h2c = blake2b_kdf(ikm, "lh-kdf-h2c-v1\0");
-    active_key_.rekey_secret = blake2b_kdf(ikm, "lh-kdf-rekey-v1\0");
+    active_key_.c2h = blake2b_kdf(ikm, "lh-kdf-c2h-v2");
+    active_key_.h2c = blake2b_kdf(ikm, "lh-kdf-h2c-v2");
+    active_key_.rekey_secret = blake2b_kdf(ikm, "lh-kdf-rekey-v2");
     active_key_.valid = true;
-    ready_token_ = blake2b_kdf(ikm, "lh-kdf-ready-v1\0");
+    ready_token_ = blake2b_kdf(ikm, "lh-kdf-ready-v2");
 
     crypto::secure_zero(ikm.data(), ikm.size());
     keys_established_ = true;
@@ -461,9 +483,9 @@ void E2eeSession::advance_to_key_id(std::uint32_t target_key_id, std::chrono::st
 
         KeySlot next{};
         next.key_id = next_id;
-        next.c2h = blake2b_kdf(material, "lh-rekey-c2h-v1\0");
-        next.h2c = blake2b_kdf(material, "lh-rekey-h2c-v1\0");
-        next.rekey_secret = blake2b_kdf(material, "lh-rekey-sec-v1\0");
+        next.c2h = blake2b_kdf(material, "lh-rekey-c2h-v1");
+        next.h2c = blake2b_kdf(material, "lh-rekey-h2c-v1");
+        next.rekey_secret = blake2b_kdf(material, "lh-rekey-sec-v1");
         next.valid = true;
 
         crypto::secure_zero(material.data(), material.size());
@@ -603,9 +625,9 @@ lh_error_t E2eeSession::decrypt_frame(
             append_u32_be(material, next_id);
             KeySlot next{};
             next.key_id = next_id;
-            next.c2h = blake2b_kdf(material, "lh-rekey-c2h-v1\0");
-            next.h2c = blake2b_kdf(material, "lh-rekey-h2c-v1\0");
-            next.rekey_secret = blake2b_kdf(material, "lh-rekey-sec-v1\0");
+            next.c2h = blake2b_kdf(material, "lh-rekey-c2h-v1");
+            next.h2c = blake2b_kdf(material, "lh-rekey-h2c-v1");
+            next.rekey_secret = blake2b_kdf(material, "lh-rekey-sec-v1");
             next.valid = true;
             crypto::secure_zero(material.data(), material.size());
             derived_temp.wipe();

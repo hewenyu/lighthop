@@ -138,12 +138,86 @@ void test_opus_roundtrip_and_corrupt_packets() {
     CHECK(lighthop::audio::OpusCodec::create(48000, 3, 64000, invalid_codec) == LH_ERR_INVALID_ARG);
 }
 
+void test_opus_audio_mode_float_and_plc() {
+    for (int channels : {1, 2}) {
+        for (int frame_size : {480, 960}) {
+            lighthop::audio::OpusCodec codec;
+            CHECK(lighthop::audio::OpusCodec::create(48000, channels, 64000, codec) == LH_OK);
+            // OPUS_APPLICATION_AUDIO at 48kHz has 6.5ms (312 samples) lookahead vs 2.5ms (120) for RESTRICTED_LOWDELAY.
+            CHECK(codec.lookahead_samples() == 312);
+
+            std::vector<float> pcm(static_cast<std::size_t>(frame_size * channels));
+            constexpr double kTwoPi = 6.283185307179586;
+            for (int i = 0; i < frame_size; ++i) {
+                const float sample = static_cast<float>(
+                    std::sin(kTwoPi * 440.0 * static_cast<double>(i) / 48000.0) * 0.4);
+                for (int ch = 0; ch < channels; ++ch) {
+                    pcm[static_cast<std::size_t>(i * channels + ch)] = sample;
+                }
+            }
+
+            std::vector<std::uint8_t> packet;
+            CHECK(codec.encode_float(pcm, frame_size, packet) == LH_OK);
+            CHECK(!packet.empty());
+
+            std::vector<float> decoded;
+            CHECK(codec.decode_float(packet, frame_size, decoded) == LH_OK);
+            CHECK(decoded.size() == pcm.size());
+
+            CHECK(codec.encode_float(pcm, frame_size, packet) == LH_OK);
+            CHECK(codec.decode_float(packet, frame_size, decoded) == LH_OK);
+            double float_energy = 0.0;
+            bool all_finite = true;
+            for (float s : decoded) {
+                if (!std::isfinite(s) || std::fabs(s) > 2.0f) all_finite = false;
+                float_energy += std::fabs(static_cast<double>(s));
+            }
+            CHECK(all_finite);
+            CHECK(float_energy > 0.0);
+
+            std::vector<float> plc_float;
+            CHECK(codec.decode_plc_float(frame_size, plc_float) == LH_OK);
+            CHECK(plc_float.size() == pcm.size());
+            double plc_float_energy = 0.0;
+            bool plc_finite = true;
+            for (float s : plc_float) {
+                if (!std::isfinite(s) || std::fabs(s) > 2.0f) plc_finite = false;
+                plc_float_energy += std::fabs(static_cast<double>(s));
+            }
+            CHECK(plc_finite);
+            CHECK(plc_float_energy > 0.0);
+
+            std::vector<std::int16_t> plc_s16;
+            CHECK(codec.decode_plc(frame_size, plc_s16) == LH_OK);
+            CHECK(plc_s16.size() == pcm.size());
+            std::int64_t plc_s16_energy = 0;
+            for (std::int16_t s : plc_s16) {
+                plc_s16_energy += std::abs(static_cast<int>(s));
+            }
+            CHECK(plc_s16_energy > 0);
+
+            std::vector<std::uint8_t> empty_packet;
+            std::vector<float> bad_float;
+            CHECK(codec.decode_float(empty_packet, frame_size, bad_float) == LH_ERR_CODEC);
+            CHECK(bad_float.empty());
+        }
+    }
+
+    lighthop::audio::OpusCodec uninit;
+    std::vector<std::int16_t> s16;
+    std::vector<float> f32;
+    CHECK(uninit.lookahead_samples() == 0);
+    CHECK(uninit.decode_plc(960, s16) == LH_ERR_INVALID_STATE);
+    CHECK(uninit.decode_plc_float(960, f32) == LH_ERR_INVALID_STATE);
+}
+
 }
 
 int main() {
     test_sodium_idempotent_engine_init();
     test_aead_and_constant_time_helpers();
     test_opus_roundtrip_and_corrupt_packets();
+    test_opus_audio_mode_float_and_plc();
 
     if (failures != 0) {
         std::fprintf(stderr, "crypto_audio_test: %d failure(s) across %d checks\n", failures, checks);

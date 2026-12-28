@@ -194,10 +194,14 @@ public:
 private:
     lh_error_t derive_initial_keys(
         std::span<const std::uint8_t, crypto::kX25519KeyBytes> shared_secret,
+        std::span<const std::uint8_t, crypto::kEd25519PublicKeyBytes> ctrl_pk,
+        std::span<const std::uint8_t, crypto::kEd25519PublicKeyBytes> host_pk,
         std::span<const std::uint8_t, crypto::kX25519KeyBytes> eph_c_pk,
         std::span<const std::uint8_t, crypto::kX25519KeyBytes> eph_h_pk,
         std::span<const std::uint8_t, kNonceBytes> nonce_c,
         std::span<const std::uint8_t, kNonceBytes> nonce_h,
+        std::span<const std::uint8_t, crypto::kEd25519SignatureBytes> sig_c,
+        std::span<const std::uint8_t, crypto::kEd25519SignatureBytes> sig_h,
         std::chrono::steady_clock::time_point now
     );
     void advance_to_key_id(std::uint32_t target_key_id, std::chrono::steady_clock::time_point now);
@@ -220,6 +224,7 @@ private:
     std::array<std::uint8_t, crypto::kX25519KeyBytes> eph_self_sk_{};
     std::array<std::uint8_t, kNonceBytes> nonce_c_{};
     std::array<std::uint8_t, kNonceBytes> nonce_h_{};
+    std::array<std::uint8_t, crypto::kEd25519SignatureBytes> sig_c_{};
     std::array<std::uint8_t, kReadyTokenBytes> ready_token_{};
 
     bool msg1_sent_ = false;

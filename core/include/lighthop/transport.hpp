@@ -66,6 +66,8 @@ struct TransportStats {
     std::uint64_t path_switches = 0;
 };
 
+inline constexpr std::size_t kMtuProbeWireBytes = 1173u;
+
 class UdpSocket {
 public:
     UdpSocket();
@@ -77,6 +79,7 @@ public:
     lh_error_t bind_any(std::uint16_t port = 0);
     std::uint16_t local_port() const noexcept;
     bool is_open() const noexcept;
+    bool is_ipv6() const noexcept;
     lh_error_t send_to(const std::string& ip, std::uint16_t port, std::span<const std::uint8_t> data);
     int recv_from(std::uint8_t* buf, std::size_t cap, std::string& out_ip, std::uint16_t& out_port, int timeout_ms);
     void close() noexcept;
@@ -88,6 +91,10 @@ private:
     bool open_ = false;
     bool is_ipv6_ = false;
 };
+
+std::array<std::uint8_t, 16> derive_slot_secret(
+    std::span<const std::uint8_t, crypto::kEd25519PublicKeyBytes> slot_pk
+) noexcept;
 
 std::vector<std::uint8_t> build_bind_init_frame(
     const std::array<std::uint8_t, 16>& session_id,
@@ -104,7 +111,8 @@ std::vector<std::uint8_t> build_bind_proof_frame(
     std::uint32_t ts_sec,
     std::span<const std::uint8_t, 32> cookie,
     const std::array<std::uint8_t, 16>& slot_secret,
-    std::string_view ticket
+    std::string_view ticket,
+    const crypto::Ed25519KeyPair* slot_key = nullptr
 );
 
 class TransportSession {
@@ -149,7 +157,6 @@ public:
         int timeout_ms = 50
     );
 
-    void set_on_path_changed(std::function<void(PathKind)> cb);
     TransportStats stats() const;
     PathKind active_path() const;
     bool is_ready() const noexcept;
@@ -159,12 +166,15 @@ private:
     struct UdpBind {
         std::array<std::uint8_t, 16> nonce{};
         bool proof_sent = false;
+        std::uint64_t ticket_gen = 0;
+        bool has_ticket = false;
     };
-    lh_error_t start_udp_bind(UdpBind& bind);
-    std::optional<lh_error_t> handle_udp_bind_reply(UdpBind& bind, std::span<const std::uint8_t> raw);
-    void poll_relay_recovery();
-    void rebind_relay(PathKind path);
-
+    struct BufferedFrame {
+        e2ee::DecryptedFrame frame;
+        PathKind from_kind = PathKind::None;
+        std::string src_ip;
+        std::uint16_t src_port = 0;
+    };
     struct PendingChallenge {
         bool active = false;
         PathKind path = PathKind::None;
@@ -173,9 +183,26 @@ private:
         stun::Endpoint peer;
     };
 
+    void install_ticket_locked(RelayTicket ticket, std::chrono::steady_clock::time_point now, bool from_renewal);
+    bool ticket_needs_renewal_locked(std::chrono::steady_clock::time_point now) const;
+    void refresh_relay_ips(bool advance_cursor);
+    std::string current_relay_ip() const;
+    lh_error_t start_udp_bind(UdpBind& bind);
+    std::optional<lh_error_t> handle_udp_bind_reply(UdpBind& bind, std::span<const std::uint8_t> raw);
+    void poll_relay_recovery();
+    void rebind_relay(PathKind path);
+
     bool send_direct(const stun::Endpoint& peer, std::span<const std::uint8_t> frame);
     lh_error_t challenge_peer(PathKind kind, const stun::Endpoint& peer);
     void record_validated_p2p_endpoint_locked(const std::string& ip, std::uint16_t port);
+    void dispatch_decrypted_frame(
+        const e2ee::DecryptedFrame& dec,
+        PathKind from_kind,
+        const std::string& src_ip,
+        std::uint16_t src_port,
+        std::chrono::steady_clock::time_point now,
+        const std::function<void(const e2ee::DecryptedFrame&, PathKind)>& on_app_frame
+    );
     void handle_incoming_frame(
         std::span<const std::uint8_t> raw,
         PathKind from_kind,
@@ -183,16 +210,22 @@ private:
         std::uint16_t src_port,
         const std::function<void(const e2ee::DecryptedFrame&, PathKind)>& on_app_frame
     );
-    std::function<void(PathKind)> promote_path_locked(PathKind new_path, std::uint64_t rtt_us, std::chrono::steady_clock::time_point now);
+    void record_p2p_timeout_locked(std::chrono::steady_clock::time_point now);
+    void promote_path_locked(PathKind new_path, std::uint64_t rtt_us, std::chrono::steady_clock::time_point now);
     void check_liveness_and_fallback(std::chrono::steady_clock::time_point now);
     bool is_known_relay_source(const std::string& ip, std::uint16_t port) const;
     bool is_validated_p2p_source(const std::string& ip, std::uint16_t port) const;
 
     TransportConfig cfg_;
     std::unique_ptr<e2ee::E2eeSession> e2ee_;
+    // Independent leaf lock guarding all IWsClient calls; never acquired while holding mu_ (and vice versa).
+    mutable std::mutex wss_mu_;
     std::unique_ptr<net::IWsClient> wss_;
     UdpSocket udp_;
     std::atomic<bool> closed_{false};
+    crypto::Ed25519KeyPair slot_key_{};
+    std::array<std::uint8_t, 16> slot_secret_{};
+    bool has_slot_key_ = false;
 
     mutable std::mutex mu_;
     std::vector<stun::Endpoint> p2p_candidates_;
@@ -201,23 +234,40 @@ private:
     std::chrono::steady_clock::time_point next_direct_probe_{};
     std::string p2p_active_ip_;
     std::uint16_t p2p_active_port_ = 0;
-    std::string relay_resolved_ip_;
+    std::vector<std::string> relay_resolved_ips_;
+    std::size_t relay_ip_cursor_ = 0;
 
     bool udp_relay_bound_ = false;
     bool wss_relay_bound_ = false;
+    bool wss_rebind_in_flight_ = false;
     PathKind active_path_ = PathKind::None;
-    PathKind grace_path_ = PathKind::None;
-    std::chrono::steady_clock::time_point grace_until_{};
     std::chrono::steady_clock::time_point last_rx_active_{};
     std::chrono::steady_clock::time_point last_ping_sent_{};
     std::chrono::steady_clock::time_point next_relay_probe_{};
     std::chrono::steady_clock::time_point next_rebind_{};
+    std::chrono::steady_clock::time_point next_udp_recovery_probe_{};
+    std::chrono::steady_clock::time_point p2p_promoted_at_{};
+    std::chrono::steady_clock::time_point p2p_backoff_until_{};
+    unsigned p2p_flap_count_ = 0;
+    bool p2p_flap_armed_ = false;
+    unsigned p2p_probe_streak_ = 0;
+    stun::Endpoint p2p_probe_streak_peer_{};
+    std::chrono::steady_clock::time_point p2p_probe_streak_ts_{};
+
+    std::chrono::steady_clock::time_point ticket_installed_steady_{};
+    std::int64_t ticket_ttl_at_install_ms_ = 0;
+    std::chrono::steady_clock::time_point ticket_renew_backoff_until_{};
+    std::uint64_t ticket_gen_ = 0;
+    bool ticket_bind_attempted_ = false;
+    bool ticket_rejected_ = false;
+
     std::optional<UdpBind> rebind_;
     std::future<RelayTicket> ticket_renewal_;
     std::future<lh_error_t> wss_rebind_;
     std::vector<std::uint8_t> pending_ready_frame_;
     int ready_retries_left_ = 0;
     std::chrono::steady_clock::time_point next_ready_retry_{};
+    std::vector<BufferedFrame> deferred_rx_frames_;
 
     std::vector<PendingChallenge> direct_challenges_;
     PendingChallenge relay_challenge_{};
@@ -228,7 +278,6 @@ private:
     std::uint64_t rx_frames_ = 0;
     std::uint64_t ignored_spoofs_ = 0;
     std::uint64_t path_switches_ = 0;
-    std::function<void(PathKind)> on_path_changed_;
 };
 
 }

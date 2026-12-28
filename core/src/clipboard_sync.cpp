@@ -47,6 +47,9 @@ bool is_valid_utf8(std::string_view text) noexcept {
     std::size_t i = 0;
     while (i < n) {
         const std::uint8_t c = p[i];
+        if (c == 0x00u) {
+            return false;
+        }
         if (c < 0x80u) {
             ++i;
             continue;

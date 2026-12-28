@@ -4,6 +4,7 @@
 
 #include <cstdio>
 #include <deque>
+#include <limits>
 #include <random>
 #include <string>
 #include <utility>
@@ -335,6 +336,149 @@ int main() {
         std::vector<std::vector<std::uint8_t>> media;
         CHECK(rx.on_rx(p1->bytes, 0u, deliv, mot1, media) && mot1.has_value() && mot1->is_absolute && mot1->abs_x == 1000 && mot1->abs_y == 2000);
         CHECK(rx.on_rx(p2->bytes, 0u, deliv, mot2, media) && mot2.has_value() && !mot2->is_absolute && mot2->dx == 5 && mot2->dy == -3);
+    }
+
+    // 7. PriorityMux::send_reliable rejects payloads > kMaxReliableChunkBytes instead of silently slicing.
+    {
+        mux::PriorityMux tx(30);
+        const std::vector<std::uint8_t> oversize(mux::kMaxReliableChunkBytes + 1u, 0x41u);
+        CHECK(!tx.send_reliable(mux::Lane::ControlInput, oversize, 0u));
+        CHECK(tx.queued_count(mux::Lane::ControlInput) == 0u);
+        const std::vector<std::uint8_t> exact(mux::kMaxReliableChunkBytes, 0x42u);
+        CHECK(tx.send_reliable(mux::Lane::BulkClipboard, exact, 0u));
+        CHECK(tx.queued_count(mux::Lane::BulkClipboard) == 1u);
+    }
+
+    // 8. PriorityMux::on_rx rejects far-ahead out-of-order packets so they cannot starve the receive window.
+    {
+        auto make_reliable = [](std::uint32_t seq, std::string_view payload) {
+            std::vector<std::uint8_t> pkt(mux::kReliableHeaderBytes + payload.size(), 0u);
+            pkt[0] = static_cast<std::uint8_t>(mux::FrameKind::ReliableData);
+            pkt[1] = static_cast<std::uint8_t>(mux::Lane::ControlInput);
+            const auto len = static_cast<std::uint16_t>(payload.size());
+            pkt[2] = static_cast<std::uint8_t>((len >> 8) & 0xFFu);
+            pkt[3] = static_cast<std::uint8_t>(len & 0xFFu);
+            pkt[4] = static_cast<std::uint8_t>((seq >> 24) & 0xFFu);
+            pkt[5] = static_cast<std::uint8_t>((seq >> 16) & 0xFFu);
+            pkt[6] = static_cast<std::uint8_t>((seq >> 8) & 0xFFu);
+            pkt[7] = static_cast<std::uint8_t>(seq & 0xFFu);
+            std::copy(payload.begin(), payload.end(), pkt.begin() + static_cast<std::ptrdiff_t>(mux::kReliableHeaderBytes));
+            return pkt;
+        };
+
+        mux::PriorityMux rx(30);
+        std::vector<mux::PriorityMux::Delivery> deliv;
+        std::optional<mux::MotionEvent> mot;
+        std::vector<std::vector<std::uint8_t>> media;
+        for (std::uint32_t seq = 1000u; seq < 1256u; ++seq) {
+            (void)rx.on_rx(make_reliable(seq, "spam"), 0u, deliv, mot, media);
+        }
+        CHECK(deliv.empty());
+        CHECK(rx.on_rx(make_reliable(2u, "m2"), 0u, deliv, mot, media));
+        CHECK(rx.on_rx(make_reliable(1u, "m1"), 0u, deliv, mot, media));
+        CHECK(deliv.size() == 2u);
+        CHECK(std::string(deliv[0].payload.begin(), deliv[0].payload.end()) == "m1");
+        CHECK(std::string(deliv[1].payload.begin(), deliv[1].payload.end()) == "m2");
+    }
+
+    // 9. PointerEvent::valid accepts mouse back/forward side buttons and modifier reconciliation preserves held modifiers.
+    {
+        for (std::uint32_t action : {LH_POINTER_BUTTON_DOWN, LH_POINTER_BUTTON_UP, LH_POINTER_CLICK}) {
+            for (std::uint8_t btn : {input::kMouseBack, input::kMouseFwd}) {
+                const input::PointerEvent ev{action, btn, 0};
+                CHECK(ev.valid());
+                const auto enc = input::encode_pointer(ev);
+                input::PointerEvent dec{};
+                CHECK(input::decode_pointer(enc.data(), enc.size(), dec));
+                CHECK(dec.action == action && dec.x == btn && dec.y == 0);
+            }
+            CHECK(!(input::PointerEvent{action, input::kMouseBack, 1}).valid());
+            CHECK(!(input::PointerEvent{action, 1 << 5, 0}).valid());
+        }
+
+        constexpr std::uint16_t kHidA = 0x04;
+        input::AntiStuckKeyLedger ledger(1500000u);
+        RecordingSink sink;
+        const std::uint32_t gen = ledger.desktop_generation();
+        // Explicit LShift held + key tap up with modifier_mask=0 must keep LShift held.
+        CHECK(ledger.apply_key({input::kHidLShift, true, input::kModLShift, gen}, 1000u, sink));
+        CHECK(ledger.apply_key({kHidA, true, input::kModLShift | input::kModLCtrl, gen}, 2000u, sink));
+        CHECK(ledger.apply_key({kHidA, false, 0u, gen}, 3000u, sink));
+        CHECK(!sink.released_key(input::kHidLShift));
+        CHECK(sink.released_key(input::kHidLCtrl));
+
+        // Explicit LAlt held + LShift press omitting kModLAlt keeps LAlt held.
+        ledger.on_input_reset(sink);
+        sink.keys.clear();
+        CHECK(ledger.apply_key({input::kHidLAlt, true, input::kModLAlt, gen}, 4000u, sink));
+        CHECK(ledger.apply_key({input::kHidLShift, true, input::kModLShift, gen}, 5000u, sink));
+        CHECK(ledger.apply_key({input::kHidLShift, false, 0u, gen}, 6000u, sink));
+        CHECK(!sink.released_key(input::kHidLAlt));
+        CHECK(sink.released_key(input::kHidLShift));
+
+        // Modifier press carrying another modifier bit synthetically presses the carried modifier.
+        ledger.on_input_reset(sink);
+        sink.keys.clear();
+        CHECK(ledger.apply_key({input::kHidLShift, true, input::kModLAlt | input::kModLShift, gen}, 7000u, sink));
+        CHECK(sink.keys.size() == 2u && sink.keys[0].first == input::kHidLAlt && sink.keys[0].second);
+        CHECK(sink.keys[1].first == input::kHidLShift && sink.keys[1].second);
+        CHECK(ledger.apply_key({input::kHidLShift, false, 0u, gen}, 8000u, sink));
+        CHECK(ledger.empty() && sink.released_key(input::kHidLAlt) && sink.released_key(input::kHidLShift));
+    }
+
+    // 10. clipboard::is_valid_utf8 rejects embedded NUL bytes on both outbound and inbound paths.
+    {
+        const std::string_view with_nul("abc\0def", 7);
+        CHECK(!clipboard::is_valid_utf8(with_nul));
+        clipboard::ClipboardSyncEngine eng;
+        std::vector<clipboard::OutgoingChunk> chunks;
+        CHECK(eng.prepare_outbound(with_nul, 1u, false, chunks) == clipboard::SyncStatus::RejectedInvalidUtf8);
+        const std::vector<std::uint8_t> inbound_nul{0, 0, 0, 7, 0, 0, 0, 3, 0, 1, 0, 0, 0, 3, 'a', 0, 'b'};
+        std::string out_text;
+        CHECK(eng.ingest_inbound_chunk(inbound_nul, out_text, 1000u) == clipboard::SyncStatus::RejectedInvalidUtf8);
+    }
+
+    // 11. PriorityMux::next_wakeup_ms computes exact sleep duration across pending, ACK, motion, media, and RTO backoff.
+    {
+        mux::PriorityMux tx(30);
+        mux::PriorityMux rx(30);
+        CHECK(tx.next_wakeup_ms(100u) == std::numeric_limits<std::uint64_t>::max());
+        CHECK(tx.send_reliable(mux::Lane::ControlInput, bytes_of("ping"), 100u));
+        CHECK(tx.next_wakeup_ms(100u) == 0u);
+        auto pkt = tx.poll_tx(100u);
+        CHECK(pkt.has_value());
+        CHECK(tx.next_wakeup_ms(100u) == 30u);
+        CHECK(tx.next_wakeup_ms(112u) == 18u);
+        CHECK(tx.next_wakeup_ms(130u) == 0u);
+        CHECK(tx.next_wakeup_ms(150u) == 0u);
+        auto retx = tx.poll_tx(130u);
+        CHECK(retx.has_value());
+        CHECK(tx.next_wakeup_ms(130u) == 60u);
+        CHECK(tx.next_wakeup_ms(185u) == 5u);
+
+        std::vector<mux::PriorityMux::Delivery> deliv;
+        std::optional<mux::MotionEvent> mot;
+        std::vector<std::vector<std::uint8_t>> media;
+        CHECK(rx.on_rx(pkt->bytes, 100u, deliv, mot, media));
+        CHECK(rx.next_wakeup_ms(100u) == 0u);
+        CHECK(rx.poll_tx(100u).has_value());
+        CHECK(rx.next_wakeup_ms(100u) == std::numeric_limits<std::uint64_t>::max());
+
+        rx.queue_motion(mux::MotionEvent{1, 2, 0, 0, 0, 0, false});
+        CHECK(rx.next_wakeup_ms(100u) == 0u);
+        CHECK(rx.poll_tx(100u).has_value());
+        rx.queue_media(bytes_of("m"));
+        CHECK(rx.next_wakeup_ms(100u) == 0u);
+
+        // Full inflight window with pending queued must wait for earliest RTO instead of spinning at 0ms.
+        mux::PriorityMux full_tx(30);
+        for (std::size_t i = 0; i < mux::kMaxInflightControl + 1u; ++i) {
+            CHECK(full_tx.send_reliable(mux::Lane::ControlInput, bytes_of("x"), 100u));
+        }
+        while (full_tx.poll_tx(100u).has_value()) {}
+        CHECK(full_tx.inflight_count(mux::Lane::ControlInput) == mux::kMaxInflightControl);
+        CHECK(full_tx.queued_count(mux::Lane::ControlInput) == 1u);
+        CHECK(full_tx.next_wakeup_ms(105u) == 25u);
     }
 
     std::puts("mux_input_clipboard_test: ok");

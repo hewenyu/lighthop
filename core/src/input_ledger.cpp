@@ -46,6 +46,13 @@ std::uint32_t read_u32_be(const std::uint8_t* src) noexcept {
         | static_cast<std::uint32_t>(src[3]);
 }
 
+std::uint8_t modifier_bit_for(std::uint16_t hid) noexcept {
+    for (const auto& pair : kModPairs) {
+        if (pair.hid == hid) return pair.bit;
+    }
+    return 0u;
+}
+
 }
 
 bool PointerEvent::valid() const noexcept {
@@ -59,7 +66,8 @@ bool PointerEvent::valid() const noexcept {
         case LH_POINTER_BUTTON_DOWN:
         case LH_POINTER_BUTTON_UP:
         case LH_POINTER_CLICK:
-            return y == 0 && (x == kMouseLeft || x == kMouseRight || x == kMouseMiddle);
+            return y == 0 && (x == kMouseLeft || x == kMouseRight || x == kMouseMiddle
+                || x == kMouseBack || x == kMouseFwd);
         default:
             return false;
     }
@@ -96,6 +104,7 @@ void AntiStuckKeyLedger::reconcile_modifiers(std::uint8_t desired_mask, IInputSi
             sink.on_key(pair.hid, true);
         } else if (!want_down && is_down) {
             held_keys_.erase(pair.hid);
+            explicit_modifiers_ &= static_cast<std::uint8_t>(~pair.bit);
             sink.on_key(pair.hid, false);
         }
     }
@@ -106,16 +115,34 @@ bool AntiStuckKeyLedger::apply_key(const KeyEvent& ev, std::uint64_t now_us, IIn
         return false;
     }
     last_heartbeat_us_ = now_us;
-    const bool modifier = ev.hid_usage >= kHidLCtrl && ev.hid_usage <= kHidRGui;
-    if (ev.pressed && !modifier) reconcile_modifiers(ev.modifier_mask, sink);
+    const std::uint8_t self_mod = modifier_bit_for(ev.hid_usage);
+    if (self_mod != 0u) {
+        const auto other_desired = static_cast<std::uint8_t>(
+            (ev.modifier_mask | explicit_modifiers_) & ~self_mod);
+        if (ev.pressed) {
+            reconcile_modifiers(static_cast<std::uint8_t>(
+                other_desired | (held_keys_.count(ev.hid_usage) > 0u ? self_mod : 0u)), sink);
+            explicit_modifiers_ |= self_mod;
+            held_keys_.insert(ev.hid_usage);
+            sink.on_key(ev.hid_usage, true);
+        } else {
+            explicit_modifiers_ &= static_cast<std::uint8_t>(~self_mod);
+            held_keys_.erase(ev.hid_usage);
+            sink.on_key(ev.hid_usage, false);
+            reconcile_modifiers(other_desired, sink);
+        }
+        return true;
+    }
     if (ev.pressed) {
+        reconcile_modifiers(ev.modifier_mask, sink);
         held_keys_.insert(ev.hid_usage);
         sink.on_key(ev.hid_usage, true);
     } else {
         held_keys_.erase(ev.hid_usage);
         sink.on_key(ev.hid_usage, false);
+        // Preserve explicitly held modifiers when a KeyUp (e.g. kInnerKeyTap) sends modifier_mask == 0.
+        reconcile_modifiers(static_cast<std::uint8_t>(ev.modifier_mask | explicit_modifiers_), sink);
     }
-    if (!ev.pressed && !modifier) reconcile_modifiers(ev.modifier_mask, sink);
     return true;
 }
 
@@ -169,6 +196,7 @@ void AntiStuckKeyLedger::confirm_held(const std::vector<std::uint8_t>& state, st
     }
     for (std::uint16_t hid : to_release_keys) {
         held_keys_.erase(hid);
+        explicit_modifiers_ &= static_cast<std::uint8_t>(~modifier_bit_for(hid));
         sink.on_key(hid, false);
     }
     const std::uint8_t missing_buttons = static_cast<std::uint8_t>(held_mouse_buttons_ & ~remote_buttons);
@@ -207,6 +235,7 @@ void AntiStuckKeyLedger::on_desktop_switch(IInputSink& sink) {
 void AntiStuckKeyLedger::release_all(IInputSink& sink) {
     const std::vector<std::uint16_t> keys(held_keys_.begin(), held_keys_.end());
     held_keys_.clear();
+    explicit_modifiers_ = 0u;
     for (std::uint16_t hid : keys) {
         sink.on_key(hid, false);
     }
