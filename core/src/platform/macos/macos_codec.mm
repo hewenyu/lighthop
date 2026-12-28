@@ -211,19 +211,21 @@ private:
 
         CMBlockBufferRef block = CMSampleBufferGetDataBuffer(sample_buffer);
         if (block == NULL) return;
-        size_t total_len = 0;
-        char* data_ptr = nullptr;
-        if (CMBlockBufferGetDataPointer(block, 0, nullptr, &total_len, &data_ptr) != noErr || data_ptr == nullptr) return;
-        std::size_t off = 0;
+        const size_t total_len = CMBlockBufferGetDataLength(block);
+        std::size_t off = 0u;
         while (off + 4u <= total_len) {
-            uint32_t nal_len = 0;
-            std::memcpy(&nal_len, data_ptr + off, 4u);
-            nal_len = CFSwapInt32BigToHost(nal_len);
+            uint32_t nal_len_be = 0u;
+            if (CMBlockBufferCopyDataBytes(block, off, 4u, &nal_len_be) != kCMBlockBufferNoErr) break;
+            const uint32_t nal_len = CFSwapInt32BigToHost(nal_len_be);
             off += 4u;
-            if (nal_len == 0u || off + nal_len > total_len) break;
+            if (nal_len == 0u || static_cast<size_t>(nal_len) > total_len - off) break;
             annex_b.insert(annex_b.end(), kStartCode, kStartCode + 4);
-            const auto* bytes = reinterpret_cast<const std::uint8_t*>(data_ptr + off);
-            annex_b.insert(annex_b.end(), bytes, bytes + nal_len);
+            const std::size_t dst_off = annex_b.size();
+            annex_b.resize(dst_off + nal_len);
+            if (CMBlockBufferCopyDataBytes(block, off, nal_len, annex_b.data() + dst_off) != kCMBlockBufferNoErr) {
+                annex_b.resize(dst_off);
+                break;
+            }
             off += nal_len;
         }
         std::lock_guard<std::mutex> lock(self->mu_);
@@ -382,7 +384,7 @@ private:
         const std::size_t h = CVPixelBufferGetHeight(img);
         const std::size_t bpr = CVPixelBufferGetBytesPerRow(img);
         const auto* base = static_cast<const std::uint8_t*>(CVPixelBufferGetBaseAddress(img));
-        if (base != nullptr && w > 0 && h > 0) {
+        if (base != nullptr && w >= 16u && h >= 16u && w <= 3840u && h <= 2160u && bpr >= w * 4u) {
             VideoFrameRaw raw{};
             raw.width = static_cast<std::uint32_t>(w);
             raw.height = static_cast<std::uint32_t>(h);

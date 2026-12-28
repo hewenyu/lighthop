@@ -292,20 +292,32 @@ func verifyOCILayout(dir, expectedArch string) error {
 		}
 	}
 
-	for _, dirPath := range []string{"var/lib/lighthop", "run/lighthop"} {
-		entry, ok := entries[dirPath]
+	requiredDirs := []struct {
+		path string
+		mode int64
+		uid  int
+		gid  int
+	}{
+		{path: "var/lib/lighthop", mode: 0o700, uid: 65532, gid: 65532},
+		{path: "etc/lighthop", mode: 0o755, uid: 0, gid: 0},
+	}
+	for _, want := range requiredDirs {
+		entry, ok := entries[want.path]
 		if !ok {
-			return fmt.Errorf("required directory %q missing from image", dirPath)
+			return fmt.Errorf("required directory %q missing from image", want.path)
 		}
 		if entry.typeflag != tar.TypeDir {
-			return fmt.Errorf("%q is not a directory", dirPath)
+			return fmt.Errorf("%q is not a directory", want.path)
 		}
-		if entry.mode != 0o700 {
-			return fmt.Errorf("directory %q mode = %04o, want 0700", dirPath, entry.mode)
+		if entry.mode != want.mode {
+			return fmt.Errorf("directory %q mode = %04o, want %04o", want.path, entry.mode, want.mode)
 		}
-		if entry.uid != 65532 || entry.gid != 65532 {
-			return fmt.Errorf("directory %q owner = %d:%d, want 65532:65532", dirPath, entry.uid, entry.gid)
+		if entry.uid != want.uid || entry.gid != want.gid {
+			return fmt.Errorf("directory %q owner = %d:%d, want %d:%d", want.path, entry.uid, entry.gid, want.uid, want.gid)
 		}
+	}
+	if _, ok := entries["run/lighthop"]; ok {
+		return errors.New(`obsolete directory "run/lighthop" must not be present in image`)
 	}
 
 	for p, entry := range entries {

@@ -132,13 +132,36 @@ func (s *Store) RegisterDevice(ctx context.Context, reg DeviceRegistration) (Dev
 	if existing.UserID != reg.UserID || existing.Platform != reg.Platform {
 		return Device{}, false, ErrDeviceKeyConflict
 	}
-	if subtle.ConstantTimeCompare([]byte(existing.IdentityPubKeyHex), []byte(pubHex)) != 1 {
+	sameKey := subtle.ConstantTimeCompare([]byte(existing.IdentityPubKeyHex), []byte(pubHex)) == 1
+	if existing.Revoked() {
+		if sameKey {
+			return Device{}, false, ErrDeviceRevoked
+		}
+		const rebindSQL = `UPDATE devices
+			SET identity_pubkey_hex = $1, name = $2, can_host = $3, last_seen_at_ms = $4, revoked_at_ms = NULL
+			WHERE id = $5 AND user_id = $6 AND revoked_at_ms IS NOT NULL
+			RETURNING id, user_id, name, platform, can_host, identity_pubkey_hex, created_at_ms, last_seen_at_ms, revoked_at_ms`
+		updated, err := scanDevice(tx.QueryRowContext(ctx, rebindSQL,
+			pubHex, reg.Name, boolToInt(reg.CanHost), reg.NowMs, reg.ID, reg.UserID,
+		))
+		if err != nil {
+			if errors.Is(err, ErrConflict) {
+				return Device{}, false, fmt.Errorf("%w: %w", ErrDeviceKeyConflict, err)
+			}
+			return Device{}, false, err
+		}
+		if err := tx.Commit(); err != nil {
+			return Device{}, false, MapError(err)
+		}
+		return updated, true, nil
+	}
+	if !sameKey {
 		return Device{}, false, ErrDeviceKeyConflict
 	}
 
 	const updateSQL = `UPDATE devices
-		SET name = $1, can_host = $2, last_seen_at_ms = $3, revoked_at_ms = NULL
-		WHERE id = $4
+		SET name = $1, can_host = $2, last_seen_at_ms = $3
+		WHERE id = $4 AND revoked_at_ms IS NULL
 		RETURNING id, user_id, name, platform, can_host, identity_pubkey_hex, created_at_ms, last_seen_at_ms, revoked_at_ms`
 	updated, err := scanDevice(tx.QueryRowContext(ctx, updateSQL,
 		reg.Name, boolToInt(reg.CanHost), reg.NowMs, reg.ID,
@@ -149,20 +172,20 @@ func (s *Store) RegisterDevice(ctx context.Context, reg DeviceRegistration) (Dev
 	if err := tx.Commit(); err != nil {
 		return Device{}, false, MapError(err)
 	}
-	return updated, existing.Revoked(), nil
+	return updated, false, nil
 }
 
 func (s *Store) GetDevice(ctx context.Context, deviceID string) (Device, error) {
 	const q = `SELECT id, user_id, name, platform, can_host, identity_pubkey_hex, created_at_ms, last_seen_at_ms, revoked_at_ms
 		FROM devices WHERE id = $1`
-	return scanDevice(s.db.QueryRowContext(ctx, q, deviceID))
+	return scanDevice(s.readDB().QueryRowContext(ctx, q, deviceID))
 }
 
 func (s *Store) ListUserDevices(ctx context.Context, userID string) ([]Device, error) {
 	const q = `SELECT id, user_id, name, platform, can_host, identity_pubkey_hex, created_at_ms, last_seen_at_ms, revoked_at_ms
 		FROM devices WHERE user_id = $1 AND revoked_at_ms IS NULL
 		ORDER BY created_at_ms ASC, id ASC`
-	rows, err := s.db.QueryContext(ctx, q, userID)
+	rows, err := s.readDB().QueryContext(ctx, q, userID)
 	if err != nil {
 		return nil, MapError(err)
 	}

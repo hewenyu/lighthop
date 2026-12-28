@@ -8,6 +8,8 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -71,6 +73,37 @@ MappedPoint map_view_point_to_remote(
     double video_height
 ) noexcept;
 
+namespace h264 {
+
+struct AnnexBExtracted {
+    std::vector<std::vector<std::uint8_t>> sps;
+    std::vector<std::vector<std::uint8_t>> pps;
+    std::vector<std::uint8_t> avcc;
+    bool has_idr = false;
+};
+
+// Parses 3-byte and 4-byte Annex-B start codes into parameter sets and 4-byte BE AVCC slices.
+AnnexBExtracted extract_annexb_avcc(std::span<const std::uint8_t> annexb);
+
+}
+
+class ViewerInputTracker {
+public:
+    void set_unlocking(bool active) noexcept { unlocking_ = active; }
+    bool unlocking() const noexcept { return unlocking_; }
+    void on_focus_loss() noexcept {
+        unlocking_ = false;
+        scroll_rem_x_ = 0.0;
+        scroll_rem_y_ = 0.0;
+    }
+    void accumulate_scroll(double dx, double dy, double step, std::int32_t& out_x, std::int32_t& out_y) noexcept;
+
+private:
+    bool unlocking_ = false;
+    double scroll_rem_x_ = 0.0;
+    double scroll_rem_y_ = 0.0;
+};
+
 std::optional<std::uint16_t> hid_to_macos_keycode(std::uint16_t hid_usage) noexcept;
 std::uint16_t macos_keycode_to_hid(std::uint16_t mac_keycode) noexcept;
 std::optional<std::uint16_t> hid_to_win_scancode(std::uint16_t hid_usage, bool& out_extended) noexcept;
@@ -110,19 +143,15 @@ struct ViewerInput {
     std::function<void()> unlock;
 };
 
-class ISessionWindow {
+class ViewerWindow {
 public:
-    virtual ~ISessionWindow() = default;
+    virtual ~ViewerWindow() = default;
     virtual lh_error_t open(const std::string& title, std::uint32_t width, std::uint32_t height) = 0;
     virtual lh_error_t present(const VideoFrameRaw& frame) = 0;
     virtual lh_error_t set_relative_mouse_lock(bool locked) = 0;
     virtual void set_on_input_reset(std::function<void()> cb) = 0;
-    virtual void close() noexcept = 0;
-};
-
-class ViewerWindow : public ISessionWindow {
-public:
     virtual bool process_events(const ViewerInput& input) = 0;
+    virtual void close() noexcept = 0;
 };
 
 class IInputInjector {
@@ -178,7 +207,6 @@ std::unique_ptr<IInputInjector> create_platform_input_injector();
 
 std::unique_ptr<IVideoEncoder> create_platform_video_encoder();
 std::unique_ptr<IVideoDecoder> create_platform_video_decoder();
-std::unique_ptr<ISessionWindow> create_platform_session_window();
 std::unique_ptr<ViewerWindow> create_viewer_window();
 std::unique_ptr<IClipboardProvider> create_platform_clipboard_provider();
 

@@ -4,7 +4,21 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
+	"strings"
 )
+
+const (
+	maxRetainedRotatedAncestors = 16
+	presenceBatchChunkSize      = 200
+)
+
+type PresenceSessionKey struct {
+	UserID          string
+	FamilyID        string
+	DeviceID        string
+	UserAuthVersion int64
+}
 
 type AuthSession struct {
 	ID                 string
@@ -119,7 +133,7 @@ func (s *Store) LookupActiveAccessSession(ctx context.Context, accessHash string
 
 	var sess AuthSession
 	var user User
-	err := s.db.QueryRowContext(ctx, q, accessHash, nowMs).Scan(
+	err := s.readDB().QueryRowContext(ctx, q, accessHash, nowMs).Scan(
 		&sess.ID, &sess.UserID, &sess.FamilyID, &sess.UserAuthVersion,
 		&sess.AccessHash, &sess.RefreshHash,
 		&sess.CreatedAtMs, &sess.AccessExpiresAtMs, &sess.RefreshExpiresAtMs,
@@ -332,6 +346,23 @@ func (s *Store) RotateRefreshToken(
 	); err != nil {
 		return RotateResult{}, MapError(err)
 	}
+	if _, err := tx.ExecContext(ctx,
+		`DELETE FROM auth_sessions
+		WHERE family_id = $1
+		  AND rotated_at_ms IS NOT NULL
+		  AND revoked_at_ms IS NULL
+		  AND id NOT IN (
+			SELECT id FROM auth_sessions
+			WHERE family_id = $1
+			  AND rotated_at_ms IS NOT NULL
+			  AND revoked_at_ms IS NULL
+			ORDER BY rotated_at_ms DESC, id DESC
+			LIMIT $2
+		  )`,
+		familyID, maxRetainedRotatedAncestors,
+	); err != nil {
+		return RotateResult{}, MapError(err)
+	}
 
 	if err := tx.Commit(); err != nil {
 		return RotateResult{}, MapError(err)
@@ -355,6 +386,18 @@ func (s *Store) RotateRefreshToken(
 	}, nil
 }
 
+func (s *Store) GetRefreshTokenFamily(ctx context.Context, refreshHash string) (string, error) {
+	var familyID string
+	err := s.readDB().QueryRowContext(ctx,
+		"SELECT family_id FROM auth_sessions WHERE refresh_hash = $1",
+		refreshHash,
+	).Scan(&familyID)
+	if err != nil {
+		return "", MapError(err)
+	}
+	return familyID, nil
+}
+
 func (s *Store) PruneExpiredSessions(ctx context.Context, cutoffMs int64) (int64, error) {
 	res, err := s.db.ExecContext(ctx,
 		`DELETE FROM auth_sessions
@@ -369,7 +412,35 @@ func (s *Store) PruneExpiredSessions(ctx context.Context, cutoffMs int64) (int64
 	if err != nil {
 		return 0, MapError(err)
 	}
-	return n, nil
+
+	// Cap retained rotated ancestors even for rows predating rotation-time pruning.
+	ancRes, err := s.db.ExecContext(ctx,
+		`DELETE FROM auth_sessions
+		WHERE rotated_at_ms IS NOT NULL
+		  AND revoked_at_ms IS NULL
+		  AND id IN (
+			SELECT id FROM (
+				SELECT id,
+				       ROW_NUMBER() OVER (
+				           PARTITION BY family_id
+				           ORDER BY rotated_at_ms DESC, id DESC
+				       ) AS rn
+				FROM auth_sessions
+				WHERE rotated_at_ms IS NOT NULL
+				  AND revoked_at_ms IS NULL
+			) ranked
+			WHERE ranked.rn > $1
+		  )`,
+		maxRetainedRotatedAncestors,
+	)
+	if err != nil {
+		return n, MapError(err)
+	}
+	ancN, err := ancRes.RowsAffected()
+	if err != nil {
+		return n, MapError(err)
+	}
+	return n + ancN, nil
 }
 
 func (s *Store) IsPresenceSessionActive(
@@ -396,7 +467,7 @@ func (s *Store) IsPresenceSessionActive(
 		  AND d.revoked_at_ms IS NULL
 		LIMIT 1`
 	var one int
-	err := s.db.QueryRowContext(ctx, q, userID, familyID, nowMs, expectedAuthVersion, deviceID).Scan(&one)
+	err := s.readDB().QueryRowContext(ctx, q, userID, familyID, nowMs, expectedAuthVersion, deviceID).Scan(&one)
 	if err != nil {
 		mapped := MapError(err)
 		if errors.Is(mapped, ErrNotFound) {
@@ -405,4 +476,64 @@ func (s *Store) IsPresenceSessionActive(
 		return false, mapped
 	}
 	return true, nil
+}
+
+func (s *Store) FilterActivePresenceSessions(ctx context.Context, keys []PresenceSessionKey, nowMs int64) (map[PresenceSessionKey]struct{}, error) {
+	active := make(map[PresenceSessionKey]struct{}, len(keys))
+	if len(keys) == 0 {
+		return active, nil
+	}
+	seen := make(map[string]struct{}, len(keys))
+	deviceIDs := make([]string, 0, len(keys))
+	for _, k := range keys {
+		if _, ok := seen[k.DeviceID]; !ok {
+			seen[k.DeviceID] = struct{}{}
+			deviceIDs = append(deviceIDs, k.DeviceID)
+		}
+	}
+	for start := 0; start < len(deviceIDs); start += presenceBatchChunkSize {
+		end := start + presenceBatchChunkSize
+		if end > len(deviceIDs) {
+			end = len(deviceIDs)
+		}
+		chunk := deviceIDs[start:end]
+		args := make([]any, 0, len(chunk)+1)
+		args = append(args, nowMs)
+		placeholders := make([]string, len(chunk))
+		for i, id := range chunk {
+			args = append(args, id)
+			placeholders[i] = fmt.Sprintf("$%d", i+2)
+		}
+		q := `SELECT s.user_id, s.family_id, d.id, u.auth_version
+			FROM auth_sessions s
+			JOIN users u ON u.id = s.user_id
+			JOIN devices d ON d.user_id = u.id
+			WHERE s.rotated_at_ms IS NULL
+			  AND s.revoked_at_ms IS NULL
+			  AND s.refresh_expires_at_ms > $1
+			  AND u.disabled_at_ms IS NULL
+			  AND s.user_auth_version = u.auth_version
+			  AND d.revoked_at_ms IS NULL
+			  AND d.id IN (` + strings.Join(placeholders, ",") + `)`
+		rows, err := s.readDB().QueryContext(ctx, q, args...)
+		if err != nil {
+			return nil, MapError(err)
+		}
+		for rows.Next() {
+			var k PresenceSessionKey
+			if err := rows.Scan(&k.UserID, &k.FamilyID, &k.DeviceID, &k.UserAuthVersion); err != nil {
+				_ = rows.Close()
+				return nil, MapError(err)
+			}
+			active[k] = struct{}{}
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return nil, MapError(err)
+		}
+		if err := rows.Close(); err != nil {
+			return nil, MapError(err)
+		}
+	}
+	return active, nil
 }

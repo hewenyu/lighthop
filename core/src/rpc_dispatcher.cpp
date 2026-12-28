@@ -36,7 +36,7 @@ std::string format_runtime_status_json(const RuntimeStatus& st, bool include_con
 }
 
 bool RpcDispatcher::is_async_control_method(std::string_view method) noexcept {
-    if (method == "auth.status" || method == "relays.get_policy") {
+    if (method == "relays.get_policy") {
         return false;
     }
     return method == "permissions.status"
@@ -48,7 +48,6 @@ bool RpcDispatcher::is_async_control_method(std::string_view method) noexcept {
         || method == "tofu.resolve"
         || method == "session.send_clipboard"
         || method == "session.probe_p2p"
-        || method == "host.start"
         || method == "session.disconnect";
 }
 
@@ -66,7 +65,10 @@ void RpcDispatcher::request_cancel_connect(lh_engine_t* engine) noexcept {
 
 std::string RpcDispatcher::serialize_id(const ipc_json::Value* id_val) {
     if (id_val == nullptr || id_val->is_null()) return "null";
-    if (id_val->is_int()) return std::to_string(id_val->as_int());
+    if (id_val->is_int() || id_val->is_double()) {
+        if (!id_val->raw_number().empty()) return id_val->raw_number();
+        if (id_val->is_int()) return std::to_string(id_val->as_int());
+    }
     if (id_val->is_string()) return ipc_json::escape_string(id_val->as_string());
     return "null";
 }
@@ -114,15 +116,15 @@ RpcDispatcher::HostPermissionSnapshot RpcDispatcher::query_host_permissions(bool
     HostPermissionSnapshot snap{};
     snap.probed = true;
 #if LH_HAS_DESKTOP_HOST
+    snap.host_supported = true;
     snap.screen_capture_ok = platform::create_platform_screen_capturer()->check_permissions().screen_capture_ok;
     snap.accessibility_ok = platform::create_platform_input_injector()->check_permissions().accessibility_ok;
     snap.can_share_desktop = snap.screen_capture_ok && snap.accessibility_ok;
 #if defined(__APPLE__) && (!defined(TARGET_OS_IPHONE) || !TARGET_OS_IPHONE)
-    snap.host_supported = true;
     snap.screen_capture_restart_required = !snap.screen_capture_ok;
-#else
-    snap.host_supported = snap.can_share_desktop;
 #endif
+#else
+    snap.host_supported = false;
 #endif
     {
         std::lock_guard<std::mutex> lock(perms_mu_);
@@ -243,6 +245,10 @@ std::string RpcDispatcher::execute(const ipc_json::Value& doc, lh_engine_t* engi
         if (rc != LH_OK) return make_error_json(id_json, rc, error_message_for_code(rc));
         return make_result_json(id_json, enabled->as_bool() ? "{\"enabled\":true}" : "{\"enabled\":false}");
     }
+#else
+    if (method == "devices.set_host_enabled") {
+        return make_error_json(id_json, LH_ERR_UNSUPPORTED_ROLE, error_message_for_code(LH_ERR_UNSUPPORTED_ROLE));
+    }
 #endif
     if (method == "devices.list") {
         std::string local_id;
@@ -357,13 +363,6 @@ std::string RpcDispatcher::execute(const ipc_json::Value& doc, lh_engine_t* engi
         const lh_error_t rc = engine->ensure_control_runtime().probe_p2p(ip, port);
         if (rc != LH_OK) return make_error_json(id_json, rc, error_message_for_code(rc));
         return make_result_json(id_json, "{\"probed\":true}");
-    }
-    if (method == "host.start") {
-        const lh_error_t rc = engine->ensure_control_runtime().start_hosting();
-        if (rc != LH_OK) {
-            return make_error_json(id_json, rc, rc == LH_ERR_UNSUPPORTED_ROLE ? "ERR_UNSUPPORTED_ROLE" : error_message_for_code(rc));
-        }
-        return make_result_json(id_json, "{\"hosting\":true}");
     }
     if (method == "input.reset") {
         (void)engine->ensure_control_runtime().reset_input_state();

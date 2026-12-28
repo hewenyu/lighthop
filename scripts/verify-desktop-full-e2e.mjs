@@ -581,7 +581,6 @@ async function runDriverSuite(driver, pgBins, daemonPath, serverBin, relayBin, p
         listen_addr: `127.0.0.1:${serverPort}`,
         database: databaseConfig,
         auth: { allow_registration: true },
-        admin: { runtime_dir: join(tempDir, 'admin-run') },
         ticket_signing_seed_hex: seedHex,
         relays: [{
           id: 'r1',

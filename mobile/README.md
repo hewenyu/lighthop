@@ -5,12 +5,12 @@
 ## 目录结构
 
 - `android/`：Android Controller-Only 薄宿主（包名 `dev.lighthop.mobile`，`minSdkVersion=26`，仅声明 `android.permission.INTERNET`）。
-  - `MainActivity` 使用 `singleTask`。应用退到后台后，只要原实例仍在，点击桌面图标就会返回已有界面并复用同一个核心。切换深浅色主题时，`NshView` 接收 `uiMode` 变化，原地更新界面并保留登录状态和会话。
-  - `cpp/` 使用 NDK 构建 `arm64-v8a` 或 `x86_64` 的 JNI 桥接，强制主控裁剪。APK 中的原生库不压缩，ELF 和 ZIP 均按 16 KiB 对齐。视频经有界队列送入 `AMediaCodec`，通过 `ANativeWindow` 渲染到 `TextureView`。首帧按远端桌面比例适配后才显示。退到后台时发送 `INPUT_RESET`。窗口隐藏后解除视频回调、释放解码器，恢复显示时请求关键帧。
-  - `src/main/java/dev/lighthop/mobile/`：`MainActivity`（嵌入 `com.longbridge.nsh.NshView`）、`LighthopVideoComponent`（注册 `"lighthop.video"`）、`KeystoreBridge`（Android Keystore AES-256-GCM 主密钥加解封）、`AndroidNetBridge`（零第三方依赖系统 TLS / 自定义 CA PEM HTTP 与 RFC 6455 WSS 桥接）、`LighthopCoreBridge`。
-- `ios/`：iOS Controller-Only 薄宿主（Bundle ID `dev.lighthop.mobile`，`MinimumOSVersion=15.0`，无 ReplayKit 广播扩展）。
-  - `Bridge/`：Objective-C++ `LighthopCoreBridge`，托管进程内 C++ 核心与 `AVSampleBufferDisplayLayer` / `VideoToolbox` 硬件解码视图。
-  - `Sources/`：`AppDelegate`、`LighthopViewController`（嵌入 `NativeShell.NshAppView`）与 `LighthopVideoComponent`（注册 `"lighthop.video"`）。
+  - `MainActivity` 使用 `singleTask` 并支持双击返回退出。应用退到后台后，只要原实例仍在，点击桌面图标就会返回已有界面并复用同一个核心。切换深浅色主题时，`NshView` 接收 `uiMode` 变化，原地更新界面并保留登录状态和会话。
+  - `cpp/` 使用 NDK 构建 `arm64-v8a` 或 `x86_64` 的 JNI 桥接（传递 `state_dir_utf8`、UTF-8 `byte[]` 与异常清理/密钥清零），强制主控裁剪。APK 中的原生库不压缩，ELF 和 ZIP 均按 16 KiB 对齐。视频经有界队列与异步 `pending_pli_` 唤醒送入 `AMediaCodec`（动态 `MAX_INPUT_SIZE`），通过 `ANativeWindow` 渲染到 `TextureView`。首帧按远端桌面比例适配后才显示。退到后台时发送 `INPUT_RESET`。窗口隐藏后解除视频回调、释放解码器，恢复显示时请求关键帧。
+  - `src/main/java/dev/lighthop/mobile/`：`MainActivity`（嵌入 `com.longbridge.nsh.NshView`）、`LighthopVideoComponent` 与 `VideoTouchState`（注册 `"lighthop.video"`，维护直点拖动/双指缩放中点/触控板小数累加状态机）、`KeystoreBridge`（Android Keystore AES-256-GCM 主密钥加解封）、`AndroidNetBridge`（零第三方依赖系统 TLS / 自定义 CA PEM HTTP 与 RFC 6455 WSS 桥接，严格校验 cleartext、IPv6、101、RSV、Close 与有界线程池）、`LighthopCoreBridge`（`AtomicLong coreHandle` 托管核心句柄）。
+- `ios/`：iOS Controller-Only 薄宿主（Bundle ID `dev.lighthop.mobile`，`MinimumOSVersion=15.0`，无 ReplayKit 广播扩展与 `NSMicrophoneUsageDescription`，`Info.plist` 启用 `NSAllowsLocalNetworking` 供本地回环调试）。
+  - `Bridge/`：Objective-C++ `LighthopCoreBridge`，向核心传入 `state_dir_utf8`，托管进程内 C++ 核心与 `AVSampleBufferDisplayLayer` / `VideoToolbox` 硬件解码视图及异步 PLI 队列。
+  - `Sources/`：`AppDelegate`、`LighthopViewController`（嵌入 `NativeShell.NshAppView`，同步 `beginBackgroundTask` 输入重置）与 `LighthopVideoComponent`（遵循 `NshComponent`，注册 `"lighthop.video"` 与完整直点/触控板 UIKit 手势）。
 
 ## 构建与隔离验证
 
@@ -36,4 +36,4 @@ node scripts/verify-mobile-isolation.mjs \
   --lib build/mobile-android/cmake-arm64-v8a/liblighthop_jni.so
 ```
 
-构建脚本下载并校验官方 NSH `v0.6.1` 嵌入归档 SHA-256 到已忽略的 `build/cache/`，仓库不提交二进制 SDK。`scripts/build-mobile-android.sh` 默认以 `ANDROID_SIGN_MODE=debug` 输出调试包 `lighthop-mobile-debug.apk`；`v*` tag 发布由 `.kiln/workflows/release.yml` 的独立 `android-apk` 任务（`cache: false`、仓库级 `android-release` 环境）先以 `ANDROID_SIGN_MODE=unsigned` 结合 Git tag 推导 `versionName` 与单调确定性 `versionCode`（`MAJOR*10000000 + MINOR*100000 + PATCH*100 + STAGE`，同版本重编一致），再在仅注入签名凭据 `env:` 的步骤中通过 `ANDROID_SIGN_MODE=sign-only` 解码临时 PKCS12 密钥库、启用 APK Signature Scheme v2/v3 签名、立即清理临时密钥，并以 `apksigner verify --verbose --print-certs` 强制核对证书 SHA-256 与 `ANDROID_CERT_SHA256`、包名 `dev.lighthop.mobile` 及版本字段一致（失败立即阻断发布，禁止回退 Debug 签名）。架构取舍见[移动端主控专用薄宿主决策笔记](../.agents/notes/implemented/architecture/2026-12-25-mobile-controller-only-embed-hosts.md)。
+构建脚本下载并校验官方 NSH `v0.6.1` 嵌入归档 SHA-256 到已忽略的 `build/cache/`，仓库不提交二进制 SDK。`verify-mobile-isolation.mjs` 使用 `nm --defined-only` 扫描导出符号并拒绝 `RECORD_AUDIO` / `NSMicrophoneUsageDescription` 等采集权限与符号。`scripts/build-mobile-android.sh` 默认以 `ANDROID_SIGN_MODE=debug` 输出调试包 `lighthop-mobile-debug.apk`；`v*` tag 发布由 `.kiln/workflows/release.yml` 的独立 `android-apk` 任务（`cache: false`、仓库级 `android-release` 环境）先以 `ANDROID_SIGN_MODE=unsigned` 结合 Git tag 推导 `versionName` 与单调确定性 `versionCode`（`MAJOR*10000000 + MINOR*100000 + PATCH*100 + STAGE`，同版本重编一致），再在仅注入签名凭据 `env:` 的步骤中通过 `ANDROID_SIGN_MODE=sign-only` 解码临时 PKCS12 密钥库、启用 APK Signature Scheme v2/v3 签名、立即清理临时密钥，并以 `apksigner verify --verbose --print-certs` 强制核对证书 SHA-256 与 `ANDROID_CERT_SHA256`、包名 `dev.lighthop.mobile` 及版本字段一致（失败立即阻断发布，禁止回退 Debug 签名）。架构取舍见[移动端主控专用薄宿主决策笔记](../.agents/notes/implemented/architecture/2026-12-25-mobile-controller-only-embed-hosts.md)。

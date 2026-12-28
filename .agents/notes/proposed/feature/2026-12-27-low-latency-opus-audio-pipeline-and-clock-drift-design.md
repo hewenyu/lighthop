@@ -1,36 +1,40 @@
-# Agent Note: Low-latency Opus audio pipeline with adaptive fractional resampling over blocking A/V master-clock stalls
+# Agent Note: OPUS_APPLICATION_AUDIO and buffer-level PI drift control over RESTRICTED_LOWDELAY and video-PTS resampling
 
 Status: proposed
 
 ## Problem
 
-`core/` 已集成 `opus-1.6.1`（48kHz `OpusCodec`），但尚未接通系统音频环回采集、网络发送、抖动缓冲与播放链路，旧前端也曾存在无法停采停编的假静音开关。远程桌面同时承载键鼠与实时视频，可靠重传会造成音频队头阻塞，而以音频时钟阻塞视频帧会恶化交互跟手度。
+`core/` 已集成 `opus-1.6.1`（48kHz `OpusCodec`），但尚未接通环回采集、网络发送、抖动缓冲与播放链路。早期草案选用 `OPUS_APPLICATION_RESTRICTED_LOWDELAY` 与视频 `pts_us` 驱动重采样：前者禁用 SILK 并破坏 LBRR 带内 FEC/DTX；后者受 CPU 回读抖动污染易致变调咔嗒；可靠重传会造成队头阻塞，而以音频时钟阻塞视频帧会恶化交互延迟。
 
 ## Proposal
 
-在不改变 Wire v1 外层格式的前提下，沿单轨 `PriorityMux` 接入五层低延迟端到端加密音频：
+不改动 Wire v1 外层格式，按六项契约接入端到端加密音频：
 
-1. **环回采集归一化（48kHz stereo）**：Windows 用 WASAPI loopback，macOS 用 ScreenCaptureKit（planar `float32` 转 packed），Linux 用 PipeWire/PulseAudio monitor；原生采样率非 48kHz 时经轻量多相重采样统一。
-2. **`OpusCodec` 低延迟编码**：采用 `OPUS_APPLICATION_RESTRICTED_LOWDELAY`，`gaming` 用 10ms、`office` 用 20ms 帧长，开启 in-band FEC 与静音 DTX，`64–128 kbps` 自适应码率。
-3. **不可靠音频车道**：在 `PriorityMux` 内新增音频车道，优先级 `ControlInput > UnreliableMotion > Audio > VideoFragment > BulkClipboard`；不重传，单包丢失交给 FEC 与 PLC，避免阻塞输入或视频。
-4. **抖动缓冲与分数重采样**：收包经无锁 SPSC 环送入原生播放回调（WASAPI / `AudioUnit` / ALSA-PipeWire / `AAudio` / `AVAudioEngine`）。缓冲目标 `25ms`、上限 `45ms`，按 `AvSyncCoordinator` 漂移测量做 `±0.5%` 分数重采样平滑追平，绝不阻塞视频渲染。
-5. **端到端真静音**：主控 `muted` 时立即将本地输出置零，并经 `DesktopStream` 控制请求通知被控端暂停采集与编码以节省 CPU 与带宽；恢复时唤醒并重置水位。
+1. **编码与 PLC 基础（已落地）**：[audio_codec.cpp](../../../../core/src/audio_codec.cpp) 已改用 `OPUS_APPLICATION_AUDIO`、Float32（`encode_float`/`decode_float`）与显式 CELT 丢包补偿（`decode_plc`/`decode_plc_float`）。相比 `RESTRICTED_LOWDELAY`，48kHz 下仅增 `4ms` 前瞻（`6.5ms`/`312` vs `2.5ms`/`120` 样本），保留 SILK/CELT 混合、LBRR FEC 与 DTX。因 `decode`/`decode_float` 拒绝空包，PLC 须显式调用 `decode_plc*`。采集端后续叠加 RMS 静音门控。[dependencies.cmake](../../../../core/cmake/dependencies.cmake) 已将 `OPUS_DISABLE_INTRINSICS` 收缩为 `if(IOS OR ANDROID)`。
+2. **采集与隔离（48kHz stereo）**：Windows 用 WASAPI loopback；macOS 复用单个 `SCStream` 接收 planar `float32` 转 packed，避免双流触发 TCC 与抖动；Linux 运行时 `dlopen` PipeWire/PulseAudio monitor，缺失则降级无音频。移动端不声明 `RECORD_AUDIO`/`NSMicrophoneUsageDescription`，零采集符号。
+3. **解耦 `pump_thread_`**：新增独立泵线程，将 1080p 解码、约 `8.3MB` 拷贝与剪贴板锁隔离出音频实时调度。
+4. **4 车道步进 `PriorityMux` 与 `16B AudioFrameHeaderV1`**：基于现有 `ControlInput`/`BulkClipboard`/`UnreliableMotion`/`UnreliableMedia` 与 `next_wakeup_ms()` 扩展 4 车道步进（`ControlInput > UnreliableMotion > Audio > VideoFragment > BulkClipboard`），音频不重传。拟定 `16B` 大端 `AudioFrameHeaderV1` 承载序号、时长、格式与静音/FEC 标志。
+5. **Audio-Master-Clock 与 PI 漂移控制**：以播放设备时钟为基准，脱离视频 `pts_us`。缓冲按 `2–5s` 水位经 PI 控制器在 `±0.2%` 内做分数重采样追平漂移，视频渲染零阻塞。
+6. **提案 C ABI `lh_engine_read_audio_pcm`**：拟在 [lighthop_core.h](../../../../core/include/lighthop_core.h) 尾部追加（**尚未实现**），供原生播放回调从无锁 SPSC 环拉取 Float32 PCM。静音时 50ms 内本地归零并通知被控停采停编。
 
 ## Alternatives considered
 
-- **用可靠重传通道承载音频。** Rejected: 重传延迟叠加抖动会造成持续积压与断音。
-- **按传统播放器用音频时钟阻塞/丢弃桌面视频帧。** Rejected: 远程桌面优先保证输入与画面跟手度，微调重采样对人耳无感且视频零阻塞。
-- **仅在主控单侧静音。** Rejected: 被控端继续采集编码浪费算力与带宽。
+- **继续用 `RESTRICTED_LOWDELAY`。** Rejected: 禁用 SILK 损失 LBRR FEC/DTX，省 `4ms` 得不偿失。
+- **空包隐式触发 PLC。** Rejected: 破坏坏包拒绝契约，显式 `decode_plc`/`decode_plc_float` 更安全。
+- **视频 `pts_us` 驱动重采样。** Rejected: CPU 回读抖动会导致音频变调。
+- **可靠通道传输音频或阻塞视频。** Rejected: 分别导致队头阻塞与交互滞后。
+- **macOS 双 `SCStream` 或 Linux 静态链接 PipeWire。** Rejected: 分别增加权限开销与削弱无音频环境兼容性。
 
 ## Acceptance criteria
 
-- Windows/macOS/Linux 被控端稳定采集 48kHz 音频，44.1kHz/96kHz 设备重采样无爆音。
-- 局域网 `gaming` 档位延迟 ≤ 60ms，1% 丢包经 FEC/PLC 无明显断音，不抢占输入车道。
-- 连续 1 小时 `±100ppm` 时钟漂移下，缓冲稳定在 `25ms ± 10ms` 且不阻塞视频。
-- 静音 50ms 内本地归零且被控停止发包；`LIGHTHOP_CONTROLLER_ONLY=ON` 零采集符号。
+- 桌面三端稳定输出 48kHz stereo Float32，macOS 单 `SCStream` 无二次弹窗。
+- 高负载视频与剪贴板并发下，`pump_thread_` 维持音频抖动小于单帧周期。
+- 局域网 `gaming` 延迟 ≤ 60ms，1% 丢包下 FEC/`decode_plc_float` 无明显断音，RMS 静音门控与双向静音 50ms 内归零停发。
+- 1 小时 `±100ppm` 漂移下 PI 比率收敛于 `±0.2%`，视频零阻塞。
+- `LIGHTHOP_CONTROLLER_ONLY=ON` 与移动端零采集符号且无麦克风权限。
 
 ## Risks
 
-- **Linux 后端差异**：无 PipeWire 环境需优雅降级为无音频会话并如实上报。
-- **macOS TCC 权限耦合**：系统音频复用屏幕录制权限，须避免权限变更中断视频流。
-- **极端 Wi-Fi 抖动**：超 `45ms` 时需平滑扩缩缓冲避免咔嗒声。
+- **`4ms` 额外前瞻**：须纳入总延迟预算，配合 `10ms` 帧长控延。
+- **Linux `dlopen` ABI 差异**：运行时验签失败须安全降级。
+- **极端 Wi-Fi 抖动**：超 `±0.2%` 时须淡入淡出扩缩缓冲避免咔嗒。

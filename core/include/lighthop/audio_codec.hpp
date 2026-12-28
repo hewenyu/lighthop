@@ -28,9 +28,16 @@ public:
 
     int sample_rate() const noexcept { return sample_rate_; }
     int channels() const noexcept { return channels_; }
+    int lookahead_samples() const noexcept;
 
     lh_error_t encode(
         std::span<const std::int16_t> pcm,
+        int frame_size_per_channel,
+        std::vector<std::uint8_t>& out_packet
+    );
+
+    lh_error_t encode_float(
+        std::span<const float> pcm,
         int frame_size_per_channel,
         std::vector<std::uint8_t>& out_packet
     );
@@ -39,6 +46,22 @@ public:
         std::span<const std::uint8_t> packet,
         int frame_size_per_channel,
         std::vector<std::int16_t>& out_pcm
+    );
+
+    lh_error_t decode_float(
+        std::span<const std::uint8_t> packet,
+        int frame_size_per_channel,
+        std::vector<float>& out_pcm
+    );
+
+    lh_error_t decode_plc(
+        int frame_size_per_channel,
+        std::vector<std::int16_t>& out_pcm
+    );
+
+    lh_error_t decode_plc_float(
+        int frame_size_per_channel,
+        std::vector<float>& out_pcm
     );
 
 private:

@@ -21,8 +21,9 @@ services:
       - lighthop-server-data:/var/lib/lighthop
     tmpfs:
       - /tmp:uid=65532,gid=65532,mode=1777
-      - /run/lighthop:uid=65532,gid=65532,mode=0700
     read_only: true
+    cap_drop:
+      - ALL
     security_opt:
       - no-new-privileges:true
     healthcheck:
@@ -42,14 +43,17 @@ services:
       dockerfile: deploy/Dockerfile
     command: ["relay", "serve", "--config", "/etc/lighthop/relay.json"]
     ports:
-      - "${LIGHTHOP_RELAY_BIND:-127.0.0.1}:${LIGHTHOP_RELAY_TCP_PORT:-9443}:9443/tcp"
-      - "${LIGHTHOP_RELAY_BIND:-127.0.0.1}:${LIGHTHOP_RELAY_UDP_PORT:-9444}:9444/udp"
+      # Bound to all interfaces for external clients; mount fullchain.pem/privkey.pem in LIGHTHOP_TLS_DIR (./tls).
+      - "${LIGHTHOP_RELAY_BIND:-0.0.0.0}:${LIGHTHOP_RELAY_TCP_PORT:-9443}:9443/tcp"
+      - "${LIGHTHOP_RELAY_BIND:-0.0.0.0}:${LIGHTHOP_RELAY_UDP_PORT:-9444}:9444/udp"
     volumes:
       - "${LIGHTHOP_RELAY_CONFIG:-./relay.json}:/etc/lighthop/relay.json:ro"
       - "${LIGHTHOP_TLS_DIR:-./tls}:/etc/lighthop/tls:ro"
     tmpfs:
       - /tmp:uid=65532,gid=65532,mode=1777
     read_only: true
+    cap_drop:
+      - ALL
     security_opt:
       - no-new-privileges:true
     healthcheck:

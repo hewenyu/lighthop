@@ -1,4 +1,4 @@
-import { Image, Scroll, signal, Text, View, windowSize, type JSX } from "nsh";
+import { effect, Image, Scroll, signal, Text, View, windowSize, type JSX } from "nsh";
 import { Action, Icon, IconButton, Notice, Panel, Status, Wordmark } from "./Design";
 import { HostPermissionGuide } from "./HostPermissionGuide";
 import type {
@@ -123,6 +123,19 @@ export function TrustPrompt(props: {
   disabled: boolean;
 }) {
   const checked = signal(false);
+  const promptKey = () => [
+    props.alert.targetDeviceId,
+    props.alert.expectedPubkeyHex,
+    props.alert.receivedPubkeyHex,
+  ].join("\n");
+  let lastPromptKey = promptKey();
+  effect(() => {
+    const nextKey = promptKey();
+    if (nextKey !== lastPromptKey) {
+      lastPromptKey = nextKey;
+      checked.set(false);
+    }
+  });
   return (
     <Scroll class="flex-1" contentClass="grow justify-center items-center px-6 py-8">
       <View testID="tofu-modal" class="w-full max-w-[500px]">

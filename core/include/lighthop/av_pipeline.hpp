@@ -96,6 +96,7 @@ public:
     );
 
     std::optional<PliRequest> poll_timeout_pli(std::uint64_t now_us);
+    void reset() noexcept;
     std::size_t incomplete_frame_count() const noexcept { return frames_.size(); }
     std::uint64_t dropped_invalid_count() const noexcept { return dropped_invalid_; }
     std::uint64_t pli_emitted_count() const noexcept { return pli_emitted_; }
@@ -115,6 +116,8 @@ private:
     std::optional<PliRequest> maybe_emit_pli(std::uint32_t frame_id, std::uint64_t now_us);
 
     std::map<std::uint32_t, IncompleteFrame> frames_;
+    std::uint32_t max_completed_frame_id_ = 0;
+    bool has_completed_frame_ = false;
     std::uint64_t last_pli_us_ = 0;
     bool has_emitted_pli_ = false;
     std::uint64_t dropped_invalid_ = 0;

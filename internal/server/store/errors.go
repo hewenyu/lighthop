@@ -19,6 +19,7 @@ var (
 	ErrTokenReplayed     = errors.New("store: refresh token replayed")
 	ErrUserInactive      = errors.New("store: user inactive or credentials changed")
 	ErrDeviceKeyConflict = errors.New("store: device public key immutable")
+	ErrDeviceRevoked     = errors.New("store: revoked device key cannot be reused")
 	ErrForbidden         = errors.New("store: forbidden")
 )
 

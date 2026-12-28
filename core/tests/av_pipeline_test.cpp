@@ -143,6 +143,65 @@ int main() {
         CHECK(reasm.dropped_invalid_count() == 4u);
     }
 
+    // 6. Late fragments for already-completed frames must not create ghost frames or fake NACKs (wrap-safe uint32_t).
+    {
+        av::VideoFragmenter frag;
+        av::VideoReassembler reasm;
+        const auto rgba = av::SyntheticAvBackend::generate_code_grid_rgba(128, 72, 2, false);
+        const auto f9 = av::SyntheticAvBackend::encode_synthetic_frame(
+            9u, 9000u, av::VideoCodec::H264_420, 128, 72, rgba, true, false);
+        const auto f10 = av::SyntheticAvBackend::encode_synthetic_frame(
+            10u, 10000u, av::VideoCodec::H264_420, 128, 72, rgba, true, false);
+        const auto p9 = frag.fragment(f9);
+        const auto p10 = frag.fragment(f10);
+        CHECK(p9.size() >= 3u && p10.size() >= 3u);
+
+        av::VideoFrame out{};
+        std::vector<av::NackRequest> nacks;
+        for (const auto& p : p10) {
+            (void)reasm.ingest(p, 10000u, out, nacks);
+        }
+        CHECK(out.frame_id == 10u);
+        nacks.clear();
+        CHECK(reasm.ingest(p10[2], 15000u, out, nacks) == av::ReassemblyStatus::Duplicate);
+        CHECK(reasm.incomplete_frame_count() == 0u);
+        CHECK(nacks.empty());
+        CHECK(reasm.ingest(p9[2], 16000u, out, nacks) == av::ReassemblyStatus::Duplicate);
+        CHECK(reasm.incomplete_frame_count() == 0u);
+        CHECK(nacks.empty());
+        CHECK(!reasm.poll_timeout_pli(500000u).has_value());
+
+        av::VideoFrame w_prev{};
+        w_prev.frame_id = 0xFFFFFFFEu;
+        w_prev.pts_us = 1u;
+        w_prev.codec = av::VideoCodec::H264_420;
+        w_prev.bitstream.assign(64u, 0x11u);
+        av::VideoFrame w_max = w_prev;
+        w_max.frame_id = 0xFFFFFFFFu;
+        av::VideoFrame w_zero = w_prev;
+        w_zero.frame_id = 0u;
+        const auto pw_prev = frag.fragment(w_prev);
+        const auto pw_max = frag.fragment(w_max);
+        const auto pw_zero = frag.fragment(w_zero);
+        av::VideoReassembler wrap_reasm;
+        CHECK(wrap_reasm.ingest(pw_max[0], 1000u, out, nacks) == av::ReassemblyStatus::Complete);
+        CHECK(wrap_reasm.ingest(pw_prev[0], 1001u, out, nacks) == av::ReassemblyStatus::Duplicate);
+        CHECK(wrap_reasm.ingest(pw_max[0], 1002u, out, nacks) == av::ReassemblyStatus::Duplicate);
+        CHECK(wrap_reasm.ingest(pw_zero[0], 1003u, out, nacks) == av::ReassemblyStatus::Complete);
+        CHECK(wrap_reasm.ingest(pw_max[0], 1004u, out, nacks) == av::ReassemblyStatus::Duplicate);
+        CHECK(wrap_reasm.incomplete_frame_count() == 0u);
+
+        reasm.reset();
+        const auto f1 = av::SyntheticAvBackend::encode_synthetic_frame(
+            1u, 1000u, av::VideoCodec::H264_420, 128, 72, rgba, true, false);
+        const auto p1 = frag.fragment(f1);
+        for (const auto& p : p1) {
+            (void)reasm.ingest(p, 2000u, out, nacks);
+        }
+        CHECK(out.frame_id == 1u);
+        CHECK(reasm.incomplete_frame_count() == 0u);
+    }
+
     std::puts("av_pipeline_test: ok");
     return 0;
 }

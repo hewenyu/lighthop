@@ -5,6 +5,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/subtle"
+	"crypto/tls"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
@@ -14,6 +15,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -27,8 +29,87 @@ import (
 const (
 	wssQueueCap            = 64
 	wssWriteTimeout        = 1500 * time.Millisecond
+	wssInitialBindTimeout  = 5 * time.Second
 	wssMaxConsecutiveDrops = 256
+	minMaxWSSConns         = 128
 )
+
+type certReloader struct {
+	certFile    string
+	keyFile     string
+	logger      *slog.Logger
+	mu          sync.RWMutex
+	cert        *tls.Certificate
+	certModTime time.Time
+	keyModTime  time.Time
+	certSize    int64
+	keySize     int64
+}
+
+func newCertReloader(certFile, keyFile string, logger *slog.Logger) (*certReloader, error) {
+	certInfo, err := os.Stat(certFile)
+	if err != nil {
+		return nil, fmt.Errorf("stat tls cert %s: %w", certFile, err)
+	}
+	keyInfo, err := os.Stat(keyFile)
+	if err != nil {
+		return nil, fmt.Errorf("stat tls key %s: %w", keyFile, err)
+	}
+	cert, err := tls.LoadX509KeyPair(certFile, keyFile)
+	if err != nil {
+		return nil, fmt.Errorf("load tls key pair: %w", err)
+	}
+	return &certReloader{
+		certFile:    certFile,
+		keyFile:     keyFile,
+		logger:      logger,
+		cert:        &cert,
+		certModTime: certInfo.ModTime(),
+		keyModTime:  keyInfo.ModTime(),
+		certSize:    certInfo.Size(),
+		keySize:     keyInfo.Size(),
+	}, nil
+}
+
+func (r *certReloader) getCertificate(*tls.ClientHelloInfo) (*tls.Certificate, error) {
+	certInfo, err1 := os.Stat(r.certFile)
+	keyInfo, err2 := os.Stat(r.keyFile)
+
+	r.mu.RLock()
+	cached := r.cert
+	unchanged := err1 == nil && err2 == nil &&
+		certInfo.ModTime().Equal(r.certModTime) &&
+		keyInfo.ModTime().Equal(r.keyModTime) &&
+		certInfo.Size() == r.certSize &&
+		keyInfo.Size() == r.keySize
+	r.mu.RUnlock()
+
+	if err1 != nil || err2 != nil || unchanged {
+		return cached, nil
+	}
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if certInfo.ModTime().Equal(r.certModTime) &&
+		keyInfo.ModTime().Equal(r.keyModTime) &&
+		certInfo.Size() == r.certSize &&
+		keyInfo.Size() == r.keySize {
+		return r.cert, nil
+	}
+	next, err := tls.LoadX509KeyPair(r.certFile, r.keyFile)
+	if err != nil {
+		if r.logger != nil {
+			r.logger.Warn("tls certificate reload failed; keeping cached certificate", "err", err)
+		}
+		return r.cert, nil
+	}
+	r.cert = &next
+	r.certModTime = certInfo.ModTime()
+	r.keyModTime = keyInfo.ModTime()
+	r.certSize = certInfo.Size()
+	r.keySize = keyInfo.Size()
+	return r.cert, nil
+}
 
 type Stats struct {
 	ActiveSessions         int    `json:"active_sessions"`
@@ -44,11 +125,11 @@ type Stats struct {
 type ServerOption func(*serverOpts)
 
 type serverOpts struct {
-	logger   *slog.Logger
-	clock    func() time.Time
-	udpAddr  string
-	wssAddr  string
-	useWSS   bool
+	logger  *slog.Logger
+	clock   func() time.Time
+	udpAddr string
+	wssAddr string
+	useWSS  bool
 }
 
 func WithLogger(logger *slog.Logger) ServerOption {
@@ -77,6 +158,44 @@ type wssEndpoint struct {
 	once   sync.Once
 	drops  atomic.Uint64
 	sender netip.AddrPort
+
+	bindMu    sync.Mutex
+	bound     bool
+	boundTag  [16]byte
+	boundRole byte
+}
+
+func (e *wssEndpoint) binding() ([16]byte, byte, bool) {
+	e.bindMu.Lock()
+	defer e.bindMu.Unlock()
+	return e.boundTag, e.boundRole, e.bound
+}
+
+func (e *wssEndpoint) isBound() bool {
+	e.bindMu.Lock()
+	defer e.bindMu.Unlock()
+	return e.bound
+}
+
+func (e *wssEndpoint) setBinding(tag [16]byte, role byte) {
+	e.bindMu.Lock()
+	e.bound = true
+	e.boundTag = tag
+	e.boundRole = role
+	e.bindMu.Unlock()
+}
+
+func (e *wssEndpoint) clearBinding() ([16]byte, byte, bool) {
+	e.bindMu.Lock()
+	defer e.bindMu.Unlock()
+	if !e.bound {
+		return [16]byte{}, 0, false
+	}
+	tag, role := e.boundTag, e.boundRole
+	e.bound = false
+	e.boundTag = [16]byte{}
+	e.boundRole = 0
+	return tag, role, true
 }
 
 func newWSSEndpoint(conn *ws.Conn) *wssEndpoint {
@@ -147,9 +266,7 @@ func (e *wssEndpoint) writeLoop() {
 			if err := e.conn.WriteMessageTimeout(ws.OpcodeBinary, msg, wssWriteTimeout); err != nil {
 				return
 			}
-			if len(e.queue) == 0 {
-				e.drops.Store(0)
-			}
+			e.drops.Store(0)
 		}
 	}
 }
@@ -164,6 +281,7 @@ type RelayServer struct {
 	sessions      *sessionTable
 	globalLimiter *TokenBucket
 	stunLimiter   *IPLimiter
+	maxWSSConns   int
 
 	udpConn    *net.UDPConn
 	httpLn     net.Listener
@@ -171,6 +289,7 @@ type RelayServer struct {
 
 	wssMu    sync.Mutex
 	wssConns map[*wssEndpoint]struct{}
+	wssCount int
 	stopped  bool
 
 	forwardedFrames        atomic.Uint64
@@ -266,8 +385,9 @@ func NewRelayServer(cfg Config, opts ...ServerOption) (*RelayServer, error) {
 		cookieSecret:  secret,
 		ticketPub:     ticketPub,
 		sessions:      newSessionTable(maxSess, maxPerOwner, halfOpen, idle, cfg.SessionMaxBps),
-		globalLimiter: NewTokenBucket(cfg.GlobalMaxBps/8, 0, clock()),
+		globalLimiter: NewTokenBucket(bpsToBytesPerSec(cfg.GlobalMaxBps), 0, clock()),
 		stunLimiter:   NewIPLimiter(20, 40, 32768),
+		maxWSSConns:   max(minMaxWSSConns, 2*maxSess),
 		udpConn:       uc,
 		httpLn:        httpLn,
 		wssConns:      make(map[*wssEndpoint]struct{}),
@@ -315,7 +435,16 @@ func (s *RelayServer) Serve(ctx context.Context) error {
 	go func() {
 		var err error
 		if s.cfg.TLSCertFile != "" && s.cfg.TLSKeyFile != "" {
-			err = s.httpServer.ServeTLS(s.httpLn, s.cfg.TLSCertFile, s.cfg.TLSKeyFile)
+			reloader, rerr := newCertReloader(s.cfg.TLSCertFile, s.cfg.TLSKeyFile, s.logger)
+			if rerr != nil {
+				errCh <- rerr
+				return
+			}
+			tlsCfg := &tls.Config{
+				MinVersion:     tls.VersionTLS12,
+				GetCertificate: reloader.getCertificate,
+			}
+			err = s.httpServer.Serve(tls.NewListener(s.httpLn, tlsCfg))
 		} else {
 			err = s.httpServer.Serve(s.httpLn)
 		}
@@ -433,6 +562,15 @@ func (s *RelayServer) handleHealthz(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (s *RelayServer) handleWSS(w http.ResponseWriter, r *http.Request) {
+	s.wssMu.Lock()
+	if s.stopped || s.wssCount >= s.maxWSSConns {
+		s.wssMu.Unlock()
+		http.Error(w, "too many websocket connections", http.StatusServiceUnavailable)
+		return
+	}
+	s.wssCount++
+	s.wssMu.Unlock()
+
 	conn, err := ws.Upgrade(w, r, ws.UpgradeOptions{
 		MaxMessageBytes: wire.MaxFrameBytes,
 		CheckOrigin: func(req *http.Request) bool {
@@ -440,11 +578,15 @@ func (s *RelayServer) handleWSS(w http.ResponseWriter, r *http.Request) {
 		},
 	})
 	if err != nil {
+		s.wssMu.Lock()
+		s.wssCount--
+		s.wssMu.Unlock()
 		return
 	}
 	ep := newWSSEndpoint(conn)
 	s.wssMu.Lock()
 	if s.stopped {
+		s.wssCount--
 		s.wssMu.Unlock()
 		ep.close()
 		return
@@ -454,6 +596,7 @@ func (s *RelayServer) handleWSS(w http.ResponseWriter, r *http.Request) {
 	defer func() {
 		s.wssMu.Lock()
 		delete(s.wssConns, ep)
+		s.wssCount--
 		s.wssMu.Unlock()
 		s.sessions.detachEndpoint(ep)
 		ep.close()
@@ -465,8 +608,19 @@ func (s *RelayServer) handleWSS(w http.ResponseWriter, r *http.Request) {
 		ep.writeLoop()
 	}()
 
+	bindDeadline := time.Now().Add(wssInitialBindTimeout)
 	for {
-		_ = conn.SetReadDeadline(time.Now().Add(s.idleTimeout))
+		nowWall := time.Now()
+		readDeadline := nowWall.Add(s.idleTimeout)
+		if !ep.isBound() {
+			if !nowWall.Before(bindDeadline) {
+				break
+			}
+			if bindDeadline.Before(readDeadline) {
+				readDeadline = bindDeadline
+			}
+		}
+		_ = conn.SetReadDeadline(readDeadline)
 		op, payload, err := conn.ReadMessage()
 		if err != nil {
 			break
@@ -475,7 +629,7 @@ func (s *RelayServer) handleWSS(w http.ResponseWriter, r *http.Request) {
 			break
 		}
 		if _, err := wire.ValidateFrame(payload); err != nil {
-			continue
+			break
 		}
 		s.handleFrame(ep, payload, false, s.clock())
 	}
@@ -568,6 +722,11 @@ func (s *RelayServer) handleBindProof(ep relayEndpoint, hdr wire.Header, payload
 		return
 	}
 
+	failAck := AckBadCookie
+	if mode == BindModePrivate {
+		failAck = AckBadTicket
+	}
+
 	var nonce [16]byte
 	copy(nonce[:], payload[2:18])
 	tsSec := binary.BigEndian.Uint32(payload[18:22])
@@ -575,7 +734,54 @@ func (s *RelayServer) handleBindProof(ep relayEndpoint, hdr wire.Header, payload
 	var secret [16]byte
 	copy(secret[:], payload[54:70])
 
-	if requireCookie {
+	if secret == ([16]byte{}) {
+		s.droppedUnauth.Add(1)
+		s.sendBindAck(ep, hdr.SessionTag, failAck, role)
+		return
+	}
+
+	var (
+		ticketBytes  []byte
+		hasSlotProof bool
+		proof96      []byte
+		slotPK       [ed25519.PublicKeySize]byte
+	)
+	if mode == BindModePublic {
+		switch len(payload) {
+		case BindProofPublicLen:
+		case BindProofPublicSignedLen:
+			hasSlotProof = true
+			proof96 = payload[BindProofPublicLen:BindProofPublicSignedLen]
+		default:
+			s.droppedUnauth.Add(1)
+			s.sendBindAck(ep, hdr.SessionTag, AckBadCookie, role)
+			return
+		}
+	} else {
+		switch {
+		case len(payload) == BindProofPublicLen:
+		case len(payload) >= BindProofPrivateMin:
+			tLen := int(binary.BigEndian.Uint16(payload[70:72]))
+			if 72+tLen == len(payload) {
+				ticketBytes = payload[72 : 72+tLen]
+			} else if 72+tLen+BindProofSlotProofLen == len(payload) {
+				ticketBytes = payload[72 : 72+tLen]
+				hasSlotProof = true
+				proof96 = payload[72+tLen : 72+tLen+BindProofSlotProofLen]
+			} else {
+				s.droppedBadTicket.Add(1)
+				s.sendBindAck(ep, hdr.SessionTag, AckBadTicket, role)
+				return
+			}
+		default:
+			s.droppedBadTicket.Add(1)
+			s.sendBindAck(ep, hdr.SessionTag, AckBadTicket, role)
+			return
+		}
+	}
+
+	// Signed slot proofs always verify the server-issued cookie on both UDP and WSS to block cross-transport replay.
+	if requireCookie || hasSlotProof {
 		nowSec := now.Unix()
 		diff := nowSec - int64(tsSec)
 		if diff < -5 || diff > BindCookieTTLSec {
@@ -591,28 +797,51 @@ func (s *RelayServer) handleBindProof(ep relayEndpoint, hdr wire.Header, payload
 		}
 	}
 
+	if hasSlotProof {
+		var ok bool
+		slotPK, ok = verifySlotProof(hdr.SessionTag, payload[:BindProofPublicLen], secret, proof96)
+		if !ok {
+			s.droppedUnauth.Add(1)
+			s.sendBindAck(ep, hdr.SessionTag, failAck, role)
+			return
+		}
+	}
+
 	ownerKey := "ip:" + normalizeAddrKey(ep.udpAddr().Addr()).String()
-	var ticketMaxBps int64
+	var (
+		ticketMaxBps   int64
+		ticketVerified bool
+		ticketExp      time.Time
+	)
 
 	if mode == BindModePrivate {
-		// Permit NAT port/WSS rebind on an already-bound slot using its 128-bit slot_secret even after the initial ticket expires.
-		if existingOwner, existingBps, ok := s.sessions.matchesBoundSlot(hdr.SessionTag, mode, role, secret); ok {
+		existingOwner, existingBps, existingExp, withinGrace, matched := s.sessions.matchesBoundSlot(hdr.SessionTag, mode, role, secret, now)
+		if matched && withinGrace {
 			ownerKey = existingOwner
 			ticketMaxBps = existingBps
+			ticketExp = existingExp
+			if len(ticketBytes) > 0 && !existingExp.IsZero() && now.After(existingExp) {
+				if claims, err := ticket.Verify(s.ticketPub, string(ticketBytes), s.cfg.RelayID, now); err == nil {
+					if sessID, serr := ticket.ParseSessionIDHex(claims.SessionIDHex); serr == nil && sessID == hdr.SessionTag {
+						wantRole := ticket.RoleController
+						if role == RoleHost {
+							wantRole = ticket.RoleHost
+						}
+						if claims.Role == wantRole && subtle.ConstantTimeCompare([]byte("user:"+claims.UserHash), []byte(existingOwner)) == 1 {
+							ticketVerified = true
+							ticketExp = time.UnixMilli(claims.ExpMs).UTC()
+							ticketMaxBps = claims.MaxBps
+						}
+					}
+				}
+			}
 		} else {
-			if len(payload) < BindProofPrivateMin {
+			if len(ticketBytes) == 0 {
 				s.droppedBadTicket.Add(1)
 				s.sendBindAck(ep, hdr.SessionTag, AckBadTicket, role)
 				return
 			}
-			tLen := int(binary.BigEndian.Uint16(payload[70:72]))
-			if tLen == 0 || 72+tLen != len(payload) {
-				s.droppedBadTicket.Add(1)
-				s.sendBindAck(ep, hdr.SessionTag, AckBadTicket, role)
-				return
-			}
-			tok := string(payload[72:])
-			claims, err := ticket.Verify(s.ticketPub, tok, s.cfg.RelayID, now)
+			claims, err := ticket.Verify(s.ticketPub, string(ticketBytes), s.cfg.RelayID, now)
 			if err != nil {
 				s.droppedBadTicket.Add(1)
 				s.sendBindAck(ep, hdr.SessionTag, AckBadTicket, role)
@@ -635,10 +864,12 @@ func (s *RelayServer) handleBindProof(ep relayEndpoint, hdr wire.Header, payload
 			}
 			ownerKey = "user:" + claims.UserHash
 			ticketMaxBps = claims.MaxBps
+			ticketVerified = true
+			ticketExp = time.UnixMilli(claims.ExpMs).UTC()
 		}
 	}
 
-	status := s.sessions.bind(hdr.SessionTag, mode, role, secret, ep, ownerKey, ticketMaxBps, now)
+	status := s.sessions.bindWithProof(hdr.SessionTag, mode, role, secret, hasSlotProof, slotPK, ep, ownerKey, ticketMaxBps, ticketVerified, ticketExp, now)
 	s.sendBindAck(ep, hdr.SessionTag, status, role)
 }
 

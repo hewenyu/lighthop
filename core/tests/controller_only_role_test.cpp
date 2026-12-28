@@ -178,13 +178,30 @@ int main() {
     CHECK(r_reset.find("\"reset\":true") != std::string::npos);
 
     send_masked_text_frame(s, "{\"v\":1,\"id\":2,\"method\":\"host.start\",\"params\":{}}");
-    const std::string r_host = recv_rpc_reply(s, 2);
-#if defined(LH_CONTROLLER_ONLY) && LH_CONTROLLER_ONLY
-    CHECK(r_host.find("ERR_UNSUPPORTED_ROLE") != std::string::npos);
-    CHECK(r_host.find("-17") != std::string::npos);
-#else
-    CHECK(r_host.find("\"hosting\":true") != std::string::npos);
+    const std::string r_host_start = recv_rpc_reply(s, 2);
+    CHECK(r_host_start.find("\"error\"") != std::string::npos);
+    CHECK(r_host_start.find("unknown method") != std::string::npos);
+
+    send_masked_text_frame(s, "{\"v\":1,\"id\":3,\"method\":\"host.enable\",\"params\":{\"enabled\":true}}");
+    const std::string r_host_enable = recv_rpc_reply(s, 3);
+    CHECK(r_host_enable.find("\"error\"") != std::string::npos);
+    CHECK(r_host_enable.find("unknown method") != std::string::npos);
+
+    send_masked_text_frame(s, "{\"v\":1,\"id\":4,\"method\":\"engine.status\",\"params\":{}}");
+    const std::string r_status = recv_rpc_reply(s, 4);
+    const bool host_supported = r_status.find("\"hostSupported\":true") != std::string::npos;
+#ifdef LH_CONTROLLER_ONLY
+    CHECK(!host_supported);
 #endif
+
+    send_masked_text_frame(s, "{\"v\":1,\"id\":5,\"method\":\"devices.set_host_enabled\",\"params\":{\"enabled\":true}}");
+    const std::string r_set_host = recv_rpc_reply(s, 5);
+    CHECK(r_set_host.find("\"error\"") != std::string::npos);
+    if (!host_supported) {
+        CHECK(r_set_host.find("-17") != std::string::npos);
+    } else {
+        CHECK(r_set_host.find("-8") != std::string::npos);
+    }
 
     close_sock(s);
     CHECK(lh_ipc_stop(engine) == LH_OK);

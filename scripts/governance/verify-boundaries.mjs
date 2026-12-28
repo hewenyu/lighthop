@@ -572,11 +572,70 @@ function checkGoDependencies(root, ledger, failures) {
   }
 }
 
-function checkNpmDependencies(root, files, failures) {
+function collectLockV1Deps(depsObj, out) {
+  if (!depsObj || typeof depsObj !== 'object' || Array.isArray(depsObj)) return
+  for (const [pkgName, entry] of Object.entries(depsObj)) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue
+    const version = typeof entry.version === 'string' ? entry.version.trim() : ''
+    out.push({ name: pkgName, version })
+    if (entry.dependencies) collectLockV1Deps(entry.dependencies, out)
+  }
+}
+
+function collectLockfileDependencies(lock) {
+  const deps = []
+  const hasPackages = lock.packages && typeof lock.packages === 'object' && !Array.isArray(lock.packages)
+  let nonRootPackages = 0
+  if (hasPackages) {
+    for (const [key, entry] of Object.entries(lock.packages)) {
+      if (key === '') continue
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue
+      if (entry.link === true && typeof entry.resolved === 'string' && !/^[a-z][a-z0-9+.-]*:/iu.test(entry.resolved)) {
+        continue
+      }
+      const nmIdx = key.lastIndexOf('node_modules/')
+      if (nmIdx === -1) continue
+      const pkgName = key.slice(nmIdx + 'node_modules/'.length)
+      if (!pkgName) continue
+      nonRootPackages++
+      const version = typeof entry.version === 'string' ? entry.version.trim() : ''
+      deps.push({ name: pkgName, version })
+    }
+  }
+  if ((!hasPackages || nonRootPackages === 0) && lock.dependencies && typeof lock.dependencies === 'object' && !Array.isArray(lock.dependencies)) {
+    collectLockV1Deps(lock.dependencies, deps)
+  }
+  return deps
+}
+
+function checkNpmDependencies(root, files, ledger, failures) {
   for (const path of files) {
     const name = basename(path).toLowerCase()
     if (UNSUPPORTED_LOCKFILES.has(name)) {
       failures.push(`${path}: unsupported lockfile "${name}" is not allowed; use standard JSON package-lock.json`)
+    }
+    if (name === 'package-lock.json') {
+      let lock
+      try {
+        lock = JSON.parse(readFileSync(join(root, path), 'utf8'))
+      } catch (error) {
+        failures.push(`${path}: invalid JSON: ${error.message}`)
+        continue
+      }
+      if (typeof lock !== 'object' || lock === null || Array.isArray(lock)) {
+        failures.push(`${path}: must be a JSON object`)
+        continue
+      }
+      const seen = new Set()
+      for (const dep of collectLockfileDependencies(lock)) {
+        const key = `${dep.name}@${dep.version}`
+        if (seen.has(key)) continue
+        seen.add(key)
+        if (findLedgerEntry(ledger, 'npm', dep.name, dep.version) === undefined) {
+          failures.push(`${path}: npm dependency ${dep.name}@${dep.version || '(no version)'} is not registered in ${LEDGER_PATH}`)
+        }
+      }
+      continue
     }
     if (name !== 'package.json') continue
     let manifest
@@ -665,6 +724,31 @@ function cmakeDependencyVersion(args) {
   return ''
 }
 
+const STANDARD_SYSTEM_LIBS = new Set(['m', 'c', 'dl', 'pthread', 'rt', 'log', 'android', 'z', 'resolv'])
+const FIND_LIBRARY_KEYWORDS = new Set([
+  'HINTS', 'PATHS', 'PATH_SUFFIXES', 'DOC', 'NO_CACHE', 'REQUIRED', 'NO_DEFAULT_PATH',
+  'NO_PACKAGE_ROOT_PATH', 'NO_CMAKE_PATH', 'NO_CMAKE_ENVIRONMENT_PATH',
+  'NO_SYSTEM_ENVIRONMENT_PATH', 'NO_CMAKE_PACKAGE_REGISTRY', 'NO_CMAKE_BUILDS_PATH',
+  'CMAKE_FIND_ROOT_PATH_BOTH', 'ONLY_CMAKE_FIND_ROOT_PATH', 'NO_CMAKE_FIND_ROOT_PATH',
+  'NAMES_PER_DIR', 'REGISTRY_VIEW',
+])
+const PKG_CHECK_OPTIONS = new Set([
+  'REQUIRED', 'QUIET', 'NO_CMAKE_PATH', 'NO_CMAKE_ENVIRONMENT_PATH', 'IMPORTED_TARGET', 'GLOBAL',
+])
+
+function normalizeCmakeLibKey(name) {
+  const lower = name.trim().toLowerCase()
+  return lower.startsWith('lib') && lower.length > 3 ? lower.slice(3) : lower
+}
+
+function findCmakeSystemLedgerEntry(ledger, name) {
+  const target = normalizeCmakeLibKey(name)
+  return ledger.dependencies.find(entry =>
+    entry.ecosystem === 'cmake'
+    && entry.version === 'system'
+    && normalizeCmakeLibKey(entry.name) === target)
+}
+
 function checkCmakeDependencies(root, files, ledger, failures) {
   for (const path of files) {
     const name = basename(path).toLowerCase()
@@ -693,6 +777,41 @@ function checkCmakeDependencies(root, files, ledger, failures) {
       if (pkg === 'Threads' || pkg === 'X11') continue
       if (findLedgerEntry(ledger, 'cmake', pkg, 'system') === undefined) {
         failures.push(`${path}: CMake find_package dependency ${pkg}@system is not registered in ${LEDGER_PATH}`)
+      }
+    }
+    const libCall = /\bfind_library\s*\(([\s\S]*?)\)/giu
+    while ((match = libCall.exec(text)) !== null) {
+      const args = tokenizeCmakeArgs(match[1])
+      if (args.length < 2) continue
+      const candidates = []
+      const namesIdx = args.findIndex((tok, i) => i >= 1 && tok.toUpperCase() === 'NAMES')
+      if (namesIdx !== -1) {
+        for (let i = namesIdx + 1; i < args.length; i++) {
+          if (FIND_LIBRARY_KEYWORDS.has(args[i].toUpperCase())) break
+          candidates.push(args[i])
+        }
+      } else if (!FIND_LIBRARY_KEYWORDS.has(args[1].toUpperCase())) {
+        candidates.push(args[1])
+      }
+      for (const lib of candidates) {
+        if (STANDARD_SYSTEM_LIBS.has(lib.toLowerCase())) continue
+        if (findCmakeSystemLedgerEntry(ledger, lib) === undefined) {
+          failures.push(`${path}: CMake find_library dependency ${lib}@system is not registered in ${LEDGER_PATH}`)
+        }
+      }
+    }
+    const pkgConfigCall = /\bpkg_check_modules\s*\(([\s\S]*?)\)/giu
+    while ((match = pkgConfigCall.exec(text)) !== null) {
+      const args = tokenizeCmakeArgs(match[1])
+      if (args.length < 2) continue
+      let i = 1
+      while (i < args.length && PKG_CHECK_OPTIONS.has(args[i].toUpperCase())) i++
+      for (; i < args.length; i++) {
+        const mod = args[i].replace(/[<>=!].*$/u, '').trim()
+        if (!mod || STANDARD_SYSTEM_LIBS.has(mod.toLowerCase())) continue
+        if (findCmakeSystemLedgerEntry(ledger, mod) === undefined) {
+          failures.push(`${path}: CMake pkg_check_modules dependency ${mod}@system is not registered in ${LEDGER_PATH}`)
+        }
       }
     }
   }
@@ -773,7 +892,7 @@ function main() {
   checkNoRust(root, files, failures)
   checkOwnLicenses(root, files, failures)
   checkGoDependencies(root, ledger, failures)
-  checkNpmDependencies(root, files, failures)
+  checkNpmDependencies(root, files, ledger, failures)
   checkCmakeDependencies(root, files, ledger, failures)
   checkThirdParty(files, ledger, failures)
   checkMobileControllerOnlyBoundaries(root, files, failures)

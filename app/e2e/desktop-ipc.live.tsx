@@ -87,6 +87,7 @@ export interface DualDaemonE2eConfig {
   permStubEndpointRaw?: string;
   ctrlStateDir: string;
   hostStateDir: string;
+  hostRotatedStateDir?: string;
   busyStateDir: string;
 }
 
@@ -221,7 +222,31 @@ export function registerDualDaemonE2eTest(cfg: DualDaemonE2eConfig): void {
     await waitForHostIdle();
 
     const fakeOldKey = "11".repeat(32);
-    await ctrl.resolveTofu(hostReg.deviceId, true, fakeOldKey);
+    let unpromptedTofuErr: unknown = null;
+    try {
+      await ctrl.resolveTofu(hostReg.deviceId, true, fakeOldKey);
+    } catch (err) {
+      unpromptedTofuErr = err;
+    }
+    expect(unpromptedTofuErr instanceof IpcRpcError).toBe(true);
+    expect((unpromptedTofuErr as IpcRpcError).code).toBe(-7);
+
+    await host.authLogout();
+    expect(Boolean(cfg.permStubEndpointRaw && cfg.hostRotatedStateDir)).toBe(true);
+    const rotBridge = await SessionBridge.connect(parseEndpointConfig(cfg.permStubEndpointRaw!));
+    await rotBridge.request<{ ok: boolean }>("test.rotate_host_key", { deviceId: hostReg.deviceId });
+    await rotBridge.close();
+    await host.configureServer({
+      url: cfg.serverUrl,
+      allowInsecureHttp: true,
+      stateDir: cfg.hostRotatedStateDir!,
+      deviceName: "Host",
+      canHost: true,
+    });
+    const hostReReg = await host.authLogin("desktop-alice", "StrongPass!123");
+    expect(hostReReg.deviceId).toBe(hostReg.deviceId);
+    await waitForHostIdle();
+
     ctrlEvents.length = 0;
     let tofuErr: unknown = null;
     try {

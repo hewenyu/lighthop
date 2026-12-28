@@ -75,6 +75,9 @@ int main() {
         for (std::uint16_t hid = 0x53; hid <= 0x63; ++hid) {
             CHECK(check_round_trip(hid));
         }
+        CHECK(check_round_trip(0x64));
+        CHECK(platform::hid_to_macos_keycode(0x32).has_value());
+        CHECK(platform::hid_to_win_scancode(0x32, ext).has_value() && !ext);
     }
 
     // 3. Concealed/sensitive clipboard UTI and format filtering.
@@ -96,6 +99,44 @@ int main() {
 #else
         CHECK(platform::check_role_supported(LH_ROLE_HOST) == LH_OK);
 #endif
+    }
+
+    // 5. Annex-B -> SPS/PPS + 4-byte BE AVCC extraction (3B & 4B start codes, multi-slice, AUD skipped).
+    {
+        const std::vector<std::uint8_t> annexb = {
+            0x00, 0x00, 0x00, 0x01, 0x09, 0xF0,
+            0x00, 0x00, 0x01, 0x67, 0x64, 0x00, 0x1F,
+            0x00, 0x00, 0x00, 0x01, 0x68, 0xEE, 0x3C, 0x80,
+            0x00, 0x00, 0x01, 0x65, 0xAA, 0xBB,
+            0x00, 0x00, 0x00, 0x01, 0x65, 0xCC,
+        };
+        const auto parsed = platform::h264::extract_annexb_avcc(annexb);
+        CHECK(parsed.has_idr);
+        CHECK(parsed.sps.size() == 1u && parsed.sps[0] == (std::vector<std::uint8_t>{0x67, 0x64, 0x00, 0x1F}));
+        CHECK(parsed.pps.size() == 1u && parsed.pps[0] == (std::vector<std::uint8_t>{0x68, 0xEE, 0x3C, 0x80}));
+        const std::vector<std::uint8_t> expected_avcc = {
+            0x00, 0x00, 0x00, 0x03, 0x65, 0xAA, 0xBB,
+            0x00, 0x00, 0x00, 0x02, 0x65, 0xCC,
+        };
+        CHECK(parsed.avcc == expected_avcc);
+        const auto empty = platform::h264::extract_annexb_avcc({});
+        CHECK(empty.sps.empty() && empty.pps.empty() && empty.avcc.empty() && !empty.has_idr);
+    }
+
+    // 6. ViewerInputTracker focus-loss unlock reset and fractional scroll accumulator.
+    {
+        platform::ViewerInputTracker tracker;
+        std::int32_t sx = 0, sy = 0;
+        tracker.accumulate_scroll(50.0, 70.0, 120.0, sx, sy);
+        CHECK(sx == 0 && sy == 0);
+        tracker.accumulate_scroll(80.0, 60.0, 120.0, sx, sy);
+        CHECK(sx == 1 && sy == 1);
+        tracker.set_unlocking(true);
+        CHECK(tracker.unlocking());
+        tracker.on_focus_loss();
+        CHECK(!tracker.unlocking());
+        tracker.accumulate_scroll(100.0, 100.0, 120.0, sx, sy);
+        CHECK(sx == 0 && sy == 0);
     }
 
     std::puts("platform_state_test: ok");

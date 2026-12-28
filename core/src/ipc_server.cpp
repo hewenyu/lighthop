@@ -802,7 +802,8 @@ struct IpcServer::Impl {
         }
 #else
         if (wake_write >= 0) {
-            (void)::write(wake_write, &byte, 1);
+            const ssize_t n = ::write(wake_write, &byte, 1);
+            (void)n;
         }
 #endif
     }
@@ -877,6 +878,7 @@ struct IpcServer::Impl {
         resp.append("\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
         queue_send(conn, resp);
         conn.close_after_write = true;
+        conn.close_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
     }
 
     void queue_ws_close(Connection& conn, std::uint16_t code) {
@@ -884,6 +886,7 @@ struct IpcServer::Impl {
         append_ws_close_frame(frame, code);
         queue_send(conn, frame);
         conn.close_after_write = true;
+        conn.close_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
     }
 
     void drain_half_closed(Connection& conn) noexcept {
@@ -1061,6 +1064,7 @@ struct IpcServer::Impl {
     }
 
     void run_control_requests() {
+        ScopedCallbackFrame cb_frame(owner_.engine_);
         std::unique_lock lock(owner_.outbound_mu_);
         while (true) {
             work_ready.wait(lock, [&] { return owner_.stop_requested_ || !requests.empty(); });
@@ -1111,10 +1115,11 @@ struct IpcServer::Impl {
 
         const auto& method = method_val->as_string();
         std::string reply;
-        if (RpcDispatcher::is_async_control_method(method)) {
-            if (method == "session.disconnect") {
-                RpcDispatcher::request_cancel_connect(engine);
-            }
+        if (method == "session.disconnect") {
+            // Fast-lane bypasses the 64-slot queue so disconnect immediately aborts pending connects/sessions.
+            RpcDispatcher::request_cancel_connect(engine);
+            reply = dispatcher.execute(*doc, engine);
+        } else if (RpcDispatcher::is_async_control_method(method)) {
             std::lock_guard lock(owner_.outbound_mu_);
             if (owner_.stop_requested_) return;
             if (requests.size() < kMaxControlRequests) {
@@ -1393,6 +1398,7 @@ lh_error_t IpcServer::start(const char* endpoint_file_utf8, std::uint16_t* out_p
 
     impl_->control_thread = std::thread([this] { impl_->run_control_requests(); });
     io_thread_ = std::thread([this]() {
+        ScopedCallbackFrame cb_frame(engine_);
         while (true) {
             std::vector<Impl::Outbound> messages;
             {
@@ -1426,7 +1432,8 @@ lh_error_t IpcServer::start(const char* endpoint_file_utf8, std::uint16_t* out_p
                         timeout_ms = std::min(timeout_ms, std::max(1, rem));
                     }
                 }
-                if (conn.half_closed && !conn.closed) {
+                if ((conn.half_closed || conn.close_after_write) && !conn.closed
+                    && conn.close_deadline != std::chrono::steady_clock::time_point{}) {
                     if (now >= conn.close_deadline) {
                         conn.closed = true;
                     } else {
@@ -1588,6 +1595,8 @@ lh_error_t IpcServer::stop() {
         || (impl_->control_thread.joinable() && impl_->control_thread.get_id() == std::this_thread::get_id())) {
         return LH_ERR_WOULD_DEADLOCK;
     }
+
+    RpcDispatcher::request_cancel_connect(engine_);
 
     {
         std::lock_guard<std::mutex> lock(outbound_mu_);

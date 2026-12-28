@@ -2,23 +2,15 @@ export type TouchMode = "trackpad" | "direct";
 
 export type StickyModifier = "ctrl" | "alt" | "meta" | "shift";
 
-export interface ViewportSize {
-  width: number;
-  height: number;
-}
+export const STICKY_MODIFIER_FLAGS: Record<StickyModifier, number> = {
+  ctrl: 1,
+  shift: 2,
+  alt: 4,
+  meta: 8,
+};
 
-export interface ViewportTransform {
-  scale: number;
-  panX: number;
-  panY: number;
-}
-
-export interface MappedRemotePoint {
-  insideVideo: boolean;
-  normX: number;
-  normY: number;
-  absX: number;
-  absY: number;
+export function modifierMaskOf(mods: readonly StickyModifier[]): number {
+  return mods.reduce((mask, mod) => mask | STICKY_MODIFIER_FLAGS[mod], 0);
 }
 
 export interface SpecialKeyDef {
@@ -54,77 +46,6 @@ export const STICKY_MODIFIERS: readonly { id: StickyModifier; label: string }[] 
   { id: "meta", label: "Cmd/Win" },
   { id: "shift", label: "Shift" },
 ];
-
-export function clampTransform(
-  transform: ViewportTransform,
-  view: ViewportSize,
-): ViewportTransform {
-  const scale = Math.max(1, Math.min(5, transform.scale));
-  if (scale <= 1) {
-    return { scale: 1, panX: 0, panY: 0 };
-  }
-  const maxPanX = view.width * (scale - 1) * 0.5;
-  const maxPanY = view.height * (scale - 1) * 0.5;
-  return {
-    scale,
-    panX: Math.max(-maxPanX, Math.min(maxPanX, transform.panX)),
-    panY: Math.max(-maxPanY, Math.min(maxPanY, transform.panY)),
-  };
-}
-
-export function mapDirectTouchPoint(
-  px: number,
-  py: number,
-  view: ViewportSize,
-  video: ViewportSize,
-  transform: ViewportTransform = { scale: 1, panX: 0, panY: 0 },
-): MappedRemotePoint {
-  const empty: MappedRemotePoint = {
-    insideVideo: false,
-    normX: 0,
-    normY: 0,
-    absX: 0,
-    absY: 0,
-  };
-  if (view.width <= 0 || view.height <= 0 || video.width <= 0 || video.height <= 0) {
-    return empty;
-  }
-  const clamped = clampTransform(transform, view);
-  const cx = view.width * 0.5;
-  const cy = view.height * 0.5;
-  const ux = (px - cx - clamped.panX) / clamped.scale + cx;
-  const uy = (py - cy - clamped.panY) / clamped.scale + cy;
-
-  const viewAspect = view.width / view.height;
-  const videoAspect = video.width / video.height;
-  let rx = 0;
-  let ry = 0;
-  let rw = 0;
-  let rh = 0;
-  if (videoAspect > viewAspect) {
-    rw = view.width;
-    rh = view.width / videoAspect;
-    rx = 0;
-    ry = (view.height - rh) * 0.5;
-  } else {
-    rh = view.height;
-    rw = view.height * videoAspect;
-    rx = (view.width - rw) * 0.5;
-    ry = 0;
-  }
-  if (ux < rx || ux >= rx + rw || uy < ry || uy >= ry + rh) {
-    return empty;
-  }
-  const normX = Math.max(0, Math.min(1, (ux - rx) / rw));
-  const normY = Math.max(0, Math.min(1, (uy - ry) / rh));
-  return {
-    insideVideo: true,
-    normX,
-    normY,
-    absX: Math.round(normX * 65535),
-    absY: Math.round(normY * 65535),
-  };
-}
 
 export interface MobileInputSnapshot {
   mode: TouchMode;

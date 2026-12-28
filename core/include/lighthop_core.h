@@ -42,6 +42,9 @@ typedef int32_t lh_error_t;
 typedef struct lh_engine_config {
     uint32_t struct_size;
     uint32_t abi_version;
+    /** Optional UTF-8 state directory; read only when struct_size covers this field.
+     *  Append new fields only at the end to preserve ABI compatibility. */
+    const char* state_dir_utf8;
 } lh_engine_config_t;
 
 /** Returns the C ABI version implemented by the loaded core (LH_ABI_VERSION). */
@@ -52,7 +55,7 @@ const char* lh_core_version(void);
 
 /**
  * Creates an engine. Both pointers must be non-null, `config->struct_size` must be
- * at least 8 (trailing fields are reserved for compatible extension), and
+ * at least 8 (trailing fields are read only when covered by `struct_size`), and
  * `config->abi_version` must equal LH_ABI_VERSION. On failure `*out_engine` is NULL.
  */
 lh_error_t lh_engine_create(const lh_engine_config_t* config, lh_engine_t** out_engine);

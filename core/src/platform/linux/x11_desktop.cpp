@@ -2,13 +2,17 @@
 #include "x11.hpp"
 
 #include <X11/Xutil.h>
+#include <X11/extensions/XShm.h>
 #include <X11/extensions/XTest.h>
 #include <X11/extensions/Xfixes.h>
 #include <libyuv/scale_argb.h>
+#include <sys/ipc.h>
+#include <sys/shm.h>
 
 #include <algorithm>
 #include <chrono>
 #include <cstdlib>
+#include <cstring>
 #include <thread>
 
 namespace lighthop::platform {
@@ -16,15 +20,114 @@ namespace {
 
 using Clock = std::chrono::steady_clock;
 
-bool native_x11() {
+bool native_x11(Display* d) {
+    if (x11::is_xwayland(d)) return false;
     const char* type = std::getenv("XDG_SESSION_TYPE");
     if (type && std::string_view(type) == "wayland") return false;
     return (type && std::string_view(type) == "x11") || !std::getenv("WAYLAND_DISPLAY");
 }
 
 bool valid_screen(Display* d) {
-    return d && native_x11() && DefaultDepth(d, DefaultScreen(d)) == 24;
+    return d && native_x11(d) && DefaultDepth(d, DefaultScreen(d)) == 24;
 }
+
+struct ShmCaptureBuffer {
+    Display* dpy = nullptr;
+    XShmSegmentInfo info{};
+    XImage* image = nullptr;
+    unsigned width = 0u;
+    unsigned height = 0u;
+    bool attached = false;
+    bool shm_added = false;
+
+    ShmCaptureBuffer() {
+        info.shmid = -1;
+        info.shmaddr = reinterpret_cast<char*>(-1);
+    }
+
+    ~ShmCaptureBuffer() { reset(); }
+
+    ShmCaptureBuffer(const ShmCaptureBuffer&) = delete;
+    ShmCaptureBuffer& operator=(const ShmCaptureBuffer&) = delete;
+
+    void reset() noexcept {
+        if (attached && dpy != nullptr) {
+            (void)XShmDetach(dpy, &info);
+            XSync(dpy, False);
+            attached = false;
+        }
+        if (image != nullptr) {
+            image->data = nullptr;
+            XDestroyImage(image);
+            image = nullptr;
+        }
+        if (info.shmaddr != reinterpret_cast<char*>(-1)) {
+            (void)shmdt(info.shmaddr);
+            info.shmaddr = reinterpret_cast<char*>(-1);
+        }
+        if (info.shmid >= 0) {
+            (void)shmctl(info.shmid, IPC_RMID, nullptr);
+            info.shmid = -1;
+        }
+        shm_added = false;
+        width = 0u;
+        height = 0u;
+        dpy = nullptr;
+    }
+
+    bool ensure(Display* d, unsigned w, unsigned h) noexcept {
+        if (attached && dpy == d && width == w && height == h && image != nullptr) {
+            return true;
+        }
+        reset();
+        const int screen = DefaultScreen(d);
+        XImage* img = XShmCreateImage(
+            d, DefaultVisual(d, screen), static_cast<unsigned>(DefaultDepth(d, screen)),
+            ZPixmap, nullptr, &info, w, h);
+        if (img == nullptr || img->bytes_per_line <= 0) {
+            if (img != nullptr) XDestroyImage(img);
+            return false;
+        }
+        const std::size_t bytes = static_cast<std::size_t>(img->bytes_per_line) * h;
+        info.shmid = shmget(IPC_PRIVATE, bytes, IPC_CREAT | 0600);
+        if (info.shmid < 0) {
+            XDestroyImage(img);
+            return false;
+        }
+        void* addr = shmat(info.shmid, nullptr, 0);
+        if (addr == reinterpret_cast<void*>(-1)) {
+            (void)shmctl(info.shmid, IPC_RMID, nullptr);
+            info.shmid = -1;
+            XDestroyImage(img);
+            return false;
+        }
+        info.shmaddr = static_cast<char*>(addr);
+        img->data = info.shmaddr;
+        info.readOnly = False;
+        const unsigned long errs_before = x11::error_count();
+        const Status ok = XShmAttach(d, &info);
+        XSync(d, False);
+        if (!ok || x11::error_count() != errs_before) {
+            img->data = nullptr;
+            XDestroyImage(img);
+            (void)shmdt(info.shmaddr);
+            info.shmaddr = reinterpret_cast<char*>(-1);
+            (void)shmctl(info.shmid, IPC_RMID, nullptr);
+            info.shmid = -1;
+            return false;
+        }
+        // Mark segment for removal now that both client and X server have attached it.
+        (void)shmctl(info.shmid, IPC_RMID, nullptr);
+        info.shmid = -1;
+        dpy = d;
+        image = img;
+        width = w;
+        height = h;
+        attached = true;
+        shm_added = true;
+        return true;
+    }
+};
 
 void overlay_cursor(Display* d, XImage& image) {
     std::unique_ptr<XFixesCursorImage, decltype(&XFree)> cursor(XFixesGetCursorImage(d), XFree);
@@ -73,31 +176,82 @@ public:
             const auto root = DefaultRootWindow(d);
             int event = 0, error = 0;
             const bool cursor = XFixesQueryExtension(d, &event, &error);
+            bool use_shm = XShmQueryExtension(d) != 0;
+            ShmCaptureBuffer shm;
             VideoFrameRaw raw{};
             const auto interval = std::chrono::microseconds(1000000 / fps);
+            std::chrono::milliseconds backoff{10};
             while (!stop.stop_requested()) {
                 const auto now = Clock::now();
+                const unsigned long errs_before = x11::error_count();
                 XWindowAttributes attrs{};
-                if (!XGetWindowAttributes(d, root, &attrs) || attrs.width < 16 || attrs.height < 16) break;
+                if (!XGetWindowAttributes(d, root, &attrs) || x11::error_count() != errs_before ||
+                    attrs.width < 16 || attrs.height < 16) {
+                    std::this_thread::sleep_for(backoff);
+                    backoff = std::min(backoff * 2, std::chrono::milliseconds(100));
+                    continue;
+                }
                 const auto w = static_cast<unsigned>(attrs.width);
                 const auto h = static_cast<unsigned>(attrs.height);
                 const auto scale = std::min({1.0, 1920.0 / w, 1080.0 / h});
                 raw.width = static_cast<unsigned>(w * scale) & ~1u;
                 raw.height = static_cast<unsigned>(h * scale) & ~1u;
-                if (raw.width < 16 || raw.height < 16) break;
+                if (raw.width < 16 || raw.height < 16) {
+                    std::this_thread::sleep_for(backoff);
+                    backoff = std::min(backoff * 2, std::chrono::milliseconds(100));
+                    continue;
+                }
                 raw.pts_us = static_cast<std::uint64_t>(
                     std::chrono::duration_cast<std::chrono::microseconds>(now.time_since_epoch()).count());
-                auto destroy = [](XImage* image) { XDestroyImage(image); };
-                std::unique_ptr<XImage, decltype(destroy)> image(XGetImage(d, root, 0, 0, w, h, AllPlanes, ZPixmap), destroy);
-                if (!image || image->bits_per_pixel != 32 || image->byte_order != LSBFirst ||
-                    image->red_mask != 0xff0000 || image->blue_mask != 0xff) break;
+
+                XImage* image = nullptr;
+                auto destroy = [](XImage* img) { XDestroyImage(img); };
+                std::unique_ptr<XImage, decltype(destroy)> fallback_image(nullptr, destroy);
+
+                if (use_shm && shm.ensure(d, w, h)) {
+                    const unsigned long shm_errs = x11::error_count();
+                    const Bool got = XShmGetImage(d, root, shm.image, 0, 0, AllPlanes);
+                    XSync(d, False);
+                    if (got && x11::error_count() == shm_errs) {
+                        image = shm.image;
+                    } else {
+                        shm.reset();
+                        use_shm = false;
+                    }
+                } else if (use_shm) {
+                    use_shm = false;
+                }
+
+                if (image == nullptr) {
+                    const unsigned long get_errs = x11::error_count();
+                    fallback_image.reset(XGetImage(d, root, 0, 0, w, h, AllPlanes, ZPixmap));
+                    XSync(d, False);
+                    if (!fallback_image || x11::error_count() != get_errs) {
+                        std::this_thread::sleep_for(backoff);
+                        backoff = std::min(backoff * 2, std::chrono::milliseconds(100));
+                        continue;
+                    }
+                    image = fallback_image.get();
+                }
+
+                if (image->bits_per_pixel != 32 || image->byte_order != LSBFirst ||
+                    image->red_mask != 0xff0000 || image->blue_mask != 0xff) {
+                    std::this_thread::sleep_for(backoff);
+                    backoff = std::min(backoff * 2, std::chrono::milliseconds(100));
+                    continue;
+                }
                 if (cursor) overlay_cursor(d, *image);
-                raw.bgra.resize(raw.width * raw.height * 4u);
+                raw.bgra.resize(static_cast<std::size_t>(raw.width) * raw.height * 4u);
                 const int width = static_cast<int>(raw.width);
                 if (libyuv::ARGBScale(reinterpret_cast<const std::uint8_t*>(image->data), image->bytes_per_line,
                     image->width, image->height, raw.bgra.data(), width * 4, width, static_cast<int>(raw.height),
-                    libyuv::kFilterBilinear) != 0) break;
-                image.reset();
+                    libyuv::kFilterBilinear) != 0) {
+                    std::this_thread::sleep_for(backoff);
+                    backoff = std::min(backoff * 2, std::chrono::milliseconds(100));
+                    continue;
+                }
+                fallback_image.reset();
+                backoff = std::chrono::milliseconds(10);
                 if (!stop.stop_requested()) callback(raw);
                 std::this_thread::sleep_until(now + interval);
             }

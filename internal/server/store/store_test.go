@@ -553,3 +553,133 @@ func TestConcurrentCreateSessionVsDisableUser(t *testing.T) {
 		}
 	})
 }
+
+func TestRotatedAncestorPruningBoundedAndReplayPreserved(t *testing.T) {
+	forEachStore(t, func(t *testing.T, st *store.Store) {
+		ctx := context.Background()
+		now := time.Now().UTC().UnixMilli()
+		u, err := st.CreateUser(ctx, "rot_bound", "$argon2id$v=19$m=8192,t=1,p=1$salt$key", now)
+		if err != nil {
+			t.Fatalf("create user: %v", err)
+		}
+		s0, err := st.CreateSessionForActiveUser(
+			ctx, u.ID, u.AuthVersion,
+			testHash("rb-a0"), testHash("rb-r0"),
+			now, now+60000, now+30*24*3600*1000,
+		)
+		if err != nil {
+			t.Fatalf("create s0: %v", err)
+		}
+		curRefresh := s0.RefreshHash
+		refreshHistory := []string{curRefresh}
+		for i := 1; i <= 40; i++ {
+			rot, err := st.RotateRefreshToken(
+				ctx, curRefresh,
+				testHash(fmt.Sprintf("rb-a%d", i)),
+				testHash(fmt.Sprintf("rb-r%d", i)),
+				now+int64(i), now+int64(i)+60000,
+			)
+			if err != nil {
+				t.Fatalf("rotate %d: %v", i, err)
+			}
+			curRefresh = rot.Session.RefreshHash
+			refreshHistory = append(refreshHistory, curRefresh)
+		}
+
+		if _, err := st.PruneExpiredSessions(ctx, now+100); err != nil {
+			t.Fatalf("PruneExpiredSessions: %v", err)
+		}
+
+		var total int
+		if err := st.DB().QueryRowContext(ctx,
+			"SELECT COUNT(*) FROM auth_sessions WHERE family_id = $1",
+			s0.FamilyID,
+		).Scan(&total); err != nil {
+			t.Fatalf("count family sessions: %v", err)
+		}
+		if total > 17 {
+			t.Fatalf("family retained %d rows (want <= 17: 1 active + 16 rotated ancestors)", total)
+		}
+
+		// Replaying a recent rotated ancestor (latest 16) must still trigger ErrTokenReplayed and revoke family.
+		recentRotated := refreshHistory[len(refreshHistory)-2]
+		if _, err := st.RotateRefreshToken(ctx, recentRotated, testHash("rb-rep-a"), testHash("rb-rep-r"), now+200, now+60200); !errors.Is(err, store.ErrTokenReplayed) {
+			t.Fatalf("replay recent rotated err = %v, want ErrTokenReplayed", err)
+		}
+	})
+}
+
+func TestSQLiteBareFilenamePermissions0600(t *testing.T) {
+	dir := t.TempDir()
+	origWD, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("getwd: %v", err)
+	}
+	if err := os.Chdir(dir); err != nil {
+		t.Fatalf("chdir: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(origWD) })
+
+	st, err := store.Open(context.Background(), store.Config{Driver: store.DriverSQLite, Path: "lighthop.db"})
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	info, err := os.Stat("lighthop.db")
+	if err != nil {
+		t.Fatalf("stat lighthop.db: %v", err)
+	}
+	if perm := info.Mode().Perm(); perm != 0o600 {
+		t.Fatalf("lighthop.db permissions = %04o, want 0600", perm)
+	}
+}
+
+func TestOpenReadOnlyRejectsWrites(t *testing.T) {
+	for _, drv := range []string{store.DriverSQLite, store.DriverPostgres} {
+		drv := drv
+		t.Run(drv, func(t *testing.T) {
+			ctx := context.Background()
+			var cfg store.Config
+			if drv == store.DriverSQLite {
+				cfg = store.Config{Driver: store.DriverSQLite, Path: filepath.Join(t.TempDir(), "ro.db")}
+			} else {
+				cfg = store.Config{Driver: store.DriverPostgres, DSN: testPG.NewSchemaDSN(t)}
+			}
+			rw, err := store.Open(ctx, cfg)
+			if err != nil {
+				t.Fatalf("open rw: %v", err)
+			}
+			if err := rw.Migrate(ctx); err != nil {
+				_ = rw.Close()
+				t.Fatalf("migrate: %v", err)
+			}
+			if drv == store.DriverSQLite && rw.DB().Stats().MaxOpenConnections != 1 {
+				_ = rw.Close()
+				t.Fatalf("sqlite writer MaxOpenConnections = %d, want 1", rw.DB().Stats().MaxOpenConnections)
+			}
+			if _, err := rw.CreateUser(ctx, "reader_ok", "$argon2id$v=19$m=8192,t=1,p=1$salt$key", time.Now().UTC().UnixMilli()); err != nil {
+				_ = rw.Close()
+				t.Fatalf("seed user: %v", err)
+			}
+			if err := rw.Close(); err != nil {
+				t.Fatalf("close rw: %v", err)
+			}
+
+			ro, err := store.OpenReadOnly(ctx, cfg)
+			if err != nil {
+				t.Fatalf("open ro: %v", err)
+			}
+			defer func() { _ = ro.Close() }()
+
+			users, err := ro.ListUsers(ctx)
+			if err != nil || len(users) != 1 || users[0].Username != "reader_ok" {
+				t.Fatalf("ListUsers on ro store = (%+v, %v), want [reader_ok]", users, err)
+			}
+			if _, err := ro.CreateUser(ctx, "should_fail", "$argon2id$v=19$m=8192,t=1,p=1$salt$key", time.Now().UTC().UnixMilli()); err == nil {
+				t.Fatal("expected write on read-only store to fail")
+			}
+		})
+	}
+}
+

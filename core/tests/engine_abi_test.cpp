@@ -103,6 +103,28 @@ void test_forward_compatible_config(void) {
     CHECK(lh_engine_destroy(engine) == LH_OK);
 }
 
+void test_legacy_and_state_dir_config(void) {
+    struct LegacyConfig {
+        std::uint32_t struct_size;
+        std::uint32_t abi_version;
+    };
+    LegacyConfig legacy{static_cast<std::uint32_t>(sizeof(LegacyConfig)), LH_ABI_VERSION};
+    static_assert(sizeof(LegacyConfig) == 8u);
+    lh_engine_t* legacy_engine = nullptr;
+    CHECK(lh_engine_create(reinterpret_cast<const lh_engine_config_t*>(&legacy), &legacy_engine) == LH_OK);
+    CHECK(legacy_engine != nullptr);
+    CHECK(lh_engine_destroy(legacy_engine) == LH_OK);
+
+    lh_engine_config_t config{};
+    config.struct_size = static_cast<std::uint32_t>(sizeof(config));
+    config.abi_version = LH_ABI_VERSION;
+    config.state_dir_utf8 = "/tmp/lighthop-abi-state-test";
+    lh_engine_t* state_engine = nullptr;
+    CHECK(lh_engine_create(&config, &state_engine) == LH_OK);
+    CHECK(state_engine != nullptr);
+    CHECK(lh_engine_destroy(state_engine) == LH_OK);
+}
+
 }
 
 int main() {
@@ -110,6 +132,7 @@ int main() {
     test_create_argument_validation();
     test_lifecycle();
     test_forward_compatible_config();
+    test_legacy_and_state_dir_config();
 
     if (failures != 0) {
         std::fprintf(stderr, "engine_abi_test: %d failure(s) across %d checks\n", failures, checks);

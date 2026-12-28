@@ -14,11 +14,18 @@ $buildDir = Join-Path $root 'build\core'
 
 Set-Location $root
 
+$rawVersion = if ($env:APP_VERSION) { $env:APP_VERSION } elseif ($env:RELEASE_TAG) { $env:RELEASE_TAG } else { '0.1.0' }
+$appVersion = if ($rawVersion.StartsWith('v')) { $rawVersion.Substring(1) } else { $rawVersion }
+if ($appVersion -notmatch '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$') {
+  throw "Invalid Windows APP_VERSION: $appVersion"
+}
+
 $cmakeArgs = @(
   '-S', 'core',
   '-B', $buildDir,
   '-DCMAKE_BUILD_TYPE=Release',
-  '-DLIGHTHOP_CONTROLLER_ONLY=OFF'
+  '-DLIGHTHOP_CONTROLLER_ONLY=OFF',
+  "-DLIGHTHOP_CORE_VERSION=$appVersion"
 )
 if (Get-Command ninja -ErrorAction SilentlyContinue) {
   $cmakeArgs += @('-G', 'Ninja')

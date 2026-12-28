@@ -43,7 +43,6 @@ public:
     void set_secure_desktop(bool active) noexcept { secure_desktop_ = active; }
     bool is_secure_desktop() const noexcept { return secure_desktop_; }
     void outbound_failed() noexcept { has_last_sent_ = false; }
-    void clear_last_sent() noexcept { has_last_sent_ = false; }
 
     SyncStatus prepare_outbound(
         std::string_view utf8_text,

@@ -243,6 +243,10 @@ func (a *controlAPI) handleRegisterDevice(w http.ResponseWriter, r *http.Request
 		NowMs:             nowMs,
 	})
 	if err != nil {
+		if errors.Is(err, store.ErrDeviceRevoked) {
+			writeAPIError(w, http.StatusConflict, "device_key_revoked", "revoked device identity key cannot be reused")
+			return
+		}
 		if errors.Is(err, store.ErrDeviceKeyConflict) || errors.Is(err, store.ErrConflict) {
 			writeAPIError(w, http.StatusConflict, "device_key_conflict", "device_id is already registered with a different identity or owner")
 			return
@@ -254,6 +258,7 @@ func (a *controlAPI) handleRegisterDevice(w http.ResponseWriter, r *http.Request
 		writeAPIError(w, http.StatusInternalServerError, "internal_error", "internal server error")
 		return
 	}
+	a.presence.UpdateDeviceCapabilities(dev.ID, dev.CanHost)
 	status := a.presence.Status(dev.ID)
 	httpStatus := http.StatusOK
 	if created {

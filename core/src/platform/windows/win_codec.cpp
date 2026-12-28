@@ -192,7 +192,6 @@ public:
             fps == 0u || fps > 60u || bitrate_bps < 64000u || bitrate_bps > 50000000u) {
             return LH_ERR_INVALID_ARG;
         }
-        ComScope com;
         IMFTransform* mft = nullptr;
         if (FAILED(::CoCreateInstance(kClsidH264EncoderMft, nullptr, CLSCTX_INPROC_SERVER,
                 __uuidof(IMFTransform), reinterpret_cast<void**>(&mft))) || !mft) {
@@ -287,7 +286,6 @@ public:
     lh_error_t update_bitrate(std::uint32_t bitrate_bps) override {
         if (!mft_) return LH_ERR_INVALID_STATE;
         if (bitrate_bps < 64000u || bitrate_bps > 50000000u) return LH_ERR_INVALID_ARG;
-        ComScope com;
         set_codec_api_u32(codec_api_, kCodecApiMeanBitRate, bitrate_bps);
         return LH_OK;
     }
@@ -299,7 +297,6 @@ public:
             raw.bgra.size() != static_cast<std::size_t>(width_) * height_ * 4u) {
             return LH_ERR_INVALID_ARG;
         }
-        ComScope com;
         if (force_keyframe) {
             set_codec_api_u32(codec_api_, kCodecApiForceKeyFrame, 1u);
         }
@@ -444,6 +441,7 @@ private:
         out_buf_bytes_ = 0u;
     }
 
+    ComScope com_;
     bool mf_ok_ = false;
     IMFTransform* mft_ = nullptr;
     ICodecAPI* codec_api_ = nullptr;
@@ -473,7 +471,6 @@ public:
         destroy();
         if (!mf_ok_) return LH_ERR_CODEC;
         if (codec != av::VideoCodec::H264_420) return LH_ERR_INVALID_ARG;
-        ComScope com;
 
         IMFTransform* mft = nullptr;
         if (FAILED(::CoCreateInstance(kClsidH264DecoderMft, nullptr, CLSCTX_INPROC_SERVER,
@@ -530,14 +527,10 @@ public:
             !has_annex_b_start_code(encoded.bitstream)) {
             return LH_ERR_INVALID_ARG;
         }
-        ComScope com;
 
-        bool has_sps = false;
-        bool has_idr = false;
-        bool has_aud = false;
-        inspect_h264_nals(encoded.bitstream, has_sps, has_idr, has_aud);
+        // Always append a trailing AUD NAL so H.264 MFT emits the frame immediately even when input has a leading AUD.
         static constexpr std::array<std::uint8_t, 6> kAudNal{0u, 0u, 0u, 1u, 0x09u, 0xF0u};
-        const std::size_t in_bytes = encoded.bitstream.size() + (has_aud ? 0u : kAudNal.size());
+        const std::size_t in_bytes = encoded.bitstream.size() + kAudNal.size();
 
         IMFMediaBuffer* in_buf = nullptr;
         if (FAILED(::MFCreateMemoryBuffer(static_cast<DWORD>(in_bytes), &in_buf)) || !in_buf) {
@@ -549,9 +542,7 @@ public:
             return LH_ERR_CODEC;
         }
         std::memcpy(ptr, encoded.bitstream.data(), encoded.bitstream.size());
-        if (!has_aud) {
-            std::memcpy(ptr + encoded.bitstream.size(), kAudNal.data(), kAudNal.size());
-        }
+        std::memcpy(ptr + encoded.bitstream.size(), kAudNal.data(), kAudNal.size());
         (void)in_buf->Unlock();
         (void)in_buf->SetCurrentLength(static_cast<DWORD>(in_bytes));
 
@@ -664,7 +655,7 @@ private:
     }
 
     lh_error_t extract_nv12_sample(IMFSample* sample, std::uint64_t pts_us, VideoFrameRaw& out_raw) const {
-        if (visible_w_ < 16u || visible_h_ < 16u || visible_w_ > 1920u || visible_h_ > 1080u ||
+        if (visible_w_ < 16u || visible_h_ < 16u || visible_w_ > 3840u || visible_h_ > 2160u ||
             crop_x_ + visible_w_ > coded_w_ || crop_y_ + visible_h_ > coded_h_) {
             return LH_ERR_CODEC;
         }
@@ -710,6 +701,7 @@ private:
         out_buf_bytes_ = 0u;
     }
 
+    ComScope com_;
     bool mf_ok_ = false;
     IMFTransform* mft_ = nullptr;
     std::uint32_t coded_w_ = 0u;

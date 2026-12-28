@@ -26,6 +26,7 @@ else()
 endif()
 option(LIGHTHOP_CONTROLLER_ONLY "Build controller-only client without host capture/injection/unattended modules" ${_lh_default_controller_only})
 option(LIGHTHOP_ENABLE_X11 "Build the Linux X11 desktop with OpenH264" OFF)
+set(LIGHTHOP_CORE_VERSION "" CACHE STRING "Override reported core version (defaults to 0.1.0 when empty)")
 
 add_library(lighthop_core STATIC
     src/audio_codec.cpp
@@ -51,6 +52,12 @@ add_library(lighthop_core STATIC
 target_include_directories(lighthop_core PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include
 )
+if(NOT "${LIGHTHOP_CORE_VERSION}" STREQUAL "")
+    if(NOT LIGHTHOP_CORE_VERSION MATCHES "^[0-9]+\\.[0-9]+\\.[0-9]+(-[0-9A-Za-z-]+(\\.[0-9A-Za-z-]+)*)?$")
+        message(FATAL_ERROR "Invalid LIGHTHOP_CORE_VERSION: ${LIGHTHOP_CORE_VERSION}")
+    endif()
+    target_compile_definitions(lighthop_core PRIVATE LIGHTHOP_CORE_VERSION="${LIGHTHOP_CORE_VERSION}")
+endif()
 if(LIGHTHOP_CONTROLLER_ONLY)
     target_compile_definitions(lighthop_core PUBLIC LH_CONTROLLER_ONLY=1)
 endif()
@@ -89,7 +96,7 @@ elseif(APPLE)
             list(APPEND _lh_macos_sources
                 src/platform/macos/macos_capture.mm
             )
-            target_link_libraries(lighthop_core PRIVATE "-weak_framework ScreenCaptureKit" "-framework IOKit")
+            target_link_libraries(lighthop_core PRIVATE "-weak_framework ScreenCaptureKit")
         endif()
         target_sources(lighthop_core PRIVATE ${_lh_macos_sources})
         set_source_files_properties(${_lh_macos_sources} PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
@@ -100,7 +107,6 @@ elseif(APPLE)
             "-framework VideoToolbox"
             "-framework CoreMedia"
             "-framework CoreVideo"
-            "-framework AudioToolbox"
             "-framework ApplicationServices"
         )
     endif()
@@ -108,20 +114,27 @@ elseif(NOT ANDROID)
     find_package(OpenSSL REQUIRED)
     target_compile_definitions(lighthop_core PRIVATE LIGHTHOP_HAS_OPENSSL=1)
     target_link_libraries(lighthop_core PRIVATE OpenSSL::SSL OpenSSL::Crypto)
-    if(LIGHTHOP_ENABLE_X11 AND NOT LIGHTHOP_CONTROLLER_ONLY AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
-        find_package(X11 REQUIRED COMPONENTS Xtst Xfixes)
+    if(LIGHTHOP_ENABLE_X11 AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        find_package(X11 REQUIRED)
         find_path(OPENH264_INCLUDE_DIR wels/codec_api.h REQUIRED)
         find_library(OPENH264_LIBRARY openh264 REQUIRED)
         find_path(YUV_INCLUDE_DIR libyuv.h REQUIRED)
         find_library(YUV_LIBRARY yuv REQUIRED)
-        target_compile_definitions(lighthop_core PRIVATE LH_X11=1)
+        target_compile_definitions(lighthop_core PUBLIC LH_X11=1)
         target_sources(lighthop_core PRIVATE
             src/platform/linux/openh264.cpp
             src/platform/linux/x11_viewer.cpp
-            src/platform/linux/x11_desktop.cpp)
+            src/platform/linux/x11_clipboard.cpp)
         target_include_directories(lighthop_core PRIVATE ${OPENH264_INCLUDE_DIR} ${YUV_INCLUDE_DIR})
         target_link_libraries(lighthop_core PRIVATE
-            X11::X11 X11::Xtst X11::Xfixes ${OPENH264_LIBRARY} ${YUV_LIBRARY})
+            X11::X11 ${OPENH264_LIBRARY} ${YUV_LIBRARY})
+        if(NOT LIGHTHOP_CONTROLLER_ONLY)
+            find_package(X11 REQUIRED COMPONENTS Xtst Xfixes Xext)
+            target_sources(lighthop_core PRIVATE
+                src/platform/linux/x11_desktop.cpp)
+            target_link_libraries(lighthop_core PRIVATE
+                X11::Xtst X11::Xfixes X11::Xext)
+        endif()
     endif()
 endif()
 
@@ -229,6 +242,15 @@ if(WIN32)
 endif()
 add_test(NAME controller_only_role_test COMMAND controller_only_role_test)
 
+add_executable(http_ws_test tests/http_ws_test.cpp)
+target_link_libraries(http_ws_test PRIVATE lighthop_core Threads::Threads)
+if(WIN32)
+    target_link_libraries(http_ws_test PRIVATE ws2_32)
+elseif(NOT APPLE)
+    target_link_libraries(http_ws_test PRIVATE OpenSSL::SSL OpenSSL::Crypto)
+endif()
+add_test(NAME http_ws_test COMMAND http_ws_test)
+
 set(_lighthop_test_targets
     c_abi_smoke_test
     engine_abi_test
@@ -241,6 +263,7 @@ set(_lighthop_test_targets
     av_pipeline_test
     platform_state_test
     controller_only_role_test
+    http_ws_test
 )
 
 if(APPLE AND NOT IOS AND NOT LIGHTHOP_CONTROLLER_ONLY)

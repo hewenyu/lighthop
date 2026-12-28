@@ -6,6 +6,7 @@
 
 #include <atomic>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -69,7 +70,13 @@ struct AuthState {
 
 class ControlClient {
 public:
-    ControlClient(
+    explicit ControlClient(
+        std::shared_ptr<crypto::IKeyStore> keystore,
+        std::unique_ptr<net::IHttpClient> http = net::create_default_http_client(),
+        std::unique_ptr<net::IWsClient> ws = net::create_default_ws_client()
+    );
+    // Borrowing overload for callers guaranteeing keystore outlives ControlClient.
+    explicit ControlClient(
         crypto::IKeyStore& keystore,
         std::unique_ptr<net::IHttpClient> http = net::create_default_http_client(),
         std::unique_ptr<net::IWsClient> ws = net::create_default_ws_client()
@@ -130,8 +137,9 @@ private:
     void persist_auth_locked();
     void clear_auth_locked();
     void handle_revocation(const std::string& reason);
+    void stop_presence_ws_locked();
 
-    crypto::IKeyStore& keystore_;
+    std::shared_ptr<crypto::IKeyStore> keystore_;
     std::unique_ptr<net::IHttpClient> http_;
     std::unique_ptr<net::IWsClient> ws_;
 
@@ -140,10 +148,13 @@ private:
     std::string server_url_;
     net::TlsOptions tls_;
     AuthState auth_;
+    std::uint64_t auth_epoch_ = 0;
     std::function<void(const SignalEvent&)> on_signal_;
     std::function<void(const std::string&)> on_revoked_;
     std::function<void()> on_reconnected_;
 
+    // Guards start_presence_ws / stop_presence_ws / ws_thread_; never acquired by ws_thread_.
+    std::mutex ws_lifecycle_mu_;
     std::mutex ws_send_mu_;
     std::atomic<bool> ws_stop_{false};
     std::atomic<bool> ws_connected_{false};

@@ -99,11 +99,18 @@ try {
     throw "Timed out waiting for private IPC endpoint.json under $tmpDir"
   }
 
+  $rawVersion = if ($env:APP_VERSION) { $env:APP_VERSION } elseif ($env:RELEASE_TAG) { $env:RELEASE_TAG } else { '0.1.0' }
+  $expectedCoreVersion = if ($rawVersion.StartsWith('v')) { $rawVersion.Substring(1) } else { $rawVersion }
+  if ($expectedCoreVersion -notmatch '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$') {
+    throw "Invalid expected core version: $expectedCoreVersion"
+  }
+
   $probeScript = @'
 const fs = require('node:fs');
 const http = require('node:http');
 const crypto = require('node:crypto');
 const ep = JSON.parse(fs.readFileSync(process.argv[1], 'utf8'));
+const expectedVersion = process.argv[2];
 const u = new URL(ep.url);
 const key = crypto.randomBytes(16).toString('base64');
 const req = http.request({
@@ -139,7 +146,7 @@ req.on('upgrade', (_res, sock) => {
     if (len === 126) { if (rx.length < 4) return; len = rx.readUInt16BE(2); off = 4; }
     if (rx.length < off + len) return;
     const msg = JSON.parse(rx.subarray(off, off + len).toString('utf8'));
-    if (!msg.result || msg.result.abiVersion !== 1 || msg.result.coreVersion !== '0.1.0' || typeof msg.result.hostSupported !== 'boolean') {
+    if (!msg.result || msg.result.abiVersion !== 1 || msg.result.coreVersion !== expectedVersion || typeof msg.result.hostSupported !== 'boolean') {
       console.error('Unexpected engine.status:', msg);
       process.exit(1);
     }
@@ -152,7 +159,7 @@ req.on('error', (err) => { console.error(err); process.exit(1); });
 setTimeout(() => { console.error('IPC probe timed out'); process.exit(1); }, 5000);
 req.end();
 '@
-  & node -e $probeScript $endpointFile
+  & node -e $probeScript $endpointFile $expectedCoreVersion
   if ($LASTEXITCODE -ne 0) {
     throw "IPC engine.status probe failed against $endpointFile"
   }
@@ -162,7 +169,7 @@ req.end();
   if ($launcher.HasExited) {
     throw "Lighthop.exe exited before diagnostic timeout (exit code $($launcher.ExitCode))"
   }
-  & node -e $probeScript $endpointFile
+  & node -e $probeScript $endpointFile $expectedCoreVersion
   if ($LASTEXITCODE -ne 0) {
     throw "Core IPC daemon did not survive past 30s diagnostic timeout"
   }

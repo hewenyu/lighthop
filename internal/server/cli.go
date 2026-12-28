@@ -284,7 +284,7 @@ func runUserList(ctx context.Context, args []string, stdout, stderr io.Writer) i
 			return 0
 		}
 	}
-	st, err := store.Open(ctx, cfg.Database)
+	st, err := store.OpenReadOnly(ctx, cfg.Database)
 	if err != nil {
 		fmt.Fprintf(stderr, "lighthop-server user list: %v\n", err)
 		return 1

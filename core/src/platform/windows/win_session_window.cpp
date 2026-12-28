@@ -10,10 +10,13 @@
 #include <windowsx.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <functional>
+#include <future>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace lighthop::platform {
@@ -21,6 +24,7 @@ namespace lighthop::platform {
 namespace {
 
 constexpr COLORREF kBackgroundColor = RGB(8, 15, 29);
+constexpr UINT kMsgApplyLock = WM_APP + 1;
 
 std::wstring utf8_to_wide_title(std::string_view utf8) {
     if (utf8.empty()) return L"Lighthop Remote";
@@ -31,6 +35,13 @@ std::wstring utf8_to_wide_title(std::string_view utf8) {
     return out;
 }
 
+struct QueuedEvent {
+    enum class Kind { Pointer, Key, Reset, Unlock };
+    Kind kind = Kind::Reset;
+    input::PointerEvent pointer{};
+    input::KeyEvent key{};
+};
+
 class WinSessionWindow final : public ViewerWindow {
 public:
     ~WinSessionWindow() override { close(); }
@@ -39,6 +50,116 @@ public:
         close();
         if (width == 0u || height == 0u) return LH_ERR_INVALID_ARG;
 
+        closed_.store(false, std::memory_order_release);
+        desired_lock_.store(false, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> lock(event_mu_);
+            events_.clear();
+        }
+        {
+            std::lock_guard<std::mutex> lock(frame_mu_);
+            frame_w_ = width;
+            frame_h_ = height;
+            frame_bgra_.clear();
+        }
+
+        std::promise<lh_error_t> ready;
+        std::future<lh_error_t> ready_fut = ready.get_future();
+        ui_thread_ = std::thread([this, title, width, height, ready = std::move(ready)]() mutable {
+            ui_main(title, width, height, std::move(ready));
+        });
+        const lh_error_t rc = ready_fut.get();
+        if (rc != LH_OK) {
+            if (ui_thread_.joinable() && ui_thread_.get_id() != std::this_thread::get_id()) {
+                ui_thread_.join();
+            }
+            return rc;
+        }
+        return LH_OK;
+    }
+
+    lh_error_t present(const VideoFrameRaw& frame) override {
+        HWND hwnd = hwnd_.load(std::memory_order_acquire);
+        if (hwnd == nullptr || closed_.load(std::memory_order_acquire)) return LH_ERR_INVALID_STATE;
+        const std::size_t expected = static_cast<std::size_t>(frame.width) * static_cast<std::size_t>(frame.height) * 4u;
+        if (frame.width == 0u || frame.height == 0u || frame.bgra.size() != expected) {
+            return LH_ERR_INVALID_ARG;
+        }
+        {
+            std::lock_guard<std::mutex> lock(frame_mu_);
+            frame_w_ = frame.width;
+            frame_h_ = frame.height;
+            frame_bgra_ = frame.bgra;
+        }
+        (void)::InvalidateRect(hwnd, nullptr, FALSE);
+        return LH_OK;
+    }
+
+    bool process_events(const ViewerInput& input) override {
+        if (hwnd_.load(std::memory_order_acquire) == nullptr && closed_.load(std::memory_order_acquire)) {
+            return false;
+        }
+        std::vector<QueuedEvent> batch;
+        {
+            std::lock_guard<std::mutex> lock(event_mu_);
+            batch.swap(events_);
+        }
+        for (const auto& ev : batch) {
+            switch (ev.kind) {
+                case QueuedEvent::Kind::Pointer:
+                    if (input.pointer) input.pointer(ev.pointer);
+                    break;
+                case QueuedEvent::Kind::Key:
+                    if (input.key) input.key(ev.key);
+                    break;
+                case QueuedEvent::Kind::Unlock:
+                    if (input.unlock) input.unlock();
+                    break;
+                case QueuedEvent::Kind::Reset:
+                    if (input.reset) input.reset();
+                    break;
+            }
+        }
+        return !closed_.load(std::memory_order_acquire) && hwnd_.load(std::memory_order_acquire) != nullptr;
+    }
+
+    lh_error_t set_relative_mouse_lock(bool locked) override {
+        HWND hwnd = hwnd_.load(std::memory_order_acquire);
+        if (hwnd == nullptr || closed_.load(std::memory_order_acquire)) return LH_ERR_INVALID_STATE;
+        if (desired_lock_.exchange(locked, std::memory_order_acq_rel) == locked) return LH_OK;
+        (void)::PostMessageW(hwnd, kMsgApplyLock, locked ? 1u : 0u, 0);
+        return LH_OK;
+    }
+
+    void set_on_input_reset(std::function<void()> cb) override {
+        std::lock_guard<std::mutex> lock(mu_);
+        on_reset_ = std::move(cb);
+    }
+
+    void close() noexcept override {
+        closed_.store(true, std::memory_order_release);
+        desired_lock_.store(false, std::memory_order_release);
+        HWND hwnd = hwnd_.load(std::memory_order_acquire);
+        if (hwnd != nullptr) {
+            (void)::PostMessageW(hwnd, WM_CLOSE, 0u, 0);
+        }
+        if (ui_thread_.joinable() && ui_thread_.get_id() != std::this_thread::get_id()) {
+            ui_thread_.join();
+        }
+        hwnd_.store(nullptr, std::memory_order_release);
+        trigger_input_reset();
+        {
+            std::lock_guard<std::mutex> lock(event_mu_);
+            events_.clear();
+        }
+        std::lock_guard<std::mutex> lock(frame_mu_);
+        frame_bgra_.clear();
+        frame_w_ = 0u;
+        frame_h_ = 0u;
+    }
+
+private:
+    void ui_main(const std::string& title, std::uint32_t width, std::uint32_t height, std::promise<lh_error_t> ready) {
         using SetThreadDpiFn = DPI_AWARENESS_CONTEXT(WINAPI*)(DPI_AWARENESS_CONTEXT);
         if (HMODULE user32 = ::GetModuleHandleW(L"user32.dll")) {
             auto fn = reinterpret_cast<SetThreadDpiFn>(::GetProcAddress(user32, "SetThreadDpiAwarenessContext"));
@@ -67,15 +188,15 @@ public:
         const DWORD style = WS_OVERLAPPEDWINDOW | WS_VISIBLE;
         (void)::AdjustWindowRectEx(&adj, style, FALSE, 0u);
 
-        const std::wstring wtitle = utf8_to_wide_title(title);
-        closed_ = false;
+        locked_ = false;
         focused_ = false;
-        unlocking_ = false;
         modifiers_ = 0u;
+        input_tracker_.on_focus_loss();
         view_w_ = client_w;
         view_h_ = client_h;
 
-        hwnd_ = ::CreateWindowExW(
+        const std::wstring wtitle = utf8_to_wide_title(title);
+        HWND hwnd = ::CreateWindowExW(
             0u,
             wc.lpszClassName,
             wtitle.c_str(),
@@ -88,10 +209,15 @@ public:
             nullptr,
             inst,
             this);
-        if (!hwnd_) return LH_ERR_IO;
+        if (!hwnd) {
+            closed_.store(true, std::memory_order_release);
+            ready.set_value(LH_ERR_IO);
+            return;
+        }
+        hwnd_.store(hwnd, std::memory_order_release);
 
         RECT crc{};
-        if (::GetClientRect(hwnd_, &crc)) {
+        if (::GetClientRect(hwnd, &crc)) {
             view_w_ = std::max(1, static_cast<int>(crc.right - crc.left));
             view_h_ = std::max(1, static_cast<int>(crc.bottom - crc.top));
         }
@@ -99,109 +225,60 @@ public:
         RAWINPUTDEVICE rid{};
         rid.usUsagePage = 0x01;
         rid.usUsage = 0x02;
-        rid.hwndTarget = hwnd_;
+        rid.hwndTarget = hwnd;
         (void)::RegisterRawInputDevices(&rid, 1u, sizeof(rid));
-        return LH_OK;
-    }
+        ready.set_value(LH_OK);
 
-    lh_error_t present(const VideoFrameRaw& frame) override {
-        if (hwnd_ == nullptr) return LH_ERR_INVALID_STATE;
-        const std::size_t expected = static_cast<std::size_t>(frame.width) * static_cast<std::size_t>(frame.height) * 4u;
-        if (frame.width == 0u || frame.height == 0u || frame.bgra.size() != expected) {
-            return LH_ERR_INVALID_ARG;
-        }
-        {
-            std::lock_guard<std::mutex> lock(frame_mu_);
-            frame_w_ = frame.width;
-            frame_h_ = frame.height;
-            frame_bgra_ = frame.bgra;
-        }
-        HDC dc = ::GetDC(hwnd_);
-        if (dc != nullptr) {
-            blit_locked_frame(dc);
-            (void)::ReleaseDC(hwnd_, dc);
-        }
-        return LH_OK;
-    }
-
-    bool process_events(const ViewerInput& input) override {
-        if (hwnd_ == nullptr || closed_) return false;
-        active_input_ = &input;
         MSG msg{};
-        for (int i = 0; i < 128 && ::PeekMessageW(&msg, nullptr, 0u, 0u, PM_REMOVE); ++i) {
-            if (msg.message == WM_QUIT) {
-                closed_ = true;
-                break;
-            }
+        while (::GetMessageW(&msg, nullptr, 0u, 0u) > 0) {
             (void)::TranslateMessage(&msg);
             (void)::DispatchMessageW(&msg);
-            if (closed_) break;
         }
-        active_input_ = nullptr;
-        return !closed_ && hwnd_ != nullptr;
+        // Always release cursor clip/visibility on the UI thread that owns the window.
+        apply_mouse_lock(hwnd, false);
+        hwnd_.store(nullptr, std::memory_order_release);
+        closed_.store(true, std::memory_order_release);
     }
 
-    lh_error_t set_relative_mouse_lock(bool locked) override {
-        if (hwnd_ == nullptr) return LH_ERR_INVALID_STATE;
-        locked = locked && focused_;
-        if (locked_ == locked) return LH_OK;
+    void push_event(QueuedEvent ev) {
+        std::lock_guard<std::mutex> lock(event_mu_);
+        events_.push_back(std::move(ev));
+    }
+
+    void apply_mouse_lock(HWND hwnd, bool locked) noexcept {
+        locked = locked && focused_ && hwnd != nullptr && !closed_.load(std::memory_order_acquire);
+        if (locked_ == locked) return;
         locked_ = locked;
         if (locked) {
             RECT rc{};
-            if (::GetClientRect(hwnd_, &rc)) {
+            if (::GetClientRect(hwnd, &rc)) {
                 POINT tl{rc.left, rc.top};
                 POINT br{rc.right, rc.bottom};
-                (void)::ClientToScreen(hwnd_, &tl);
-                (void)::ClientToScreen(hwnd_, &br);
+                (void)::ClientToScreen(hwnd, &tl);
+                (void)::ClientToScreen(hwnd, &br);
                 RECT screen_rc{tl.x, tl.y, br.x, br.y};
                 (void)::ClipCursor(&screen_rc);
-                center_cursor();
+                center_cursor(hwnd);
             }
             (void)::ShowCursor(FALSE);
         } else {
             (void)::ClipCursor(nullptr);
             (void)::ShowCursor(TRUE);
         }
-        return LH_OK;
     }
 
-    void set_on_input_reset(std::function<void()> cb) override {
-        std::lock_guard<std::mutex> lock(mu_);
-        on_reset_ = std::move(cb);
-    }
-
-    void close() noexcept override {
-        if (locked_) {
-            (void)::ClipCursor(nullptr);
-            (void)::ShowCursor(TRUE);
-            locked_ = false;
-        }
-        if (hwnd_ != nullptr) {
-            trigger_input_reset();
-            HWND h = hwnd_;
-            hwnd_ = nullptr;
-            (void)::DestroyWindow(h);
-        }
-        closed_ = true;
-        std::lock_guard<std::mutex> lock(frame_mu_);
-        frame_bgra_.clear();
-        frame_w_ = 0u;
-        frame_h_ = 0u;
-    }
-
-private:
-    void center_cursor() noexcept {
-        if (!hwnd_) return;
+    void center_cursor(HWND hwnd) noexcept {
+        if (!hwnd) return;
         POINT c{view_w_ / 2, view_h_ / 2};
-        if (::ClientToScreen(hwnd_, &c)) {
+        if (::ClientToScreen(hwnd, &c)) {
             (void)::SetCursorPos(c.x, c.y);
         }
     }
 
-    void blit_locked_frame(HDC dc) {
-        if (hwnd_ == nullptr) return;
+    void blit_locked_frame(HWND hwnd, HDC dc) {
+        if (hwnd == nullptr) return;
         RECT rc{};
-        if (!::GetClientRect(hwnd_, &rc)) return;
+        if (!::GetClientRect(hwnd, &rc)) return;
         const int dst_w = rc.right - rc.left;
         const int dst_h = rc.bottom - rc.top;
         if (dst_w <= 0 || dst_h <= 0) return;
@@ -266,7 +343,7 @@ private:
         if (cb) cb();
     }
 
-    bool emit_absolute_point(int x, int y) {
+    bool queue_absolute_point(int x, int y) {
         std::uint32_t fw = 0u;
         std::uint32_t fh = 0u;
         {
@@ -275,31 +352,36 @@ private:
             fh = frame_h_;
         }
         const auto p = map_view_point_to_remote(x, y, view_w_, view_h_, fw, fh);
-        if (p.inside_video && active_input_ && active_input_->pointer) {
-            active_input_->pointer({LH_POINTER_ABSOLUTE, p.abs_x, p.abs_y});
+        if (p.inside_video) {
+            QueuedEvent ev{};
+            ev.kind = QueuedEvent::Kind::Pointer;
+            ev.pointer = {LH_POINTER_ABSOLUTE, p.abs_x, p.abs_y};
+            push_event(ev);
         }
         return p.inside_video;
     }
 
     void handle_mouse_button(int x, int y, std::uint8_t bit, bool down) {
-        if (!active_input_ || !active_input_->pointer) return;
-        if (!locked_ && down && !emit_absolute_point(x, y)) return;
-        active_input_->pointer({down ? LH_POINTER_BUTTON_DOWN : LH_POINTER_BUTTON_UP, bit, 0});
+        if (!locked_ && down && !queue_absolute_point(x, y)) return;
+        QueuedEvent ev{};
+        ev.kind = QueuedEvent::Kind::Pointer;
+        ev.pointer = {down ? LH_POINTER_BUTTON_DOWN : LH_POINTER_BUTTON_UP, bit, 0};
+        push_event(ev);
     }
 
-    void handle_key(LPARAM lp, bool down) {
-        if (!active_input_ || !active_input_->key) return;
+    void handle_key(HWND hwnd, LPARAM lp, bool down) {
         const auto scancode = static_cast<std::uint16_t>((static_cast<std::uint32_t>(lp) >> 16) & 0xFFu);
         const bool extended = ((static_cast<std::uint32_t>(lp) >> 24) & 1u) != 0u;
         const auto hid = win_scancode_to_hid(scancode, extended);
         if (!hid.has_value()) return;
 
-        if (*hid == 41u && ((down && locked_) || (!down && unlocking_))) {
-            unlocking_ = down;
+        if (*hid == 41u && ((down && locked_) || (!down && input_tracker_.unlocking()))) {
+            input_tracker_.set_unlocking(down);
             if (down) {
-                (void)set_relative_mouse_lock(false);
-                if (active_input_->unlock) active_input_->unlock();
-                if (active_input_->reset) active_input_->reset();
+                desired_lock_.store(false, std::memory_order_release);
+                apply_mouse_lock(hwnd, false);
+                push_event(QueuedEvent{QueuedEvent::Kind::Unlock, {}, {}});
+                push_event(QueuedEvent{QueuedEvent::Kind::Reset, {}, {}});
             }
             return;
         }
@@ -308,7 +390,10 @@ private:
             if (down) modifiers_ |= mask;
             else modifiers_ &= static_cast<std::uint8_t>(~mask);
         }
-        active_input_->key({*hid, down, modifiers_, 1u});
+        QueuedEvent ev{};
+        ev.kind = QueuedEvent::Kind::Key;
+        ev.key = {*hid, down, modifiers_, 1u};
+        push_event(ev);
     }
 
     static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -319,12 +404,20 @@ private:
         auto* self = reinterpret_cast<WinSessionWindow*>(::GetWindowLongPtrW(hwnd, GWLP_USERDATA));
         if (self != nullptr) {
             switch (msg) {
+                case kMsgApplyLock:
+                    self->apply_mouse_lock(hwnd, wp != 0u && self->desired_lock_.load(std::memory_order_acquire));
+                    return 0;
                 case WM_CLOSE:
-                    self->closed_ = true;
+                    self->closed_.store(true, std::memory_order_release);
+                    self->desired_lock_.store(false, std::memory_order_release);
+                    self->apply_mouse_lock(hwnd, false);
+                    self->push_event(QueuedEvent{QueuedEvent::Kind::Reset, {}, {}});
+                    (void)::DestroyWindow(hwnd);
                     return 0;
                 case WM_DESTROY:
-                    self->closed_ = true;
-                    self->hwnd_ = nullptr;
+                    self->closed_.store(true, std::memory_order_release);
+                    self->hwnd_.store(nullptr, std::memory_order_release);
+                    ::PostQuitMessage(0);
                     return 0;
                 case WM_SIZE:
                     self->view_w_ = std::max(1, static_cast<int>(LOWORD(lp)));
@@ -335,35 +428,38 @@ private:
                 case WM_PAINT: {
                     PAINTSTRUCT ps{};
                     HDC dc = ::BeginPaint(hwnd, &ps);
-                    if (dc != nullptr) self->blit_locked_frame(dc);
+                    if (dc != nullptr) self->blit_locked_frame(hwnd, dc);
                     (void)::EndPaint(hwnd, &ps);
                     return 0;
                 }
                 case WM_PRINTCLIENT: {
                     HDC dc = reinterpret_cast<HDC>(wp);
-                    if (dc != nullptr) self->blit_locked_frame(dc);
+                    if (dc != nullptr) self->blit_locked_frame(hwnd, dc);
                     return 0;
                 }
                 case WM_SETFOCUS:
                     self->focused_ = true;
+                    if (self->desired_lock_.load(std::memory_order_acquire)) {
+                        self->apply_mouse_lock(hwnd, true);
+                    }
                     return 0;
                 case WM_KILLFOCUS:
                 case WM_ACTIVATE:
                     if (msg == WM_KILLFOCUS || LOWORD(wp) == WA_INACTIVE) {
                         self->modifiers_ = 0u;
                         self->focused_ = false;
+                        self->input_tracker_.on_focus_loss();
                         if (self->locked_) {
-                            (void)self->set_relative_mouse_lock(false);
-                            if (self->active_input_ && self->active_input_->unlock) self->active_input_->unlock();
+                            self->apply_mouse_lock(hwnd, false);
+                            self->push_event(QueuedEvent{QueuedEvent::Kind::Unlock, {}, {}});
                         }
-                        if (self->active_input_ && self->active_input_->reset) self->active_input_->reset();
-                        else self->trigger_input_reset();
+                        self->push_event(QueuedEvent{QueuedEvent::Kind::Reset, {}, {}});
                     } else if (LOWORD(wp) != WA_INACTIVE) {
                         self->focused_ = true;
                     }
                     return 0;
                 case WM_INPUT: {
-                    if (self->locked_ && self->active_input_ && self->active_input_->pointer) {
+                    if (self->locked_) {
                         RAWINPUT raw{};
                         UINT size = sizeof(raw);
                         if (::GetRawInputData(reinterpret_cast<HRAWINPUT>(lp), RID_INPUT, &raw, &size, sizeof(RAWINPUTHEADER)) != static_cast<UINT>(-1)
@@ -372,15 +468,18 @@ private:
                             const int dx = static_cast<int>(raw.data.mouse.lLastX);
                             const int dy = static_cast<int>(raw.data.mouse.lLastY);
                             if (dx != 0 || dy != 0) {
-                                self->active_input_->pointer({LH_POINTER_RELATIVE, dx, dy});
+                                QueuedEvent ev{};
+                                ev.kind = QueuedEvent::Kind::Pointer;
+                                ev.pointer = {LH_POINTER_RELATIVE, dx, dy};
+                                self->push_event(ev);
                             }
                         }
                     }
                     break;
                 }
                 case WM_MOUSEMOVE:
-                    if (!self->locked_ && self->active_input_ && self->active_input_->pointer) {
-                        (void)self->emit_absolute_point(GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
+                    if (!self->locked_) {
+                        (void)self->queue_absolute_point(GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
                     }
                     return 0;
                 case WM_LBUTTONDOWN:
@@ -401,28 +500,54 @@ private:
                 case WM_MBUTTONUP:
                     self->handle_mouse_button(GET_X_LPARAM(lp), GET_Y_LPARAM(lp), input::kMouseMiddle, false);
                     return 0;
-                case WM_MOUSEWHEEL:
-                    if (self->active_input_ && self->active_input_->pointer) {
-                        const int delta = GET_WHEEL_DELTA_WPARAM(wp);
-                        const int steps = delta >= 0 ? std::max(1, delta / WHEEL_DELTA) : std::min(-1, delta / WHEEL_DELTA);
-                        self->active_input_->pointer({LH_POINTER_SCROLL, 0, steps});
+                case WM_XBUTTONDOWN:
+                case WM_XBUTTONUP: {
+                    const WORD xbtn = GET_XBUTTON_WPARAM(wp);
+                    const bool down = (msg == WM_XBUTTONDOWN);
+                    if (xbtn == XBUTTON1) {
+                        self->handle_mouse_button(GET_X_LPARAM(lp), GET_Y_LPARAM(lp), input::kMouseBack, down);
+                        return TRUE;
+                    }
+                    if (xbtn == XBUTTON2) {
+                        self->handle_mouse_button(GET_X_LPARAM(lp), GET_Y_LPARAM(lp), input::kMouseFwd, down);
+                        return TRUE;
+                    }
+                    break;
+                }
+                case WM_MOUSEWHEEL: {
+                    std::int32_t sx = 0;
+                    std::int32_t sy = 0;
+                    self->input_tracker_.accumulate_scroll(
+                        0.0, static_cast<double>(GET_WHEEL_DELTA_WPARAM(wp)), static_cast<double>(WHEEL_DELTA), sx, sy);
+                    if (sx != 0 || sy != 0) {
+                        QueuedEvent ev{};
+                        ev.kind = QueuedEvent::Kind::Pointer;
+                        ev.pointer = {LH_POINTER_SCROLL, sx, sy};
+                        self->push_event(ev);
                     }
                     return 0;
-                case WM_MOUSEHWHEEL:
-                    if (self->active_input_ && self->active_input_->pointer) {
-                        const int delta = GET_WHEEL_DELTA_WPARAM(wp);
-                        const int steps = delta >= 0 ? std::max(1, delta / WHEEL_DELTA) : std::min(-1, delta / WHEEL_DELTA);
-                        self->active_input_->pointer({LH_POINTER_SCROLL, steps, 0});
+                }
+                case WM_MOUSEHWHEEL: {
+                    std::int32_t sx = 0;
+                    std::int32_t sy = 0;
+                    self->input_tracker_.accumulate_scroll(
+                        static_cast<double>(GET_WHEEL_DELTA_WPARAM(wp)), 0.0, static_cast<double>(WHEEL_DELTA), sx, sy);
+                    if (sx != 0 || sy != 0) {
+                        QueuedEvent ev{};
+                        ev.kind = QueuedEvent::Kind::Pointer;
+                        ev.pointer = {LH_POINTER_SCROLL, sx, sy};
+                        self->push_event(ev);
                     }
                     return 0;
+                }
                 case WM_KEYDOWN:
                 case WM_SYSKEYDOWN:
                     if ((static_cast<std::uint64_t>(lp) & (1ull << 30)) != 0u) return 0;
-                    self->handle_key(lp, true);
+                    self->handle_key(hwnd, lp, true);
                     return 0;
                 case WM_KEYUP:
                 case WM_SYSKEYUP:
-                    self->handle_key(lp, false);
+                    self->handle_key(hwnd, lp, false);
                     return 0;
                 default:
                     break;
@@ -431,17 +556,22 @@ private:
         return ::DefWindowProcW(hwnd, msg, wp, lp);
     }
 
-    HWND hwnd_ = nullptr;
+    std::atomic<HWND> hwnd_{nullptr};
+    std::atomic<bool> closed_{false};
+    std::atomic<bool> desired_lock_{false};
+    std::thread ui_thread_;
+    // Accessed exclusively on ui_thread_.
     int view_w_ = 0;
     int view_h_ = 0;
     bool locked_ = false;
     bool focused_ = false;
-    bool unlocking_ = false;
-    bool closed_ = false;
     std::uint8_t modifiers_ = 0u;
-    const ViewerInput* active_input_ = nullptr;
+    ViewerInputTracker input_tracker_;
+
     std::mutex mu_;
     std::function<void()> on_reset_;
+    std::mutex event_mu_;
+    std::vector<QueuedEvent> events_;
     std::mutex frame_mu_;
     std::uint32_t frame_w_ = 0u;
     std::uint32_t frame_h_ = 0u;
@@ -454,8 +584,5 @@ std::unique_ptr<ViewerWindow> create_viewer_window() {
     return std::make_unique<WinSessionWindow>();
 }
 
-std::unique_ptr<ISessionWindow> create_platform_session_window() {
-    return create_viewer_window();
 }
 
-}

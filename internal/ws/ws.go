@@ -29,15 +29,17 @@ const (
 	OpcodePing         byte = 0x9
 	OpcodePong         byte = 0xA
 
-	DefaultMaxMessageBytes = 64 << 10
-	wsGUID                 = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+	DefaultMaxMessageBytes      = 64 << 10
+	maxConsecutiveControlFrames = 16
+	wsGUID                      = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 )
 
 var (
-	ErrBadHandshake  = errors.New("ws: invalid handshake")
-	ErrFrameTooLarge = errors.New("ws: message exceeds size limit")
-	ErrProtocol      = errors.New("ws: protocol violation")
-	ErrClosed        = errors.New("ws: connection closed")
+	ErrBadHandshake           = errors.New("ws: invalid handshake")
+	ErrFrameTooLarge          = errors.New("ws: message exceeds size limit")
+	ErrProtocol               = errors.New("ws: protocol violation")
+	ErrClosed                 = errors.New("ws: connection closed")
+	errTooManyControlFrames   = fmt.Errorf("%w: too many consecutive control frames", ErrProtocol)
 )
 
 type UpgradeOptions struct {
@@ -53,6 +55,11 @@ type Conn struct {
 
 	readMu  sync.Mutex
 	writeMu sync.Mutex
+
+	// Separate lock so SetWriteDeadline can interrupt a blocked Write holding writeMu.
+	writeDeadlineMu sync.Mutex
+	writeDeadline   time.Time
+	writeGen        uint64
 
 	closeOnce sync.Once
 	closed    chan struct{}
@@ -81,6 +88,10 @@ func Upgrade(w http.ResponseWriter, r *http.Request, opts UpgradeOptions) (*Conn
 	if r.Method != http.MethodGet {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return nil, fmt.Errorf("%w: method %s", ErrBadHandshake, r.Method)
+	}
+	if !r.ProtoAtLeast(1, 1) {
+		http.Error(w, "http/1.1 required", http.StatusHTTPVersionNotSupported)
+		return nil, fmt.Errorf("%w: HTTP/%d.%d not supported", ErrBadHandshake, r.ProtoMajor, r.ProtoMinor)
 	}
 	if opts.CheckOrigin != nil && !opts.CheckOrigin(r) {
 		http.Error(w, "forbidden origin", http.StatusForbidden)
@@ -116,6 +127,10 @@ func Upgrade(w http.ResponseWriter, r *http.Request, opts UpgradeOptions) (*Conn
 	netConn, rw, err := hijacker.Hijack()
 	if err != nil {
 		return nil, fmt.Errorf("%w: hijack: %v", ErrBadHandshake, err)
+	}
+	if rw.Reader.Buffered() != 0 {
+		_ = netConn.Close()
+		return nil, fmt.Errorf("%w: unexpected pipelined bytes", ErrBadHandshake)
 	}
 
 	accept := computeAccept(key)
@@ -242,14 +257,28 @@ func Dial(ctx context.Context, rawURL string, headers http.Header, tlsCfg *tls.C
 	if deadline, ok := ctx.Deadline(); ok {
 		_ = netConn.SetDeadline(deadline)
 	}
-	if _, err := io.WriteString(netConn, sb.String()); err != nil {
+	stopCancel := context.AfterFunc(ctx, func() {
 		_ = netConn.Close()
+	})
+	if _, err := io.WriteString(netConn, sb.String()); err != nil {
+		stopCancel()
+		_ = netConn.Close()
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, nil, ctxErr
+		}
 		return nil, nil, err
 	}
 
 	br := bufio.NewReader(netConn)
 	req := &http.Request{Method: http.MethodGet, URL: u}
 	resp, err := http.ReadResponse(br, req)
+	if !stopCancel() {
+		if resp != nil && resp.Body != nil {
+			_ = resp.Body.Close()
+		}
+		_ = netConn.Close()
+		return nil, nil, ctx.Err()
+	}
 	if err != nil {
 		_ = netConn.Close()
 		return nil, nil, err
@@ -297,7 +326,12 @@ func (c *Conn) SetReadDeadline(t time.Time) error {
 }
 
 func (c *Conn) SetWriteDeadline(t time.Time) error {
-	return c.conn.SetWriteDeadline(t)
+	c.writeDeadlineMu.Lock()
+	c.writeDeadline = t
+	c.writeGen++
+	err := c.conn.SetWriteDeadline(t)
+	c.writeDeadlineMu.Unlock()
+	return err
 }
 
 func (c *Conn) RemoteAddr() net.Addr {
@@ -333,9 +367,21 @@ func (c *Conn) WriteMessageTimeout(opcode byte, payload []byte, timeout time.Dur
 	defer c.writeMu.Unlock()
 
 	if timeout > 0 {
-		_ = c.conn.SetWriteDeadline(time.Now().Add(timeout))
+		c.writeDeadlineMu.Lock()
+		prev := c.writeDeadline
+		gen := c.writeGen
+		temp := time.Now().Add(timeout)
+		if !prev.IsZero() && prev.Before(temp) {
+			temp = prev
+		}
+		_ = c.conn.SetWriteDeadline(temp)
+		c.writeDeadlineMu.Unlock()
 		defer func() {
-			_ = c.conn.SetWriteDeadline(time.Time{})
+			c.writeDeadlineMu.Lock()
+			if c.writeGen == gen {
+				_ = c.conn.SetWriteDeadline(prev)
+			}
+			c.writeDeadlineMu.Unlock()
 		}()
 	}
 	return c.writeFrameLocked(opcode, payload)
@@ -432,6 +478,9 @@ func (c *Conn) readSingleFrame() (fin bool, opcode byte, payload []byte, err err
 			return false, 0, nil, err
 		}
 		length = uint64(binary.BigEndian.Uint16(ext[:]))
+		if length < 126 {
+			return false, 0, nil, fmt.Errorf("%w: non-minimal 16-bit length %d", ErrProtocol, length)
+		}
 	case 127:
 		var ext [8]byte
 		if _, err = io.ReadFull(c.br, ext[:]); err != nil {
@@ -440,6 +489,9 @@ func (c *Conn) readSingleFrame() (fin bool, opcode byte, payload []byte, err err
 		length = binary.BigEndian.Uint64(ext[:])
 		if length&(1<<63) != 0 {
 			return false, 0, nil, fmt.Errorf("%w: invalid 64-bit length", ErrProtocol)
+		}
+		if length <= 65535 {
+			return false, 0, nil, fmt.Errorf("%w: non-minimal 64-bit length %d", ErrProtocol, length)
 		}
 	}
 
@@ -505,9 +557,10 @@ func (c *Conn) ReadMessage() (opcode byte, payload []byte, err error) {
 	defer c.readMu.Unlock()
 
 	var (
-		fragOpcode byte
-		fragBuf    []byte
-		inFrag     bool
+		fragOpcode    byte
+		fragBuf       []byte
+		inFrag        bool
+		controlFrames int
 	)
 
 	for {
@@ -518,9 +571,22 @@ func (c *Conn) ReadMessage() (opcode byte, payload []byte, err error) {
 
 		switch op {
 		case OpcodePing:
-			_ = c.WriteMessageTimeout(OpcodePong, data, 5*time.Second)
+			controlFrames++
+			if controlFrames > maxConsecutiveControlFrames {
+				_ = c.Close()
+				return 0, nil, errTooManyControlFrames
+			}
+			if err := c.WriteMessageTimeout(OpcodePong, data, 5*time.Second); err != nil {
+				_ = c.Close()
+				return 0, nil, err
+			}
 			continue
 		case OpcodePong:
+			controlFrames++
+			if controlFrames > maxConsecutiveControlFrames {
+				_ = c.Close()
+				return 0, nil, errTooManyControlFrames
+			}
 			c.pongMu.Lock()
 			fn := c.pongHandler
 			c.pongMu.Unlock()
@@ -533,6 +599,7 @@ func (c *Conn) ReadMessage() (opcode byte, payload []byte, err error) {
 			_ = c.Close()
 			return 0, nil, io.EOF
 		case OpcodeText, OpcodeBinary:
+			controlFrames = 0
 			if inFrag {
 				return 0, nil, fmt.Errorf("%w: nested data frame", ErrProtocol)
 			}
@@ -546,6 +613,7 @@ func (c *Conn) ReadMessage() (opcode byte, payload []byte, err error) {
 			fragOpcode = op
 			fragBuf = data
 		case OpcodeContinuation:
+			controlFrames = 0
 			if !inFrag {
 				return 0, nil, fmt.Errorf("%w: unexpected continuation", ErrProtocol)
 			}

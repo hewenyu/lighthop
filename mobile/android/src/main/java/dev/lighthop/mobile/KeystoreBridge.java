@@ -3,6 +3,7 @@ package dev.lighthop.mobile;
 import android.security.keystore.KeyGenParameterSpec;
 import android.security.keystore.KeyProperties;
 import java.security.KeyStore;
+import java.util.Arrays;
 import javax.crypto.Cipher;
 import javax.crypto.KeyGenerator;
 import javax.crypto.SecretKey;
@@ -46,13 +47,15 @@ public final class KeystoreBridge {
         if (rawKey == null || rawKey.length != 32) {
             return null;
         }
+        byte[] iv = null;
+        byte[] ct = null;
         try {
             SecretKey key = ensureMasterKey();
             if (key == null) return null;
             Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
             cipher.init(Cipher.ENCRYPT_MODE, key);
-            byte[] iv = cipher.getIV();
-            byte[] ct = cipher.doFinal(rawKey);
+            iv = cipher.getIV();
+            ct = cipher.doFinal(rawKey);
             if (iv == null || iv.length != GCM_IV_BYTES) return null;
             byte[] out = new byte[GCM_IV_BYTES + ct.length];
             System.arraycopy(iv, 0, out, 0, GCM_IV_BYTES);
@@ -60,6 +63,10 @@ public final class KeystoreBridge {
             return out;
         } catch (Exception e) {
             return null;
+        } finally {
+            Arrays.fill(rawKey, (byte) 0);
+            if (iv != null) Arrays.fill(iv, (byte) 0);
+            if (ct != null) Arrays.fill(ct, (byte) 0);
         }
     }
 
@@ -67,15 +74,22 @@ public final class KeystoreBridge {
         if (wrapped == null || wrapped.length <= GCM_IV_BYTES + 16) {
             return null;
         }
+        byte[] plain = null;
+        boolean returned = false;
         try {
             SecretKey key = ensureMasterKey();
             if (key == null) return null;
             Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
             GCMParameterSpec spec = new GCMParameterSpec(GCM_TAG_BITS, wrapped, 0, GCM_IV_BYTES);
             cipher.init(Cipher.DECRYPT_MODE, key, spec);
-            return cipher.doFinal(wrapped, GCM_IV_BYTES, wrapped.length - GCM_IV_BYTES);
+            plain = cipher.doFinal(wrapped, GCM_IV_BYTES, wrapped.length - GCM_IV_BYTES);
+            if (plain == null || plain.length == 0) return null;
+            returned = true;
+            return plain;
         } catch (Exception e) {
             return null;
+        } finally {
+            if (!returned && plain != null) Arrays.fill(plain, (byte) 0);
         }
     }
 }

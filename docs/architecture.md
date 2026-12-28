@@ -43,17 +43,17 @@ flowchart LR
 
 ## 核心边界与约束
 
-- **端到端加密边界**：会话密钥仅在主控端与被控端协商与持有；无论接入公共还是私有 `Relay`，中继节点只能看到并转发加密密文，无法解密画面、音频、输入事件或剪贴板内容。
-- **控制与中继独立部署**：`Server` 不承载媒体数据面流量，可独立扩缩容与自托管；`Relay` 可独立增删并支持公共与私有节点共存。
+- **端到端加密边界**：会话密钥仅在主控端与被控端经 `lh-hs1-v2`/`lh-hs2-v2` 转录（绑定 `ctrl_pk`/`host_pk`/`sig_c`/`sig_h`，不绑定 `server_origin`）协商与持有，本地 keystore 采用 `"LHS2"` 头与 `kind:name` AAD；无论接入公共还是私有 `Relay`，中继仅盲转发密文并钉扎追加 `96B` Ed25519 槽位证明的 `BindProof`，无法解密载荷。
+- **控制与中继独立部署**：`Server` 不承载媒体数据面流量，可独立扩缩容与自托管；`Relay` 可独立增删并支持公共与私有节点共存。容器模板默认 `cap_drop: [ALL]`、无 `/run/lighthop` 运行时目录。
 - **私有中继授权**：主控端和被控端分别向 `Server` 申请短期票据，`Relay` 在绑定时离线验票。长时间直连后需要重新绑定时，客户端按需[续签票据](../core/README.md#桌面会话)。
-- **媒体与输入**：NSH 负责会话控制与状态展示。Linux、Windows、macOS 与 Android 的 H.264 画面在原生组件与核心之间传递，指针和键盘事件沿加密会话返回被控端。平台能力见 [core/README.md](../core/README.md) 和 [mobile/README.md](../mobile/README.md)。
+- **媒体与输入**：NSH 负责会话控制与状态展示（`sessionSync.ts` 维护单调 `BigInt(seq)` 与域 epoch 守卫）。Linux X11 主控模式保留查看器、解码器与 `x11_clipboard.cpp`，其余平台边界见 [core/README.md](../core/README.md) 和 [mobile/README.md](../mobile/README.md)。
 - **免设备码直连**：主控端通过自托管 `Server` 获取个人名下在线设备列表后直接发起连接，不依赖临时设备码配对。
 
 ## 工程模块与协议边界
 
 - **外层盲路由帧**：`protocol/` 定义固定 32 字节大端头部 `WireHeaderV1`、整帧 1200 字节上限与同端口 RFC 5389 STUN 分流规则；Go `internal/wire` 与 C++ `lighthop::wire` 对称实现并共同读取 [protocol/wire-v1-vectors.json](../protocol/wire-v1-vectors.json)，契约见 [protocol/README.md](../protocol/README.md)。
-- **C++ 核心与前端**：`core/` 静态集成 `libsodium`（加密与随机数）与 `libopus`（低延迟音频编解码基础），通过 `core/include/lighthop_core.h` 暴露纯 C ABI v1（单引擎 `lh_engine_t`、原子 `VideoSink` 回调排空栅栏、`lh_engine_request_keyframe` 与 `127.0.0.1` 鉴权 WebSocket IPC 快车道分发）；`app/` 以纯 TSX NSH 承载控制面，通过 `SessionBridge` 经 `Authorization: Bearer` 仅连接 `ws://127.0.0.1:<port>/ipc`，不包含业务 Rust。
-- **Go 独立部署单元**：`internal/server`（双数据库 SQLite/PostgreSQL 存储、Argon2id 鉴权、设备持钥注册、CAS 在线状态机、信令与无状态签票，见 [internal/server/README.md](../internal/server/README.md)）与 `internal/relay`（公共零放大 `BIND_COOKIE`、私有离线验票与 `WSS` 兜底，见 [internal/relay/README.md](../internal/relay/README.md)）双向依赖隔离，`internal/relay` 禁止引入 `database/sql`、SQL 驱动与 `argon2`，`internal/wire` 不依赖二者。
+- **C++ 核心与前端**：`core/` 静态集成 `libsodium`（加密与随机数）与 `libopus`（`OPUS_APPLICATION_AUDIO` + Float32 + PLC 基础），通过 `core/include/lighthop_core.h` 暴露纯 C ABI v1（单引擎 `lh_engine_t`、尾部追加 `state_dir_utf8`、编译期 `hostSupported`、原子 `VideoSink` 排空栅栏、`lh_engine_request_keyframe` 与 `127.0.0.1` 鉴权 WebSocket IPC 快车道）；`app/` 以纯 TSX NSH 承载控制面，通过 `SessionBridge` 经 `Authorization: Bearer` 仅连接 `ws://127.0.0.1:<port>/ipc`，不包含业务 Rust。
+- **Go 独立部署单元**：`internal/server`（SQLite 读写分离/PostgreSQL 存储、Argon2id 鉴权、fail-closed TLS 热重载、严格 XFF 与限流、设备持钥注册、CAS 在线状态机、信令与无状态签票，见 [internal/server/README.md](../internal/server/README.md)）与 `internal/relay`（公共零放大 `BIND_COOKIE`、私有离线验票、签名 `BindProof` 与 `WSS` 兜底，见 [internal/relay/README.md](../internal/relay/README.md)）双向依赖隔离，`internal/relay` 禁止引入 `database/sql`、SQL 驱动与 `argon2`，`internal/wire` 不依赖二者。
 - **许可证与依赖**：仓库自有文件统一 `SPDX-License-Identifier: LicenseRef-MITNC-1.0`；第三方依赖登记于 [dependency-licenses.json](../scripts/governance/dependency-licenses.json) 允许宽松 SPDX 白名单。
 
 ## 部署与运维手册
@@ -74,4 +74,5 @@ flowchart LR
 - [Windows 与 macOS 原生桌面串流及 Kiln 全平台打包流水线](../.agents/notes/implemented/architecture/2026-12-27-windows-and-macos-native-desktop-streaming-and-kiln-packaging.md)
 - [多架构 Distroless 角色容器镜像与 Kiln BuildKit 发布](../.agents/notes/implemented/architecture/2026-12-27-multi-arch-distroless-docker-role-image-and-kiln-buildkit-publish.md)
 - [统一单轨会话数据流与控制面状态机加固](../.agents/notes/implemented/simplification/2026-12-27-unified-session-dataflow-and-control-state-hardening.md)
-- [低延迟 Opus 音频管线与自适应分数重采样设计（提案）](../.agents/notes/proposed/feature/2026-12-27-low-latency-opus-audio-pipeline-and-clock-drift-design.md)
+- [五波安全、并发与跨平台审计加固](../.agents/notes/implemented/bug-fix/2026-12-28-audit-security-concurrency-and-cross-platform-hardening.md)
+- [低延迟 Opus 音频管线与缓冲水位 PI 漂移控制设计（提案）](../.agents/notes/proposed/feature/2026-12-27-low-latency-opus-audio-pipeline-and-clock-drift-design.md)

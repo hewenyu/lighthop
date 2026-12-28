@@ -14,6 +14,8 @@
 #include <atomic>
 #include <chrono>
 #include <cstring>
+#include <mutex>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -24,6 +26,42 @@ namespace {
 std::uint64_t steady_now_us() noexcept {
     return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
         std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+
+void ensure_per_monitor_dpi_aware() noexcept {
+    static std::once_flag once;
+    std::call_once(once, []() {
+        using SetProcessDpiFn = BOOL(WINAPI*)(DPI_AWARENESS_CONTEXT);
+        if (HMODULE user32 = ::GetModuleHandleW(L"user32.dll")) {
+            auto fn = reinterpret_cast<SetProcessDpiFn>(::GetProcAddress(user32, "SetProcessDpiAwarenessContext"));
+            if (fn != nullptr) (void)fn(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        }
+    });
+    using SetThreadDpiFn = DPI_AWARENESS_CONTEXT(WINAPI*)(DPI_AWARENESS_CONTEXT);
+    if (HMODULE user32 = ::GetModuleHandleW(L"user32.dll")) {
+        auto fn = reinterpret_cast<SetThreadDpiFn>(::GetProcAddress(user32, "SetThreadDpiAwarenessContext"));
+        if (fn != nullptr) (void)fn(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+}
+
+bool parse_display_id(std::string_view id, UINT& out_adapter, UINT& out_output) noexcept {
+    out_adapter = 0u;
+    out_output = 0u;
+    if (id.empty()) return true;
+    const std::size_t colon = id.find(':');
+    if (colon == std::string_view::npos || colon == 0u || colon + 1u >= id.size()) return false;
+    auto parse_u32 = [](std::string_view part, UINT& val) noexcept -> bool {
+        if (part.empty()) return false;
+        std::uint64_t acc = 0u;
+        for (char c : part) {
+            if (c < '0' || c > '9') return false;
+            acc = acc * 10u + static_cast<std::uint64_t>(c - '0');
+            if (acc > 0xFFFFFFFFull) return false;
+        }
+        val = static_cast<UINT>(acc);
+        return true;
+    };
+    return parse_u32(id.substr(0u, colon), out_adapter) && parse_u32(id.substr(colon + 1u), out_output);
 }
 
 bool is_interactive_window_station() noexcept {
@@ -136,23 +174,41 @@ void scale_bgra_bilinear(
     }
 }
 
-void composite_cursor_bgra(VideoFrameRaw& vf, std::uint32_t src_w, std::uint32_t src_h) noexcept {
+void composite_cursor_bgra(
+    VideoFrameRaw& vf,
+    int mon_left,
+    int mon_top,
+    std::uint32_t src_w,
+    std::uint32_t src_h
+) noexcept {
     CURSORINFO ci{};
     ci.cbSize = sizeof(ci);
     if (!::GetCursorInfo(&ci) || (ci.flags & CURSOR_SHOWING) == 0u || !ci.hCursor) return;
     if (src_w == 0u || src_h == 0u || vf.width == 0u || vf.height == 0u) return;
     ICONINFO ii{};
-    int cx = ci.ptScreenPos.x;
-    int cy = ci.ptScreenPos.y;
+    int cx = ci.ptScreenPos.x - mon_left;
+    int cy = ci.ptScreenPos.y - mon_top;
+    int cursor_w = 32;
+    int cursor_h = 32;
     if (::GetIconInfo(ci.hCursor, &ii)) {
         cx -= static_cast<int>(ii.xHotspot);
         cy -= static_cast<int>(ii.yHotspot);
+        BITMAP bm{};
+        HBITMAP ref_bmp = ii.hbmColor ? ii.hbmColor : ii.hbmMask;
+        if (ref_bmp && ::GetObjectW(ref_bmp, sizeof(bm), &bm) > 0) {
+            cursor_w = std::clamp(static_cast<int>(bm.bmWidth), 32, 128);
+            const int raw_h = ii.hbmColor ? static_cast<int>(bm.bmHeight) : static_cast<int>(bm.bmHeight / 2);
+            cursor_h = std::clamp(raw_h, 32, 128);
+        }
         if (ii.hbmMask) (void)::DeleteObject(ii.hbmMask);
         if (ii.hbmColor) (void)::DeleteObject(ii.hbmColor);
     }
     const int dst_x = static_cast<int>((static_cast<std::int64_t>(cx) * vf.width) / src_w);
     const int dst_y = static_cast<int>((static_cast<std::int64_t>(cy) * vf.height) / src_h);
-    constexpr int kSize = 32;
+    if (dst_x >= static_cast<int>(vf.width) || dst_y >= static_cast<int>(vf.height) ||
+        dst_x + cursor_w <= 0 || dst_y + cursor_h <= 0) {
+        return;
+    }
     HDC sdc = ::GetDC(nullptr);
     if (!sdc) return;
     HDC mdc = ::CreateCompatibleDC(sdc);
@@ -162,8 +218,8 @@ void composite_cursor_bgra(VideoFrameRaw& vf, std::uint32_t src_w, std::uint32_t
     }
     BITMAPINFO bmi{};
     bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-    bmi.bmiHeader.biWidth = kSize;
-    bmi.bmiHeader.biHeight = -kSize;
+    bmi.bmiHeader.biWidth = cursor_w;
+    bmi.bmiHeader.biHeight = -cursor_h;
     bmi.bmiHeader.biPlanes = 1;
     bmi.bmiHeader.biBitCount = 32;
     bmi.bmiHeader.biCompression = BI_RGB;
@@ -172,25 +228,25 @@ void composite_cursor_bgra(VideoFrameRaw& vf, std::uint32_t src_w, std::uint32_t
     if (dib && bits) {
         HGDIOBJ old = ::SelectObject(mdc, dib);
         auto* cbuf = static_cast<std::uint8_t*>(bits);
-        for (int y = 0; y < kSize; ++y) {
+        for (int y = 0; y < cursor_h; ++y) {
             const int py = dst_y + y;
             if (py < 0 || py >= static_cast<int>(vf.height)) continue;
-            for (int x = 0; x < kSize; ++x) {
+            for (int x = 0; x < cursor_w; ++x) {
                 const int px = dst_x + x;
                 if (px < 0 || px >= static_cast<int>(vf.width)) continue;
-                std::memcpy(cbuf + (y * kSize + x) * 4,
+                std::memcpy(cbuf + static_cast<std::size_t>(y * cursor_w + x) * 4u,
                     vf.bgra.data() + (static_cast<std::size_t>(py) * vf.width + px) * 4u, 4u);
             }
         }
-        (void)::DrawIconEx(mdc, 0, 0, ci.hCursor, 0, 0, 0, nullptr, DI_NORMAL);
-        for (int y = 0; y < kSize; ++y) {
+        (void)::DrawIconEx(mdc, 0, 0, ci.hCursor, cursor_w, cursor_h, 0, nullptr, DI_NORMAL);
+        for (int y = 0; y < cursor_h; ++y) {
             const int py = dst_y + y;
             if (py < 0 || py >= static_cast<int>(vf.height)) continue;
-            for (int x = 0; x < kSize; ++x) {
+            for (int x = 0; x < cursor_w; ++x) {
                 const int px = dst_x + x;
                 if (px < 0 || px >= static_cast<int>(vf.width)) continue;
                 std::memcpy(vf.bgra.data() + (static_cast<std::size_t>(py) * vf.width + px) * 4u,
-                    cbuf + (y * kSize + x) * 4, 4u);
+                    cbuf + static_cast<std::size_t>(y * cursor_w + x) * 4u, 4u);
             }
         }
         (void)::SelectObject(mdc, old);
@@ -216,9 +272,9 @@ void draw_cursor_on_dc(HDC dc, int origin_x, int origin_y) noexcept {
     (void)::DrawIconEx(dc, x, y, ci.hCursor, 0, 0, 0, nullptr, DI_NORMAL);
 }
 
-bool capture_gdi_frame(VideoFrameRaw& out) {
-    const int sw = ::GetSystemMetrics(SM_CXSCREEN);
-    const int sh = ::GetSystemMetrics(SM_CYSCREEN);
+bool capture_gdi_frame(VideoFrameRaw& out, int origin_x, int origin_y, int width, int height) {
+    const int sw = width > 0 ? width : ::GetSystemMetrics(SM_CXSCREEN);
+    const int sh = height > 0 ? height : ::GetSystemMetrics(SM_CYSCREEN);
     if (sw < 16 || sh < 16) return false;
     HDC sdc = ::GetDC(nullptr);
     if (!sdc) return false;
@@ -239,8 +295,8 @@ bool capture_gdi_frame(VideoFrameRaw& out) {
     bool ok = false;
     if (dib && bits) {
         HGDIOBJ old = ::SelectObject(mdc, dib);
-        if (::BitBlt(mdc, 0, 0, sw, sh, sdc, 0, 0, SRCCOPY | CAPTUREBLT) != FALSE) {
-            draw_cursor_on_dc(mdc, 0, 0);
+        if (::BitBlt(mdc, 0, 0, sw, sh, sdc, origin_x, origin_y, SRCCOPY | CAPTUREBLT) != FALSE) {
+            draw_cursor_on_dc(mdc, origin_x, origin_y);
             std::uint32_t dst_w = 0u;
             std::uint32_t dst_h = 0u;
             compute_target_size(static_cast<std::uint32_t>(sw), static_cast<std::uint32_t>(sh), dst_w, dst_h);
@@ -273,6 +329,7 @@ public:
     ~WinScreenCapturer() override { stop(); }
 
     PermissionDiagnostic check_permissions() const override {
+        ensure_per_monitor_dpi_aware();
         const bool interactive = is_interactive_window_station();
         const bool has_output = interactive && (!list_displays().empty() || probe_gdi_screen_readable());
         if (!has_output) {
@@ -282,6 +339,7 @@ public:
     }
 
     std::vector<DisplayInfo> list_displays() const override {
+        ensure_per_monitor_dpi_aware();
         std::vector<DisplayInfo> out;
         IDXGIFactory1* factory = nullptr;
         if (FAILED(::CreateDXGIFactory1(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&factory))) || !factory) {
@@ -309,42 +367,80 @@ public:
         return out;
     }
 
-    lh_error_t start(const std::string&, std::uint32_t fps, std::function<void(const VideoFrameRaw&)> on_frame) override {
+    lh_error_t start(const std::string& display_id, std::uint32_t fps, std::function<void(const VideoFrameRaw&)> on_frame) override {
         if (!on_frame || fps == 0u || fps > 60u) return LH_ERR_INVALID_ARG;
+        UINT target_adapter = 0u;
+        UINT target_output = 0u;
+        if (!parse_display_id(display_id, target_adapter, target_output)) return LH_ERR_INVALID_ARG;
         if (!check_permissions().screen_capture_ok) return LH_ERR_PERMISSION_DENIED;
         stop();
         running_.store(true);
-        worker_ = std::thread([this, fps, cb = std::move(on_frame)]() {
-            const auto frame_interval = std::chrono::milliseconds(1000u / fps);
+        worker_ = std::thread([this, target_adapter, target_output, fps, cb = std::move(on_frame)]() {
+            ensure_per_monitor_dpi_aware();
+            const auto frame_interval = std::chrono::milliseconds(std::max<std::uint32_t>(16u, 1000u / fps));
             ID3D11Device* device = nullptr;
             ID3D11DeviceContext* ctx = nullptr;
-            D3D_FEATURE_LEVEL fl{};
-            const bool have_d3d = SUCCEEDED(::D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, nullptr, 0,
-                D3D11_SDK_VERSION, &device, &fl, &ctx)) && device != nullptr && ctx != nullptr;
-
             IDXGIOutputDuplication* dup = nullptr;
             ID3D11Texture2D* staging = nullptr;
             UINT staging_w = 0u;
             UINT staging_h = 0u;
+            int mon_left = 0;
+            int mon_top = 0;
+            int mon_w = 0;
+            int mon_h = 0;
+            bool force_gdi = false;
+
             auto release_staging = [&]() {
                 if (staging != nullptr) { staging->Release(); staging = nullptr; }
                 staging_w = 0u;
                 staging_h = 0u;
             };
-            auto rebuild = [&]() -> bool {
-                if (!have_d3d) return false;
+            auto release_dup = [&]() {
                 release_staging();
                 if (dup != nullptr) { dup->Release(); dup = nullptr; }
-                IDXGIDevice* dxgi_dev = nullptr;
-                if (FAILED(device->QueryInterface(__uuidof(IDXGIDevice), reinterpret_cast<void**>(&dxgi_dev)))) return false;
-                IDXGIAdapter* adapter = nullptr;
-                const HRESULT ah = dxgi_dev->GetAdapter(&adapter);
-                dxgi_dev->Release();
-                if (FAILED(ah) || !adapter) return false;
+            };
+            auto release_device = [&]() {
+                release_dup();
+                if (ctx != nullptr) { ctx->Release(); ctx = nullptr; }
+                if (device != nullptr) { device->Release(); device = nullptr; }
+            };
+            auto rebuild = [&](bool recreate_device) -> bool {
+                if (recreate_device) release_device();
+                else release_dup();
+
+                IDXGIFactory1* factory = nullptr;
+                if (FAILED(::CreateDXGIFactory1(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&factory))) || !factory) {
+                    return false;
+                }
+                IDXGIAdapter1* adapter = nullptr;
+                HRESULT ah = factory->EnumAdapters1(target_adapter, &adapter);
+                if (FAILED(ah) || !adapter) {
+                    factory->Release();
+                    return false;
+                }
+                if (!device || !ctx) {
+                    D3D_FEATURE_LEVEL fl{};
+                    const HRESULT dh = ::D3D11CreateDevice(adapter, D3D_DRIVER_TYPE_UNKNOWN, nullptr, 0, nullptr, 0,
+                        D3D11_SDK_VERSION, &device, &fl, &ctx);
+                    if (FAILED(dh) || !device || !ctx) {
+                        adapter->Release();
+                        factory->Release();
+                        release_device();
+                        return false;
+                    }
+                }
                 IDXGIOutput* out = nullptr;
-                const HRESULT oh = adapter->EnumOutputs(0, &out);
+                const HRESULT oh = adapter->EnumOutputs(target_output, &out);
                 adapter->Release();
+                factory->Release();
                 if (FAILED(oh) || !out) return false;
+                DXGI_OUTPUT_DESC desc{};
+                if (SUCCEEDED(out->GetDesc(&desc))) {
+                    mon_left = desc.DesktopCoordinates.left;
+                    mon_top = desc.DesktopCoordinates.top;
+                    mon_w = desc.DesktopCoordinates.right - desc.DesktopCoordinates.left;
+                    mon_h = desc.DesktopCoordinates.bottom - desc.DesktopCoordinates.top;
+                }
                 IDXGIOutput1* out1 = nullptr;
                 const HRESULT qh = out->QueryInterface(__uuidof(IDXGIOutput1), reinterpret_cast<void**>(&out1));
                 out->Release();
@@ -354,13 +450,13 @@ public:
                 return SUCCEEDED(dh) && dup != nullptr;
             };
 
-            (void)rebuild();
-            VideoFrameRaw last_dxgi_frame{};
+            (void)rebuild(true);
+            VideoFrameRaw last_dxgi_base{};
             while (running_.load()) {
-                if (!dup && !rebuild()) {
+                if (force_gdi || (!dup && !rebuild(!device))) {
                     const auto start_t = std::chrono::steady_clock::now();
                     VideoFrameRaw vf{};
-                    if (capture_gdi_frame(vf)) {
+                    if (capture_gdi_frame(vf, mon_left, mon_top, mon_w, mon_h)) {
                         cb(vf);
                     }
                     std::this_thread::sleep_until(start_t + frame_interval);
@@ -369,23 +465,53 @@ public:
                 DXGI_OUTDUPL_FRAME_INFO info{};
                 IDXGIResource* res = nullptr;
                 const HRESULT hr = dup->AcquireNextFrame(static_cast<UINT>(frame_interval.count()), &info, &res);
+                if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) {
+                    ++access_lost_rebuilds_;
+                    if (!rebuild(true)) {
+                        std::this_thread::sleep_for(frame_interval);
+                    }
+                    continue;
+                }
                 if (hr == DXGI_ERROR_ACCESS_LOST || hr == DXGI_ERROR_INVALID_CALL) {
                     ++access_lost_rebuilds_;
-                    (void)rebuild();
+                    if (!rebuild(false)) {
+                        std::this_thread::sleep_for(frame_interval);
+                    }
                     continue;
                 }
                 if (hr == DXGI_ERROR_WAIT_TIMEOUT) {
-                    if (!last_dxgi_frame.bgra.empty()) {
-                        last_dxgi_frame.pts_us = steady_now_us();
-                        cb(last_dxgi_frame);
+                    if (!last_dxgi_base.bgra.empty()) {
+                        VideoFrameRaw vf = last_dxgi_base;
+                        vf.pts_us = steady_now_us();
+                        composite_cursor_bgra(vf, mon_left, mon_top, staging_w, staging_h);
+                        cb(vf);
                     }
                     continue;
                 }
                 if (SUCCEEDED(hr) && res != nullptr) {
+                    const bool cursor_only = (info.TotalMetadataBufferSize > 0u && info.LastPresentTime.QuadPart == 0);
+                    if (cursor_only && !last_dxgi_base.bgra.empty()) {
+                        res->Release();
+                        (void)dup->ReleaseFrame();
+                        VideoFrameRaw vf = last_dxgi_base;
+                        vf.pts_us = steady_now_us();
+                        composite_cursor_bgra(vf, mon_left, mon_top, staging_w, staging_h);
+                        cb(vf);
+                        continue;
+                    }
                     ID3D11Texture2D* tex = nullptr;
                     if (SUCCEEDED(res->QueryInterface(__uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&tex))) && tex) {
                         D3D11_TEXTURE2D_DESC td{};
                         tex->GetDesc(&td);
+                        if (td.Format != DXGI_FORMAT_B8G8R8A8_UNORM) {
+                            // HDR / non-BGRA output (e.g. R16G16B16A16_FLOAT, R10G10B10A2_UNORM): fall back to GDI.
+                            tex->Release();
+                            res->Release();
+                            (void)dup->ReleaseFrame();
+                            release_dup();
+                            force_gdi = true;
+                            continue;
+                        }
                         if (td.Width >= 64u && td.Height >= 64u) {
                             if (staging == nullptr || staging_w != td.Width || staging_h != td.Height) {
                                 release_staging();
@@ -403,7 +529,7 @@ public:
                                     staging_h = td.Height;
                                 }
                             }
-                            if (staging != nullptr && td.Format == DXGI_FORMAT_B8G8R8A8_UNORM) {
+                            if (staging != nullptr) {
                                 ctx->CopyResource(staging, tex);
                                 D3D11_MAPPED_SUBRESOURCE mapped{};
                                 if (SUCCEEDED(ctx->Map(staging, 0u, D3D11_MAP_READ, 0u, &mapped))) {
@@ -411,23 +537,23 @@ public:
                                     std::uint32_t dst_h = 0u;
                                     compute_target_size(td.Width, td.Height, dst_w, dst_h);
                                     if (dst_w >= 64u && dst_h >= 64u) {
-                                        VideoFrameRaw vf{};
-                                        vf.width = dst_w;
-                                        vf.height = dst_h;
-                                        vf.pts_us = steady_now_us();
-                                        vf.bgra.resize(static_cast<std::size_t>(dst_w) * dst_h * 4u);
+                                        VideoFrameRaw base{};
+                                        base.width = dst_w;
+                                        base.height = dst_h;
+                                        base.pts_us = steady_now_us();
+                                        base.bgra.resize(static_cast<std::size_t>(dst_w) * dst_h * 4u);
                                         scale_bgra_bilinear(
                                             static_cast<const std::uint8_t*>(mapped.pData),
                                             td.Width,
                                             td.Height,
                                             mapped.RowPitch,
-                                            vf.bgra.data(),
+                                            base.bgra.data(),
                                             dst_w,
                                             dst_h);
                                         ctx->Unmap(staging, 0u);
-                                        composite_cursor_bgra(vf, td.Width, td.Height);
-                                        last_dxgi_frame = vf;
-                                        cb(vf);
+                                        last_dxgi_base = base;
+                                        composite_cursor_bgra(base, mon_left, mon_top, td.Width, td.Height);
+                                        cb(base);
                                     } else {
                                         ctx->Unmap(staging, 0u);
                                     }
@@ -438,12 +564,12 @@ public:
                     }
                     res->Release();
                     (void)dup->ReleaseFrame();
+                } else {
+                    if (res) res->Release();
+                    std::this_thread::sleep_for(frame_interval);
                 }
             }
-            release_staging();
-            if (dup) dup->Release();
-            if (ctx) ctx->Release();
-            if (device) device->Release();
+            release_device();
         });
         return LH_OK;
     }
@@ -459,6 +585,8 @@ private:
     std::atomic<bool> running_{false};
     std::atomic<std::uint64_t> access_lost_rebuilds_{0};
     std::thread worker_;
+};
+
 }
 
 std::unique_ptr<IScreenCapturer> create_platform_screen_capturer() {
@@ -471,3 +599,4 @@ lh_error_t open_host_permission_settings(std::string_view target) {
 }
 
 }
+

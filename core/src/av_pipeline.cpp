@@ -48,6 +48,11 @@ std::uint64_t read_u64_be(const std::uint8_t* src) noexcept {
     return v;
 }
 
+bool frame_id_is_newer(std::uint32_t a, std::uint32_t b) noexcept {
+    const std::uint32_t diff = a - b;
+    return diff != 0u && diff < 0x80000000u;
+}
+
 }
 
 VideoFragmenter::VideoFragmenter(std::size_t cache_capacity)
@@ -134,6 +139,11 @@ ReassemblyStatus VideoReassembler::ingest(
         return ReassemblyStatus::Invalid;
     }
 
+    // Wrap-safe high-water mark prevents late NACK retransmissions from recreating ghost frames.
+    if (has_completed_frame_ && !frame_id_is_newer(frame_id, max_completed_frame_id_)) {
+        return ReassemblyStatus::Duplicate;
+    }
+
     auto it = frames_.find(frame_id);
     if (it == frames_.end()) {
         while (frames_.size() >= kMaxIncompleteFrames) {
@@ -181,6 +191,10 @@ ReassemblyStatus VideoReassembler::ingest(
         const auto& part = inc.parts.at(i);
         out_frame.bitstream.insert(out_frame.bitstream.end(), part.begin(), part.end());
     }
+    if (!has_completed_frame_ || frame_id_is_newer(frame_id, max_completed_frame_id_)) {
+        has_completed_frame_ = true;
+        max_completed_frame_id_ = frame_id;
+    }
     frames_.erase(it);
     return ReassemblyStatus::Complete;
 }
@@ -199,6 +213,16 @@ std::optional<PliRequest> VideoReassembler::poll_timeout_pli(std::uint64_t now_u
         return maybe_emit_pli(*expired_id, now_us);
     }
     return std::nullopt;
+}
+
+void VideoReassembler::reset() noexcept {
+    frames_.clear();
+    max_completed_frame_id_ = 0;
+    has_completed_frame_ = false;
+    last_pli_us_ = 0;
+    has_emitted_pli_ = false;
+    dropped_invalid_ = 0;
+    pli_emitted_ = 0;
 }
 
 std::vector<std::uint8_t> SyntheticAvBackend::generate_code_grid_rgba(

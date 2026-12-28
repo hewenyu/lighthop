@@ -10,16 +10,21 @@
 
 #include <atomic>
 #include <cstdint>
-#include <cstdlib>
 #include <fstream>
+#include <limits>
 #include <mutex>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace {
 
 JavaVM* g_jvm = nullptr;
+jclass g_string_cls = nullptr;
+jmethodID g_string_from_bytes = nullptr;
+jmethodID g_string_get_bytes = nullptr;
+jobject g_utf8_charset = nullptr;
 jclass g_keystore_cls = nullptr;
 jclass g_net_cls = nullptr;
 jmethodID g_wrap_key = nullptr;
@@ -81,35 +86,105 @@ private:
     JNIEnv* env_ = nullptr;
 };
 
-void clear_jni_exception(JNIEnv* env) noexcept {
-    if (env->ExceptionCheck()) {
+bool clear_jni_exception(JNIEnv* env) noexcept {
+    if (env != nullptr && env->ExceptionCheck()) {
         env->ExceptionClear();
+        return true;
     }
+    return false;
 }
 
-jobjectArray make_header_pairs(JNIEnv* env, const std::map<std::string, std::string>& headers) {
-    jclass str_cls = env->FindClass("java/lang/String");
-    if (str_cls == nullptr) return nullptr;
-    const jsize count = static_cast<jsize>(headers.size() * 2u);
-    jobjectArray arr = env->NewObjectArray(count, str_cls, nullptr);
-    env->DeleteLocalRef(str_cls);
-    if (arr == nullptr) return nullptr;
-    jsize idx = 0;
-    for (const auto& [k, v] : headers) {
-        jstring jk = env->NewStringUTF(k.c_str());
-        jstring jv = env->NewStringUTF(v.c_str());
-        env->SetObjectArrayElement(arr, idx++, jk);
-        env->SetObjectArrayElement(arr, idx++, jv);
-        if (jk != nullptr) env->DeleteLocalRef(jk);
-        if (jv != nullptr) env->DeleteLocalRef(jv);
+void wipe_jbyte_array(JNIEnv* env, jbyteArray arr, jsize len) noexcept {
+    if (env == nullptr || arr == nullptr || len <= 0) return;
+    std::vector<jbyte> zeros(static_cast<std::size_t>(len), 0);
+    env->SetByteArrayRegion(arr, 0, len, zeros.data());
+    clear_jni_exception(env);
+}
+
+jbyteArray make_byte_array(JNIEnv* env, const std::uint8_t* data, std::size_t len) {
+    if (env == nullptr || len > static_cast<std::size_t>(std::numeric_limits<jsize>::max())) {
+        return nullptr;
+    }
+    jbyteArray arr = env->NewByteArray(static_cast<jsize>(len));
+    if (clear_jni_exception(env) || arr == nullptr) {
+        if (arr != nullptr) env->DeleteLocalRef(arr);
+        return nullptr;
+    }
+    if (len > 0u && data != nullptr) {
+        env->SetByteArrayRegion(arr, 0, static_cast<jsize>(len), reinterpret_cast<const jbyte*>(data));
+        if (clear_jni_exception(env)) {
+            env->DeleteLocalRef(arr);
+            return nullptr;
+        }
     }
     return arr;
 }
 
-jbyteArray make_byte_array(JNIEnv* env, const std::uint8_t* data, std::size_t len) {
-    jbyteArray arr = env->NewByteArray(static_cast<jsize>(len));
-    if (arr != nullptr && len > 0u) {
-        env->SetByteArrayRegion(arr, 0, static_cast<jsize>(len), reinterpret_cast<const jbyte*>(data));
+// Explicit UTF-8 byte[] conversion avoids CheckJNI Modified-UTF8 aborts on 4-byte code points.
+jstring utf8_to_jstring(JNIEnv* env, std::string_view value) {
+    if (env == nullptr || g_string_cls == nullptr || g_string_from_bytes == nullptr || g_utf8_charset == nullptr) {
+        return nullptr;
+    }
+    jbyteArray bytes = make_byte_array(env, reinterpret_cast<const std::uint8_t*>(value.data()), value.size());
+    if (bytes == nullptr) return nullptr;
+    auto* result = static_cast<jstring>(env->NewObject(g_string_cls, g_string_from_bytes, bytes, g_utf8_charset));
+    env->DeleteLocalRef(bytes);
+    if (clear_jni_exception(env)) {
+        if (result != nullptr) env->DeleteLocalRef(result);
+        return nullptr;
+    }
+    return result;
+}
+
+std::string jstring_to_utf8(JNIEnv* env, jstring value) {
+    if (env == nullptr || value == nullptr || g_string_get_bytes == nullptr || g_utf8_charset == nullptr) {
+        return {};
+    }
+    auto* bytes = static_cast<jbyteArray>(env->CallObjectMethod(value, g_string_get_bytes, g_utf8_charset));
+    if (clear_jni_exception(env) || bytes == nullptr) {
+        if (bytes != nullptr) env->DeleteLocalRef(bytes);
+        return {};
+    }
+    const jsize len = env->GetArrayLength(bytes);
+    if (clear_jni_exception(env) || len <= 0) {
+        env->DeleteLocalRef(bytes);
+        return {};
+    }
+    std::string out(static_cast<std::size_t>(len), '\0');
+    env->GetByteArrayRegion(bytes, 0, len, reinterpret_cast<jbyte*>(out.data()));
+    const bool failed = clear_jni_exception(env);
+    env->DeleteLocalRef(bytes);
+    return failed ? std::string{} : out;
+}
+
+jobjectArray make_header_pairs(JNIEnv* env, const std::map<std::string, std::string>& headers) {
+    if (env == nullptr || g_string_cls == nullptr) return nullptr;
+    const jsize count = static_cast<jsize>(headers.size() * 2u);
+    jobjectArray arr = env->NewObjectArray(count, g_string_cls, nullptr);
+    if (clear_jni_exception(env) || arr == nullptr) {
+        if (arr != nullptr) env->DeleteLocalRef(arr);
+        return nullptr;
+    }
+    jsize idx = 0;
+    for (const auto& [k, v] : headers) {
+        jstring jk = utf8_to_jstring(env, k);
+        jstring jv = utf8_to_jstring(env, v);
+        if (jk == nullptr || jv == nullptr) {
+            if (jk != nullptr) env->DeleteLocalRef(jk);
+            if (jv != nullptr) env->DeleteLocalRef(jv);
+            env->DeleteLocalRef(arr);
+            return nullptr;
+        }
+        env->SetObjectArrayElement(arr, idx++, jk);
+        const bool k_err = clear_jni_exception(env);
+        env->SetObjectArrayElement(arr, idx++, jv);
+        const bool v_err = clear_jni_exception(env);
+        env->DeleteLocalRef(jk);
+        env->DeleteLocalRef(jv);
+        if (k_err || v_err) {
+            env->DeleteLocalRef(arr);
+            return nullptr;
+        }
     }
     return arr;
 }
@@ -122,15 +197,26 @@ bool android_wrap_master_key(std::span<const std::uint8_t> raw, std::vector<std:
     jbyteArray in = make_byte_array(env, raw.data(), raw.size());
     if (in == nullptr) return false;
     auto* out = static_cast<jbyteArray>(env->CallStaticObjectMethod(g_keystore_cls, g_wrap_key, in));
+    const bool call_failed = clear_jni_exception(env);
+    wipe_jbyte_array(env, in, static_cast<jsize>(raw.size()));
     env->DeleteLocalRef(in);
-    clear_jni_exception(env);
-    if (out == nullptr) return false;
-    const jsize n = env->GetArrayLength(out);
-    if (n > 0) {
-        wrapped_out.resize(static_cast<std::size_t>(n));
-        env->GetByteArrayRegion(out, 0, n, reinterpret_cast<jbyte*>(wrapped_out.data()));
+    if (call_failed || out == nullptr) {
+        if (out != nullptr) env->DeleteLocalRef(out);
+        return false;
     }
+    const jsize n = env->GetArrayLength(out);
+    if (clear_jni_exception(env) || n <= 0) {
+        env->DeleteLocalRef(out);
+        return false;
+    }
+    wrapped_out.resize(static_cast<std::size_t>(n));
+    env->GetByteArrayRegion(out, 0, n, reinterpret_cast<jbyte*>(wrapped_out.data()));
+    const bool copy_failed = clear_jni_exception(env);
     env->DeleteLocalRef(out);
+    if (copy_failed) {
+        wrapped_out.clear();
+        return false;
+    }
     return !wrapped_out.empty();
 }
 
@@ -142,15 +228,26 @@ bool android_unwrap_master_key(std::span<const std::uint8_t> wrapped, std::vecto
     jbyteArray in = make_byte_array(env, wrapped.data(), wrapped.size());
     if (in == nullptr) return false;
     auto* out = static_cast<jbyteArray>(env->CallStaticObjectMethod(g_keystore_cls, g_unwrap_key, in));
+    const bool call_failed = clear_jni_exception(env);
     env->DeleteLocalRef(in);
-    clear_jni_exception(env);
-    if (out == nullptr) return false;
-    const jsize n = env->GetArrayLength(out);
-    if (n > 0) {
-        raw_out.resize(static_cast<std::size_t>(n));
-        env->GetByteArrayRegion(out, 0, n, reinterpret_cast<jbyte*>(raw_out.data()));
+    if (call_failed || out == nullptr) {
+        if (out != nullptr) env->DeleteLocalRef(out);
+        return false;
     }
+    const jsize n = env->GetArrayLength(out);
+    if (clear_jni_exception(env) || n <= 0) {
+        env->DeleteLocalRef(out);
+        return false;
+    }
+    raw_out.resize(static_cast<std::size_t>(n));
+    env->GetByteArrayRegion(out, 0, n, reinterpret_cast<jbyte*>(raw_out.data()));
+    const bool copy_failed = clear_jni_exception(env);
+    wipe_jbyte_array(env, out, n);
     env->DeleteLocalRef(out);
+    if (copy_failed) {
+        raw_out.clear();
+        return false;
+    }
     return !raw_out.empty();
 }
 
@@ -169,13 +266,19 @@ public:
         JNIEnv* env = jni.get();
         if (env == nullptr || g_net_cls == nullptr || g_http_req == nullptr) return LH_ERR_IO;
 
-        std::string m_str(method);
-        std::string u_str(url);
-        jstring jmethod = env->NewStringUTF(m_str.c_str());
-        jstring jurl = env->NewStringUTF(u_str.c_str());
+        jstring jmethod = utf8_to_jstring(env, method);
+        jstring jurl = utf8_to_jstring(env, url);
         jobjectArray jheaders = make_header_pairs(env, headers);
         jbyteArray jbody = make_byte_array(env, reinterpret_cast<const std::uint8_t*>(body.data()), body.size());
-        jstring jca = env->NewStringUTF(tls.ca_cert_pem.c_str());
+        jstring jca = utf8_to_jstring(env, tls.ca_cert_pem);
+        if (jmethod == nullptr || jurl == nullptr || jheaders == nullptr || jbody == nullptr || jca == nullptr) {
+            if (jmethod != nullptr) env->DeleteLocalRef(jmethod);
+            if (jurl != nullptr) env->DeleteLocalRef(jurl);
+            if (jheaders != nullptr) env->DeleteLocalRef(jheaders);
+            if (jbody != nullptr) env->DeleteLocalRef(jbody);
+            if (jca != nullptr) env->DeleteLocalRef(jca);
+            return LH_ERR_IO;
+        }
 
         auto* packed = static_cast<jbyteArray>(env->CallStaticObjectMethod(
             g_net_cls,
@@ -187,23 +290,28 @@ public:
             jca,
             static_cast<jboolean>(tls.allow_insecure_http),
             static_cast<jint>(tls.timeout_ms > 0 ? tls.timeout_ms : 5000)));
-        clear_jni_exception(env);
+        const bool call_failed = clear_jni_exception(env);
 
-        if (jmethod != nullptr) env->DeleteLocalRef(jmethod);
-        if (jurl != nullptr) env->DeleteLocalRef(jurl);
-        if (jheaders != nullptr) env->DeleteLocalRef(jheaders);
-        if (jbody != nullptr) env->DeleteLocalRef(jbody);
-        if (jca != nullptr) env->DeleteLocalRef(jca);
+        env->DeleteLocalRef(jmethod);
+        env->DeleteLocalRef(jurl);
+        env->DeleteLocalRef(jheaders);
+        env->DeleteLocalRef(jbody);
+        env->DeleteLocalRef(jca);
 
-        if (packed == nullptr) return LH_ERR_IO;
+        if (call_failed || packed == nullptr) {
+            if (packed != nullptr) env->DeleteLocalRef(packed);
+            return LH_ERR_IO;
+        }
         const jsize n = env->GetArrayLength(packed);
-        if (n < 4) {
+        if (clear_jni_exception(env) || n < 4) {
             env->DeleteLocalRef(packed);
             return LH_ERR_IO;
         }
         std::vector<std::uint8_t> buf(static_cast<std::size_t>(n));
         env->GetByteArrayRegion(packed, 0, n, reinterpret_cast<jbyte*>(buf.data()));
+        const bool copy_failed = clear_jni_exception(env);
         env->DeleteLocalRef(packed);
+        if (copy_failed) return LH_ERR_IO;
 
         const std::int32_t code = static_cast<std::int32_t>(
             (static_cast<std::uint32_t>(buf[0]) << 24)
@@ -233,10 +341,15 @@ public:
         JNIEnv* env = jni.get();
         if (env == nullptr || g_net_cls == nullptr || g_ws_connect == nullptr) return LH_ERR_IO;
 
-        std::string u_str(url);
-        jstring jurl = env->NewStringUTF(u_str.c_str());
+        jstring jurl = utf8_to_jstring(env, url);
         jobjectArray jheaders = make_header_pairs(env, headers);
-        jstring jca = env->NewStringUTF(tls.ca_cert_pem.c_str());
+        jstring jca = utf8_to_jstring(env, tls.ca_cert_pem);
+        if (jurl == nullptr || jheaders == nullptr || jca == nullptr) {
+            if (jurl != nullptr) env->DeleteLocalRef(jurl);
+            if (jheaders != nullptr) env->DeleteLocalRef(jheaders);
+            if (jca != nullptr) env->DeleteLocalRef(jca);
+            return LH_ERR_IO;
+        }
         const jlong res = env->CallStaticLongMethod(
             g_net_cls,
             g_ws_connect,
@@ -245,11 +358,12 @@ public:
             jca,
             static_cast<jboolean>(tls.allow_insecure_http),
             static_cast<jint>(tls.timeout_ms > 0 ? tls.timeout_ms : 5000));
-        clear_jni_exception(env);
-        if (jurl != nullptr) env->DeleteLocalRef(jurl);
-        if (jheaders != nullptr) env->DeleteLocalRef(jheaders);
-        if (jca != nullptr) env->DeleteLocalRef(jca);
+        const bool call_failed = clear_jni_exception(env);
+        env->DeleteLocalRef(jurl);
+        env->DeleteLocalRef(jheaders);
+        env->DeleteLocalRef(jca);
 
+        if (call_failed) return LH_ERR_IO;
         if (res <= 0) return static_cast<lh_error_t>(res == 0 ? LH_ERR_IO : res);
         conn_id_.store(static_cast<std::int64_t>(res));
         return LH_OK;
@@ -273,19 +387,30 @@ public:
 
         auto* arr = static_cast<jbyteArray>(env->CallStaticObjectMethod(
             g_net_cls, g_ws_recv, static_cast<jlong>(id), static_cast<jint>(timeout_ms > 0 ? timeout_ms : 500)));
-        clear_jni_exception(env);
-        if (arr == nullptr) {
+        const bool call_failed = clear_jni_exception(env);
+        if (call_failed || arr == nullptr) {
+            if (arr != nullptr) env->DeleteLocalRef(arr);
             conn_id_.store(0);
             return LH_ERR_IO;
         }
         const jsize n = env->GetArrayLength(arr);
+        if (clear_jni_exception(env)) {
+            env->DeleteLocalRef(arr);
+            conn_id_.store(0);
+            return LH_ERR_IO;
+        }
         if (n == 0) {
             env->DeleteLocalRef(arr);
             return LH_ERR_TIMEOUT;
         }
         std::vector<std::uint8_t> raw(static_cast<std::size_t>(n));
         env->GetByteArrayRegion(arr, 0, n, reinterpret_cast<jbyte*>(raw.data()));
+        const bool copy_failed = clear_jni_exception(env);
         env->DeleteLocalRef(arr);
+        if (copy_failed) {
+            conn_id_.store(0);
+            return LH_ERR_IO;
+        }
         out.opcode = (raw[0] == 2u) ? lighthop::net::WsOpcode::Binary : lighthop::net::WsOpcode::Text;
         out.data.assign(raw.begin() + 1, raw.end());
         return LH_OK;
@@ -308,7 +433,7 @@ public:
         JNIEnv* env = jni.get();
         if (env == nullptr || g_net_cls == nullptr || g_ws_is_open == nullptr) return false;
         const jboolean ok = env->CallStaticBooleanMethod(g_net_cls, g_ws_is_open, static_cast<jlong>(id));
-        clear_jni_exception(env);
+        if (clear_jni_exception(env)) return false;
         return ok == JNI_TRUE;
     }
 
@@ -320,11 +445,12 @@ private:
         JNIEnv* env = jni.get();
         if (env == nullptr || g_net_cls == nullptr || g_ws_send == nullptr) return LH_ERR_IO;
         jbyteArray jdata = make_byte_array(env, data, len);
+        if (jdata == nullptr) return LH_ERR_IO;
         const jint rc = env->CallStaticIntMethod(
             g_net_cls, g_ws_send, static_cast<jlong>(id), static_cast<jint>(opcode), jdata);
-        clear_jni_exception(env);
-        if (jdata != nullptr) env->DeleteLocalRef(jdata);
-        return static_cast<lh_error_t>(rc);
+        const bool call_failed = clear_jni_exception(env);
+        env->DeleteLocalRef(jdata);
+        return call_failed ? LH_ERR_IO : static_cast<lh_error_t>(rc);
     }
 
     std::atomic<std::int64_t> conn_id_{0};
@@ -357,15 +483,6 @@ void release_decoder_locked(JNIEnv* env, AndroidCoreHost* host) {
     }
 }
 
-std::string jstring_to_utf8(JNIEnv* env, jstring value) {
-    if (value == nullptr) return {};
-    const char* chars = env->GetStringUTFChars(value, nullptr);
-    if (chars == nullptr) return {};
-    std::string out(chars);
-    env->ReleaseStringUTFChars(value, chars);
-    return out;
-}
-
 }
 
 extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void*) {
@@ -374,39 +491,82 @@ extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void*) {
     if (vm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6) != JNI_OK || env == nullptr) {
         return JNI_VERSION_1_6;
     }
-    jclass ks_local = env->FindClass("dev/lighthop/mobile/KeystoreBridge");
-    if (ks_local != nullptr) {
-        g_keystore_cls = static_cast<jclass>(env->NewGlobalRef(ks_local));
-        g_wrap_key = env->GetStaticMethodID(g_keystore_cls, "wrapMasterKey", "([B)[B");
-        g_unwrap_key = env->GetStaticMethodID(g_keystore_cls, "unwrapMasterKey", "([B)[B");
-        env->DeleteLocalRef(ks_local);
-        if (g_wrap_key != nullptr && g_unwrap_key != nullptr) {
-            lighthop::crypto::set_platform_master_key_wrapper(android_wrap_master_key, android_unwrap_master_key);
+
+    jclass str_local = env->FindClass("java/lang/String");
+    if (!clear_jni_exception(env) && str_local != nullptr) {
+        g_string_cls = static_cast<jclass>(env->NewGlobalRef(str_local));
+        env->DeleteLocalRef(str_local);
+        if (!clear_jni_exception(env) && g_string_cls != nullptr) {
+            g_string_from_bytes = env->GetMethodID(g_string_cls, "<init>", "([BLjava/nio/charset/Charset;)V");
+            clear_jni_exception(env);
+            g_string_get_bytes = env->GetMethodID(g_string_cls, "getBytes", "(Ljava/nio/charset/Charset;)[B");
+            clear_jni_exception(env);
         }
-    } else {
-        clear_jni_exception(env);
+    } else if (str_local != nullptr) {
+        env->DeleteLocalRef(str_local);
+    }
+
+    jclass cs_local = env->FindClass("java/nio/charset/StandardCharsets");
+    if (!clear_jni_exception(env) && cs_local != nullptr) {
+        jfieldID utf8_fid = env->GetStaticFieldID(cs_local, "UTF_8", "Ljava/nio/charset/Charset;");
+        if (!clear_jni_exception(env) && utf8_fid != nullptr) {
+            jobject utf8_local = env->GetStaticObjectField(cs_local, utf8_fid);
+            if (!clear_jni_exception(env) && utf8_local != nullptr) {
+                g_utf8_charset = env->NewGlobalRef(utf8_local);
+                clear_jni_exception(env);
+                env->DeleteLocalRef(utf8_local);
+            }
+        }
+        env->DeleteLocalRef(cs_local);
+    } else if (cs_local != nullptr) {
+        env->DeleteLocalRef(cs_local);
+    }
+
+    jclass ks_local = env->FindClass("dev/lighthop/mobile/KeystoreBridge");
+    if (!clear_jni_exception(env) && ks_local != nullptr) {
+        g_keystore_cls = static_cast<jclass>(env->NewGlobalRef(ks_local));
+        env->DeleteLocalRef(ks_local);
+        if (!clear_jni_exception(env) && g_keystore_cls != nullptr) {
+            g_wrap_key = env->GetStaticMethodID(g_keystore_cls, "wrapMasterKey", "([B)[B");
+            clear_jni_exception(env);
+            g_unwrap_key = env->GetStaticMethodID(g_keystore_cls, "unwrapMasterKey", "([B)[B");
+            clear_jni_exception(env);
+            if (g_wrap_key != nullptr && g_unwrap_key != nullptr) {
+                lighthop::crypto::set_platform_master_key_wrapper(android_wrap_master_key, android_unwrap_master_key);
+            }
+        }
+    } else if (ks_local != nullptr) {
+        env->DeleteLocalRef(ks_local);
     }
 
     jclass net_local = env->FindClass("dev/lighthop/mobile/AndroidNetBridge");
-    if (net_local != nullptr) {
+    if (!clear_jni_exception(env) && net_local != nullptr) {
         g_net_cls = static_cast<jclass>(env->NewGlobalRef(net_local));
-        g_http_req = env->GetStaticMethodID(
-            g_net_cls, "httpRequest", "(Ljava/lang/String;Ljava/lang/String;[Ljava/lang/String;[BLjava/lang/String;ZI)[B");
-        g_ws_connect = env->GetStaticMethodID(
-            g_net_cls, "wsConnect", "(Ljava/lang/String;[Ljava/lang/String;Ljava/lang/String;ZI)J");
-        g_ws_send = env->GetStaticMethodID(g_net_cls, "wsSend", "(JI[B)I");
-        g_ws_recv = env->GetStaticMethodID(g_net_cls, "wsRecv", "(JI)[B");
-        g_ws_close = env->GetStaticMethodID(g_net_cls, "wsClose", "(J)V");
-        g_ws_is_open = env->GetStaticMethodID(g_net_cls, "wsIsOpen", "(J)Z");
         env->DeleteLocalRef(net_local);
-        if (g_http_req != nullptr && g_ws_connect != nullptr && g_ws_send != nullptr &&
-            g_ws_recv != nullptr && g_ws_close != nullptr && g_ws_is_open != nullptr) {
-            lighthop::net::set_platform_http_ws_factories(
-                []() { return std::make_unique<JniHttpClient>(); },
-                []() { return std::make_unique<JniWsClient>(); });
+        if (!clear_jni_exception(env) && g_net_cls != nullptr) {
+            g_http_req = env->GetStaticMethodID(
+                g_net_cls, "httpRequest", "(Ljava/lang/String;Ljava/lang/String;[Ljava/lang/String;[BLjava/lang/String;ZI)[B");
+            clear_jni_exception(env);
+            g_ws_connect = env->GetStaticMethodID(
+                g_net_cls, "wsConnect", "(Ljava/lang/String;[Ljava/lang/String;Ljava/lang/String;ZI)J");
+            clear_jni_exception(env);
+            g_ws_send = env->GetStaticMethodID(g_net_cls, "wsSend", "(JI[B)I");
+            clear_jni_exception(env);
+            g_ws_recv = env->GetStaticMethodID(g_net_cls, "wsRecv", "(JI)[B");
+            clear_jni_exception(env);
+            g_ws_close = env->GetStaticMethodID(g_net_cls, "wsClose", "(J)V");
+            clear_jni_exception(env);
+            g_ws_is_open = env->GetStaticMethodID(g_net_cls, "wsIsOpen", "(J)Z");
+            clear_jni_exception(env);
+            if (g_http_req != nullptr && g_ws_connect != nullptr && g_ws_send != nullptr &&
+                g_ws_recv != nullptr && g_ws_close != nullptr && g_ws_is_open != nullptr) {
+                lighthop::net::set_platform_http_ws_factories(
+                    []() { return std::make_unique<JniHttpClient>(); },
+                    []() { return std::make_unique<JniWsClient>(); });
+            }
         }
-    } else {
-        clear_jni_exception(env);
+    } else if (net_local != nullptr) {
+        env->DeleteLocalRef(net_local);
     }
     return JNI_VERSION_1_6;
 }
@@ -418,15 +578,13 @@ Java_dev_lighthop_mobile_LighthopCoreBridge_nativeStartEngine(
     jstring state_dir_j
 ) {
     const std::string state_dir = jstring_to_utf8(env, state_dir_j);
-    if (!state_dir.empty()) {
-        ::setenv("LIGHTHOP_STATE_DIR", state_dir.c_str(), 1);
-    }
     auto* host = new AndroidCoreHost();
     host->endpoint_file = state_dir + "/ipc-endpoint.json";
 
     lh_engine_config_t cfg{};
     cfg.struct_size = static_cast<std::uint32_t>(sizeof(cfg));
     cfg.abi_version = LH_ABI_VERSION;
+    cfg.state_dir_utf8 = state_dir.empty() ? nullptr : state_dir.c_str();
     if (lh_engine_create(&cfg, &host->engine) != LH_OK || host->engine == nullptr) {
         delete host;
         return 0;
@@ -448,9 +606,9 @@ Java_dev_lighthop_mobile_LighthopCoreBridge_nativeReadEndpointJson(
     jlong handle
 ) {
     auto* host = reinterpret_cast<AndroidCoreHost*>(handle);
-    if (host == nullptr) return env->NewStringUTF("");
+    if (host == nullptr) return utf8_to_jstring(env, "");
     const std::string json = read_text_file(host->endpoint_file);
-    return env->NewStringUTF(json.c_str());
+    return utf8_to_jstring(env, json);
 }
 
 extern "C" JNIEXPORT void JNICALL
@@ -482,14 +640,21 @@ Java_dev_lighthop_mobile_LighthopCoreBridge_nativeAttachVideoSurface(
     std::lock_guard lock(host->mu);
     release_decoder_locked(env, host);
     auto* cls = env->GetObjectClass(component);
-    if (!cls) return;
+    if (clear_jni_exception(env) || !cls) {
+        if (cls) env->DeleteLocalRef(cls);
+        return;
+    }
     const auto resized = env->GetMethodID(cls, "onVideoSize", "(II)V");
     env->DeleteLocalRef(cls);
-    if (!resized) return;
+    if (clear_jni_exception(env) || !resized) return;
     auto* window = ANativeWindow_fromSurface(env, surface);
     if (!window) return;
     host->video_view = env->NewGlobalRef(component);
-    if (!host->video_view) {
+    if (clear_jni_exception(env) || !host->video_view) {
+        if (host->video_view) {
+            env->DeleteGlobalRef(host->video_view);
+            host->video_view = nullptr;
+        }
         ANativeWindow_release(window);
         return;
     }
@@ -504,7 +669,12 @@ Java_dev_lighthop_mobile_LighthopCoreBridge_nativeAttachVideoSurface(
             }
         },
         [engine = host->engine]() {
-            if (engine != nullptr) (void)lh_engine_request_keyframe(engine);
+            if (engine != nullptr) {
+                const lh_error_t rc = lh_engine_request_keyframe(engine);
+                if (rc != LH_OK && rc != LH_ERR_INVALID_STATE) {
+                    __android_log_print(ANDROID_LOG_WARN, "LighthopJni", "request_keyframe failed: %d", rc);
+                }
+            }
         });
     if (lh_engine_set_video_sink(host->engine, Decoder::receive, host->decoder.get()) != LH_OK) {
         release_decoder_locked(env, host);
@@ -518,7 +688,9 @@ Java_dev_lighthop_mobile_LighthopCoreBridge_nativeDetachVideoSurface(
     auto* host = reinterpret_cast<AndroidCoreHost*>(handle);
     if (!host) return;
     std::lock_guard lock(host->mu);
-    if (!env->IsSameObject(host->video_view, component)) return;
+    if (host->video_view == nullptr) return;
+    const jboolean same = env->IsSameObject(host->video_view, component);
+    if (clear_jni_exception(env) || same != JNI_TRUE) return;
     (void)lh_engine_reset_input(host->engine);
     release_decoder_locked(env, host);
 }

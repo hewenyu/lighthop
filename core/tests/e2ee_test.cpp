@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <mutex>
@@ -15,6 +16,10 @@
 #include <string>
 #include <thread>
 #include <vector>
+#ifndef _WIN32
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 #if defined(__APPLE__)
 #include <TargetConditionals.h>
 #endif
@@ -339,7 +344,7 @@ int test_concurrent_encrypt_rekey_unique_nonces() {
 }
 
 #if defined(__APPLE__) && (!defined(TARGET_OS_IPHONE) || !TARGET_OS_IPHONE)
-int test_macos_keychain_isolated_home_fallback() {
+int test_macos_keychain_isolated_home_fail_closed() {
     const auto base = std::filesystem::temp_directory_path() / ("lighthop-kc-iso-" + crypto::random_hex(6));
     const auto fake_home = base / "home";
     const auto state_dir = base / "state";
@@ -365,25 +370,520 @@ int test_macos_keychain_isolated_home_fallback() {
 
     CHECK(::setenv("HOME", fake_home.c_str(), 1) == 0);
     crypto::Ed25519KeyPair id1, id2;
+    lh_error_t first_rc = LH_OK;
     {
         crypto::SealedFileKeyStore ks(state_dir.string(), true);
-        CHECK(ks.load_or_create_device_identity("device", id1) == LH_OK);
-        const auto payload = to_bytes("ISOLATED_HOME_FALLBACK_TOKEN");
-        CHECK(ks.save_secret_blob("token", payload) == LH_OK);
+        first_rc = ks.load_or_create_device_identity("device", id1);
+        CHECK(!std::filesystem::exists(state_dir / "master.key"));
+        CHECK(first_rc == LH_ERR_CRYPTO || first_rc == LH_OK);
+        if (first_rc == LH_ERR_CRYPTO) {
+            CHECK(ks.save_secret_blob("token", to_bytes("SHOULD_NOT_FALLBACK")) == LH_ERR_CRYPTO);
+            CHECK(!std::filesystem::exists(state_dir / "master.key"));
+            return 0;
+        }
+        CHECK(ks.save_secret_blob("token", to_bytes("KEYCHAIN_ONLY_TOKEN")) == LH_OK);
     }
     {
         crypto::SealedFileKeyStore ks(state_dir.string(), true);
         CHECK(ks.load_or_create_device_identity("device", id2) == LH_OK);
+        CHECK(!std::filesystem::exists(state_dir / "master.key"));
         CHECK(id1.pk == id2.pk);
         std::vector<std::uint8_t> loaded;
         bool found = false;
         CHECK(ks.load_secret_blob("token", loaded, found) == LH_OK);
         CHECK(found);
-        CHECK(std::string(loaded.begin(), loaded.end()) == "ISOLATED_HOME_FALLBACK_TOKEN");
+        CHECK(std::string(loaded.begin(), loaded.end()) == "KEYCHAIN_ONLY_TOKEN");
     }
     return 0;
 }
 #endif
+
+std::string slot_hash_hex_for_test(std::string_view kind, std::string_view name) {
+    std::string raw;
+    raw.append(kind);
+    raw.push_back(':');
+    raw.append(name);
+    return crypto::blake2b_256_hex(std::span<const std::uint8_t>(
+        reinterpret_cast<const std::uint8_t*>(raw.data()), raw.size()));
+}
+
+std::string pin_name_for_test(std::string_view server_origin, std::string_view host_device_id) {
+    std::string raw;
+    raw.append(server_origin);
+    raw.push_back('\n');
+    raw.append(host_device_id);
+    return crypto::blake2b_256_hex(std::span<const std::uint8_t>(
+        reinterpret_cast<const std::uint8_t*>(raw.data()), raw.size()));
+}
+
+std::vector<std::uint8_t> read_raw_file(const std::filesystem::path& p) {
+    std::ifstream ifs(p, std::ios::binary);
+    return std::vector<std::uint8_t>((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+}
+
+bool write_raw_file(const std::filesystem::path& p, const std::vector<std::uint8_t>& data) {
+    std::ofstream ofs(p, std::ios::binary | std::ios::trunc);
+    if (!ofs) return false;
+    ofs.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(data.size()));
+    return static_cast<bool>(ofs);
+}
+
+std::array<std::uint8_t, 32> digest_hs1_v1(
+    const std::vector<std::uint8_t>& prologue,
+    std::span<const std::uint8_t, 32> eph_c_pk,
+    std::span<const std::uint8_t, 16> nonce_c
+) {
+    constexpr std::string_view kLabel = "lh-hs1-v1";
+    std::vector<std::uint8_t> buf;
+    buf.insert(buf.end(), kLabel.begin(), kLabel.end());
+    buf.insert(buf.end(), prologue.begin(), prologue.end());
+    buf.insert(buf.end(), eph_c_pk.begin(), eph_c_pk.end());
+    buf.insert(buf.end(), nonce_c.begin(), nonce_c.end());
+    std::array<std::uint8_t, 32> out{};
+    crypto::blake2b_256(buf, out);
+    return out;
+}
+
+std::array<std::uint8_t, 32> digest_hs1_v2(
+    const std::vector<std::uint8_t>& prologue,
+    std::span<const std::uint8_t, 32> ctrl_pk,
+    std::span<const std::uint8_t, 32> eph_c_pk,
+    std::span<const std::uint8_t, 16> nonce_c
+) {
+    constexpr std::string_view kLabel = "lh-hs1-v2";
+    std::vector<std::uint8_t> buf;
+    buf.insert(buf.end(), kLabel.begin(), kLabel.end());
+    buf.push_back(0);
+    buf.insert(buf.end(), prologue.begin(), prologue.end());
+    buf.insert(buf.end(), ctrl_pk.begin(), ctrl_pk.end());
+    buf.insert(buf.end(), eph_c_pk.begin(), eph_c_pk.end());
+    buf.insert(buf.end(), nonce_c.begin(), nonce_c.end());
+    std::array<std::uint8_t, 32> out{};
+    crypto::blake2b_256(buf, out);
+    return out;
+}
+
+std::array<std::uint8_t, 32> digest_hs2_v1(
+    const std::vector<std::uint8_t>& prologue,
+    std::span<const std::uint8_t, 32> eph_c_pk,
+    std::span<const std::uint8_t, 16> nonce_c,
+    std::span<const std::uint8_t, 32> eph_h_pk,
+    std::span<const std::uint8_t, 16> nonce_h
+) {
+    constexpr std::string_view kLabel = "lh-hs2-v1";
+    std::vector<std::uint8_t> buf;
+    buf.insert(buf.end(), kLabel.begin(), kLabel.end());
+    buf.insert(buf.end(), prologue.begin(), prologue.end());
+    buf.insert(buf.end(), eph_c_pk.begin(), eph_c_pk.end());
+    buf.insert(buf.end(), nonce_c.begin(), nonce_c.end());
+    buf.insert(buf.end(), eph_h_pk.begin(), eph_h_pk.end());
+    buf.insert(buf.end(), nonce_h.begin(), nonce_h.end());
+    std::array<std::uint8_t, 32> out{};
+    crypto::blake2b_256(buf, out);
+    return out;
+}
+
+std::array<std::uint8_t, 32> digest_hs2_v2(
+    const std::vector<std::uint8_t>& prologue,
+    std::span<const std::uint8_t, 32> ctrl_pk,
+    std::span<const std::uint8_t, 32> eph_c_pk,
+    std::span<const std::uint8_t, 16> nonce_c,
+    std::span<const std::uint8_t, 64> sig_c,
+    std::span<const std::uint8_t, 32> host_pk,
+    std::span<const std::uint8_t, 32> eph_h_pk,
+    std::span<const std::uint8_t, 16> nonce_h
+) {
+    constexpr std::string_view kLabel = "lh-hs2-v2";
+    std::vector<std::uint8_t> buf;
+    buf.insert(buf.end(), kLabel.begin(), kLabel.end());
+    buf.push_back(0);
+    buf.insert(buf.end(), prologue.begin(), prologue.end());
+    buf.insert(buf.end(), ctrl_pk.begin(), ctrl_pk.end());
+    buf.insert(buf.end(), eph_c_pk.begin(), eph_c_pk.end());
+    buf.insert(buf.end(), nonce_c.begin(), nonce_c.end());
+    buf.insert(buf.end(), sig_c.begin(), sig_c.end());
+    buf.insert(buf.end(), host_pk.begin(), host_pk.end());
+    buf.insert(buf.end(), eph_h_pk.begin(), eph_h_pk.end());
+    buf.insert(buf.end(), nonce_h.begin(), nonce_h.end());
+    std::array<std::uint8_t, 32> out{};
+    crypto::blake2b_256(buf, out);
+    return out;
+}
+
+std::vector<std::uint8_t> build_hs_frame(
+    wire::MessageType type,
+    const std::array<std::uint8_t, 16>& sid,
+    std::span<const std::uint8_t, 32> pk,
+    std::span<const std::uint8_t, 32> eph_pk,
+    std::span<const std::uint8_t, 16> nonce,
+    std::span<const std::uint8_t, 64> sig
+) {
+    wire::Frame frame{};
+    frame.header.type = type;
+    frame.header.session_tag = sid;
+    frame.payload.resize(e2ee::kHandshakeMsgBytes);
+    std::copy(pk.begin(), pk.end(), frame.payload.begin());
+    std::copy(eph_pk.begin(), eph_pk.end(), frame.payload.begin() + 32);
+    std::copy(nonce.begin(), nonce.end(), frame.payload.begin() + 64);
+    std::copy(sig.begin(), sig.end(), frame.payload.begin() + 80);
+    std::vector<std::uint8_t> encoded;
+    (void)wire::encode_frame(frame, encoded);
+    return encoded;
+}
+
+class CountingKeyStore final : public crypto::IKeyStore {
+public:
+    int check_or_pin_calls = 0;
+
+    lh_error_t load_or_create_device_identity(std::string_view slot_name, crypto::Ed25519KeyPair& out) override {
+        return inner_.load_or_create_device_identity(slot_name, out);
+    }
+    lh_error_t save_secret_blob(std::string_view key, std::span<const std::uint8_t> data) override {
+        return inner_.save_secret_blob(key, data);
+    }
+    lh_error_t load_secret_blob(std::string_view key, std::vector<std::uint8_t>& out, bool& found) override {
+        return inner_.load_secret_blob(key, out, found);
+    }
+    lh_error_t delete_secret_blob(std::string_view key) override {
+        return inner_.delete_secret_blob(key);
+    }
+    lh_error_t check_or_pin_peer(
+        std::string_view server_origin,
+        std::string_view host_device_id,
+        std::span<const std::uint8_t, crypto::kEd25519PublicKeyBytes> peer_pk,
+        crypto::TofuResult& out
+    ) override {
+        ++check_or_pin_calls;
+        return inner_.check_or_pin_peer(server_origin, host_device_id, peer_pk, out);
+    }
+    lh_error_t trust_new_peer_key(
+        std::string_view server_origin,
+        std::string_view host_device_id,
+        std::span<const std::uint8_t, crypto::kEd25519PublicKeyBytes> expected_new_pk
+    ) override {
+        return inner_.trust_new_peer_key(server_origin, host_device_id, expected_new_pk);
+    }
+
+private:
+    crypto::InMemoryKeyStore inner_;
+};
+
+int test_sealed_file_keystore_v2_aad_and_dir_hardening() {
+    const auto base = std::filesystem::temp_directory_path() / ("lighthop-ks-v2-" + crypto::random_hex(6));
+    const auto dir = base / "store";
+    std::error_code ec;
+    std::filesystem::remove_all(base, ec);
+
+    crypto::Ed25519KeyPair id1, peer_id, rogue_id, id_reload;
+    CHECK(crypto::Ed25519KeyPair::generate(peer_id) == LH_OK);
+    CHECK(crypto::Ed25519KeyPair::generate(rogue_id) == LH_OK);
+
+    {
+        crypto::SealedFileKeyStore ks(dir.string(), false);
+        CHECK(ks.load_or_create_device_identity("device", id1) == LH_OK);
+        crypto::TofuResult tofu{};
+        CHECK(ks.check_or_pin_peer("https://s.local", "victim", peer_id.pk, tofu) == LH_OK);
+        CHECK(ks.save_secret_blob("alpha", to_bytes("SECRET_ALPHA")) == LH_OK);
+        CHECK(ks.save_secret_blob("beta", to_bytes("SECRET_BETA")) == LH_OK);
+    }
+
+    const auto id_path = dir / (slot_hash_hex_for_test("id", "device") + ".seal");
+    const auto pin_path = dir / (slot_hash_hex_for_test("pin", pin_name_for_test("https://s.local", "victim")) + ".seal");
+    const auto alpha_path = dir / (slot_hash_hex_for_test("blob", "alpha") + ".seal");
+    const auto beta_path = dir / (slot_hash_hex_for_test("blob", "beta") + ".seal");
+
+    const auto id_bytes = read_raw_file(id_path);
+    const auto pin_bytes = read_raw_file(pin_path);
+    const auto alpha_bytes = read_raw_file(alpha_path);
+    // Cross-slot swap attacks (P0-03) must fail AEAD auth rather than decrypting another slot.
+    CHECK(write_raw_file(pin_path, id_bytes));
+    CHECK(write_raw_file(beta_path, alpha_bytes));
+    {
+        crypto::SealedFileKeyStore ks(dir.string(), false);
+        crypto::TofuResult tofu{};
+        CHECK(ks.check_or_pin_peer("https://s.local", "victim", rogue_id.pk, tofu) == LH_ERR_CRYPTO);
+        CHECK(std::memcmp(tofu.existing_pk.data(), id1.sk.data(), 32) != 0);
+
+        std::vector<std::uint8_t> loaded;
+        bool found = false;
+        CHECK(ks.load_secret_blob("beta", loaded, found) == LH_ERR_CRYPTO);
+    }
+
+    CHECK(write_raw_file(id_path, pin_bytes));
+    {
+        crypto::SealedFileKeyStore ks(dir.string(), false);
+        CHECK(ks.load_or_create_device_identity("device", id_reload) == LH_ERR_CRYPTO);
+    }
+
+    CHECK(id_bytes.size() >= 4u && std::memcmp(id_bytes.data(), "LHS2", 4) == 0);
+    CHECK(pin_bytes.size() >= 4u && std::memcmp(pin_bytes.data(), "LHS2", 4) == 0);
+    CHECK(alpha_bytes.size() >= 4u && std::memcmp(alpha_bytes.data(), "LHS2", 4) == 0);
+
+    // Legacy / non-LHS2 magic must be rejected.
+    auto bad_magic = alpha_bytes;
+    bad_magic[3] = '1';
+    CHECK(write_raw_file(alpha_path, bad_magic));
+    {
+        crypto::SealedFileKeyStore ks(dir.string(), false);
+        std::vector<std::uint8_t> loaded;
+        bool found = false;
+        CHECK(ks.load_secret_blob("alpha", loaded, found) == LH_ERR_CRYPTO);
+    }
+
+#ifndef _WIN32
+    // Tighten permissive real directory to 0700.
+    const auto loose_dir = base / "loose";
+    std::filesystem::create_directories(loose_dir, ec);
+    CHECK(!ec);
+    CHECK(::chmod(loose_dir.c_str(), static_cast<mode_t>(0755)) == 0);
+    {
+        crypto::SealedFileKeyStore ks(loose_dir.string(), false);
+        crypto::Ed25519KeyPair tmp_id{};
+        CHECK(ks.load_or_create_device_identity("device", tmp_id) == LH_OK);
+    }
+    struct stat st{};
+    CHECK(::lstat(loose_dir.c_str(), &st) == 0);
+    CHECK(S_ISDIR(st.st_mode));
+    CHECK((st.st_mode & 0777) == 0700);
+
+    // Reject symlink keystore directory (with and without trailing slash) and regular file paths.
+    const auto link_dir = base / "symlink_store";
+    std::filesystem::create_directory_symlink(loose_dir, link_dir, ec);
+    CHECK(!ec);
+    {
+        crypto::SealedFileKeyStore ks_link(link_dir.string(), false);
+        crypto::Ed25519KeyPair tmp_id{};
+        std::vector<std::uint8_t> loaded;
+        bool found = false;
+        CHECK(ks_link.load_or_create_device_identity("device", tmp_id) == LH_ERR_IO);
+        CHECK(ks_link.load_secret_blob("alpha", loaded, found) == LH_ERR_IO);
+        CHECK(ks_link.delete_secret_blob("alpha") == LH_ERR_IO);
+
+        crypto::SealedFileKeyStore ks_link_slash(link_dir.string() + "/", false);
+        CHECK(ks_link_slash.load_or_create_device_identity("device", tmp_id) == LH_ERR_IO);
+    }
+
+    const auto regular_file = base / "not_a_dir";
+    CHECK(write_raw_file(regular_file, to_bytes("x")));
+    {
+        crypto::SealedFileKeyStore ks_file(regular_file.string(), false);
+        crypto::Ed25519KeyPair tmp_id{};
+        CHECK(ks_file.load_or_create_device_identity("device", tmp_id) == LH_ERR_IO);
+    }
+
+    if (::geteuid() != 0 && ::lstat("/usr/share", &st) == 0 && S_ISDIR(st.st_mode) && (st.st_mode & 0777) != 0700) {
+        crypto::SealedFileKeyStore ks_ro("/usr/share", false);
+        crypto::Ed25519KeyPair tmp_id{};
+        std::vector<std::uint8_t> loaded;
+        bool found = false;
+        CHECK(ks_ro.load_or_create_device_identity("device", tmp_id) == LH_ERR_IO);
+        CHECK(ks_ro.load_secret_blob("alpha", loaded, found) == LH_ERR_IO);
+    }
+#endif
+
+    std::filesystem::remove_all(base, ec);
+    return 0;
+}
+
+int test_p0_04_uks_and_origin_independence() {
+    crypto::InMemoryKeyStore ks;
+    crypto::Ed25519KeyPair ctrl_id, host_id, attacker_id;
+    CHECK(crypto::Ed25519KeyPair::generate(ctrl_id) == LH_OK);
+    CHECK(crypto::Ed25519KeyPair::generate(host_id) == LH_OK);
+    CHECK(crypto::Ed25519KeyPair::generate(attacker_id) == LH_OK);
+
+    e2ee::SessionContext ctrl_ctx{
+        make_session_id(0xA1),
+        "user-1",
+        "dev-ctrl",
+        "dev-host",
+        "https://127.0.0.1:8443",
+    };
+    e2ee::SessionContext host_ctx = ctrl_ctx;
+    host_ctx.server_origin = "https://lan.example:8443";
+
+    // server_origin must NOT be included in build_prologue so endpoints using different URLs interoperate.
+    CHECK(e2ee::build_prologue(ctrl_ctx) == e2ee::build_prologue(host_ctx));
+
+    // Unknown Key-Share (UKS): attacker relays ctrl's (eph_c_pk, nonce_c) under attacker_id to a host expecting attacker_id.
+    {
+        e2ee::SessionContext uks_ctx = ctrl_ctx;
+        uks_ctx.session_id = make_session_id(0xA2);
+        e2ee::HostSessionAuthorizer auth;
+        auth.preauthorize(uks_ctx, attacker_id.pk);
+        e2ee::E2eeSession ctrl(e2ee::Role::Controller, uks_ctx, ctrl_id);
+        e2ee::E2eeSession host(e2ee::Role::Host, uks_ctx, host_id);
+        std::vector<std::uint8_t> m1, m2, ready;
+        CHECK(ctrl.create_handshake_msg1(m1) == LH_OK);
+
+        std::array<std::uint8_t, 32> eph_c{};
+        std::array<std::uint8_t, 16> nonce_c{};
+        std::copy_n(m1.begin() + 64, 32, eph_c.begin());
+        std::copy_n(m1.begin() + 96, 16, nonce_c.begin());
+        const auto prologue = e2ee::build_prologue(uks_ctx);
+
+        crypto::TofuResult tofu{};
+        std::array<std::uint8_t, 64> sig_v1{};
+        CHECK(attacker_id.sign(digest_hs1_v1(prologue, eph_c, nonce_c), sig_v1) == LH_OK);
+        const auto uks_m1_v1 = build_hs_frame(wire::MessageType::HandshakeMsg1, uks_ctx.session_id, attacker_id.pk, eph_c, nonce_c, sig_v1);
+        if (host.accept_handshake_msg1_and_create_msg2(uks_m1_v1, auth, m2) == LH_OK) {
+            CHECK(ctrl.process_handshake_msg2(m2, ks, tofu, ready) != LH_OK);
+        } else {
+            std::array<std::uint8_t, 64> sig_v2{};
+            CHECK(attacker_id.sign(digest_hs1_v2(prologue, attacker_id.pk, eph_c, nonce_c), sig_v2) == LH_OK);
+            const auto uks_m1_v2 = build_hs_frame(wire::MessageType::HandshakeMsg1, uks_ctx.session_id, attacker_id.pk, eph_c, nonce_c, sig_v2);
+            CHECK(host.accept_handshake_msg1_and_create_msg2(uks_m1_v2, auth, m2) == LH_OK);
+            CHECK(ctrl.process_handshake_msg2(m2, ks, tofu, ready) == LH_ERR_HANDSHAKE_FAILED);
+        }
+    }
+
+    // Confirm our test digest_hs2_v2 matches the host's actual signature byte-for-byte.
+    {
+        e2ee::HostSessionAuthorizer auth;
+        auth.preauthorize(host_ctx, ctrl_id.pk);
+        e2ee::E2eeSession ctrl(e2ee::Role::Controller, ctrl_ctx, ctrl_id);
+        e2ee::E2eeSession host(e2ee::Role::Host, host_ctx, host_id);
+        std::vector<std::uint8_t> m1, m2, r, app;
+        crypto::TofuResult tofu{};
+        e2ee::DecryptedFrame dec{};
+        CHECK(ctrl.create_handshake_msg1(m1) == LH_OK);
+        CHECK(host.accept_handshake_msg1_and_create_msg2(m1, auth, m2) == LH_OK);
+        CHECK(ctrl.process_handshake_msg2(m2, ks, tofu, r) == LH_OK);
+        CHECK(host.decrypt_frame(r, dec) == LH_OK);
+        CHECK(ctrl.encrypt_inner(e2ee::kInnerAppData, to_bytes("cross-origin-ok"), app) == LH_OK);
+        CHECK(host.decrypt_frame(app, dec) == LH_OK);
+        CHECK(std::string(dec.payload.begin(), dec.payload.end()) == "cross-origin-ok");
+
+        std::array<std::uint8_t, 32> eph_c{}, eph_h{};
+        std::array<std::uint8_t, 16> nonce_c{}, nonce_h{};
+        std::array<std::uint8_t, 64> sig_c{}, sig_h_actual{}, sig_h_expected{};
+        std::copy_n(m1.begin() + 64, 32, eph_c.begin());
+        std::copy_n(m1.begin() + 96, 16, nonce_c.begin());
+        std::copy_n(m1.begin() + 112, 64, sig_c.begin());
+        std::copy_n(m2.begin() + 64, 32, eph_h.begin());
+        std::copy_n(m2.begin() + 96, 16, nonce_h.begin());
+        std::copy_n(m2.begin() + 112, 64, sig_h_actual.begin());
+        const auto d2 = digest_hs2_v2(e2ee::build_prologue(host_ctx), ctrl_id.pk, eph_c, nonce_c, sig_c, host_id.pk, eph_h, nonce_h);
+        CHECK(host_id.sign(d2, sig_h_expected) == LH_OK);
+        CHECK(sig_h_actual == sig_h_expected);
+    }
+    return 0;
+}
+
+int test_p1_14_expected_peer_pk_self_signed_spoof() {
+    crypto::InMemoryKeyStore ks;
+    crypto::Ed25519KeyPair ctrl_id, host_id, attacker_id;
+    CHECK(crypto::Ed25519KeyPair::generate(ctrl_id) == LH_OK);
+    CHECK(crypto::Ed25519KeyPair::generate(host_id) == LH_OK);
+    CHECK(crypto::Ed25519KeyPair::generate(attacker_id) == LH_OK);
+
+    e2ee::SessionContext ctx{
+        make_session_id(0xB1),
+        "user-1",
+        "dev-ctrl",
+        "dev-host",
+        "https://ctrl.local",
+    };
+    e2ee::HostSessionAuthorizer auth;
+    auth.preauthorize(ctx, ctrl_id.pk);
+
+    e2ee::E2eeSession ctrl(e2ee::Role::Controller, ctx, ctrl_id);
+    e2ee::E2eeSession host(e2ee::Role::Host, ctx, host_id);
+    e2ee::E2eeSession attacker_src(e2ee::Role::Controller, ctx, attacker_id);
+    ctrl.set_expected_peer_pk(host_id.pk);
+
+    std::vector<std::uint8_t> m1, good_m2, attacker_m1, ready;
+    CHECK(ctrl.create_handshake_msg1(m1) == LH_OK);
+    CHECK(host.accept_handshake_msg1_and_create_msg2(m1, auth, good_m2) == LH_OK);
+    CHECK(attacker_src.create_handshake_msg1(attacker_m1) == LH_OK);
+
+    std::array<std::uint8_t, 32> eph_c{}, eph_atk{};
+    std::array<std::uint8_t, 16> nonce_c{}, nonce_atk{};
+    std::array<std::uint8_t, 64> sig_c{};
+    std::copy_n(m1.begin() + 64, 32, eph_c.begin());
+    std::copy_n(m1.begin() + 96, 16, nonce_c.begin());
+    std::copy_n(m1.begin() + 112, 64, sig_c.begin());
+    std::copy_n(attacker_m1.begin() + 64, 32, eph_atk.begin());
+    std::copy_n(attacker_m1.begin() + 96, 16, nonce_atk.begin());
+
+    const auto prologue = e2ee::build_prologue(ctx);
+    std::array<std::uint8_t, 64> sig_v1{}, sig_v2{};
+    CHECK(attacker_id.sign(digest_hs2_v1(prologue, eph_c, nonce_c, eph_atk, nonce_atk), sig_v1) == LH_OK);
+    CHECK(attacker_id.sign(digest_hs2_v2(prologue, ctrl_id.pk, eph_c, nonce_c, sig_c, attacker_id.pk, eph_atk, nonce_atk), sig_v2) == LH_OK);
+
+    const auto spoof_v1 = build_hs_frame(wire::MessageType::HandshakeMsg2, ctx.session_id, attacker_id.pk, eph_atk, nonce_atk, sig_v1);
+    const auto spoof_v2 = build_hs_frame(wire::MessageType::HandshakeMsg2, ctx.session_id, attacker_id.pk, eph_atk, nonce_atk, sig_v2);
+
+    crypto::TofuResult tofu{};
+    tofu.status = crypto::TofuStatus::PinnedMatch;
+    CHECK(ctrl.process_handshake_msg2(spoof_v1, ks, tofu, ready) == LH_ERR_HANDSHAKE_FAILED);
+    CHECK(tofu.status == crypto::TofuStatus::PinnedMatch);
+    CHECK(ctrl.process_handshake_msg2(spoof_v2, ks, tofu, ready) == LH_ERR_HANDSHAKE_FAILED);
+    CHECK(tofu.status == crypto::TofuStatus::PinnedMatch);
+
+    // Genuine Msg2 arriving afterwards must still complete the handshake.
+    CHECK(ctrl.process_handshake_msg2(good_m2, ks, tofu, ready) == LH_OK);
+    CHECK(tofu.status == crypto::TofuStatus::FirstUsePinned);
+    CHECK(tofu.existing_pk == host_id.pk);
+    e2ee::DecryptedFrame dec{};
+    CHECK(host.decrypt_frame(ready, dec) == LH_OK);
+    return 0;
+}
+
+int test_p1_14_low_order_point_before_tofu() {
+    CountingKeyStore ks;
+    crypto::Ed25519KeyPair ctrl_id, host_id, attacker_id;
+    CHECK(crypto::Ed25519KeyPair::generate(ctrl_id) == LH_OK);
+    CHECK(crypto::Ed25519KeyPair::generate(host_id) == LH_OK);
+    CHECK(crypto::Ed25519KeyPair::generate(attacker_id) == LH_OK);
+
+    e2ee::SessionContext ctx{
+        make_session_id(0xB2),
+        "user-1",
+        "dev-ctrl",
+        "dev-host",
+        "https://ctrl.local",
+    };
+    e2ee::HostSessionAuthorizer auth;
+    auth.preauthorize(ctx, ctrl_id.pk);
+
+    e2ee::E2eeSession ctrl(e2ee::Role::Controller, ctx, ctrl_id);
+    e2ee::E2eeSession host(e2ee::Role::Host, ctx, host_id);
+    std::vector<std::uint8_t> m1, good_m2, ready;
+    CHECK(ctrl.create_handshake_msg1(m1) == LH_OK);
+    CHECK(host.accept_handshake_msg1_and_create_msg2(m1, auth, good_m2) == LH_OK);
+
+    std::array<std::uint8_t, 32> eph_c{}, low_order_eph{};
+    std::array<std::uint8_t, 16> nonce_c{}, nonce_atk{};
+    nonce_atk.fill(0x42);
+    std::array<std::uint8_t, 64> sig_c{};
+    std::copy_n(m1.begin() + 64, 32, eph_c.begin());
+    std::copy_n(m1.begin() + 96, 16, nonce_c.begin());
+    std::copy_n(m1.begin() + 112, 64, sig_c.begin());
+
+    const auto prologue = e2ee::build_prologue(ctx);
+    std::array<std::uint8_t, 64> sig_v1{}, sig_v2{};
+    CHECK(attacker_id.sign(digest_hs2_v1(prologue, eph_c, nonce_c, low_order_eph, nonce_atk), sig_v1) == LH_OK);
+    CHECK(attacker_id.sign(digest_hs2_v2(prologue, ctrl_id.pk, eph_c, nonce_c, sig_c, attacker_id.pk, low_order_eph, nonce_atk), sig_v2) == LH_OK);
+
+    const auto low_v1 = build_hs_frame(wire::MessageType::HandshakeMsg2, ctx.session_id, attacker_id.pk, low_order_eph, nonce_atk, sig_v1);
+    const auto low_v2 = build_hs_frame(wire::MessageType::HandshakeMsg2, ctx.session_id, attacker_id.pk, low_order_eph, nonce_atk, sig_v2);
+
+    crypto::TofuResult tofu{};
+    CHECK(ctrl.process_handshake_msg2(low_v1, ks, tofu, ready) == LH_ERR_HANDSHAKE_FAILED);
+    CHECK(ks.check_or_pin_calls == 0);
+    CHECK(ctrl.process_handshake_msg2(low_v2, ks, tofu, ready) == LH_ERR_HANDSHAKE_FAILED);
+    CHECK(ks.check_or_pin_calls == 0);
+
+    // Genuine Msg2 must still succeed and pin host_id.pk on first use.
+    CHECK(ctrl.process_handshake_msg2(good_m2, ks, tofu, ready) == LH_OK);
+    CHECK(ks.check_or_pin_calls == 1);
+    CHECK(tofu.status == crypto::TofuStatus::FirstUsePinned);
+    CHECK(tofu.existing_pk == host_id.pk);
+    e2ee::DecryptedFrame dec{};
+    CHECK(host.decrypt_frame(ready, dec) == LH_OK);
+    return 0;
+}
 
 int test_handshake_spoof_and_lost_ready_recovery() {
     crypto::InMemoryKeyStore ks;
@@ -460,14 +960,19 @@ int test_handshake_spoof_and_lost_ready_recovery() {
 }
 
 int main() {
-    if (test_full_handshake_out_of_order_and_rekey() != 0) return 1;
-    if (test_negative_tamper_poison_replay_and_tofu() != 0) return 1;
-    if (test_sealed_file_keystore_no_plaintext_seed() != 0) return 1;
-    if (test_concurrent_encrypt_rekey_unique_nonces() != 0) return 1;
-    if (test_handshake_spoof_and_lost_ready_recovery() != 0) return 1;
+    int rc = 0;
+    if (test_full_handshake_out_of_order_and_rekey() != 0) rc = 1;
+    if (test_negative_tamper_poison_replay_and_tofu() != 0) rc = 1;
+    if (test_sealed_file_keystore_no_plaintext_seed() != 0) rc = 1;
+    if (test_sealed_file_keystore_v2_aad_and_dir_hardening() != 0) rc = 1;
+    if (test_concurrent_encrypt_rekey_unique_nonces() != 0) rc = 1;
+    if (test_p0_04_uks_and_origin_independence() != 0) rc = 1;
+    if (test_p1_14_expected_peer_pk_self_signed_spoof() != 0) rc = 1;
+    if (test_p1_14_low_order_point_before_tofu() != 0) rc = 1;
+    if (test_handshake_spoof_and_lost_ready_recovery() != 0) rc = 1;
 #if defined(__APPLE__) && (!defined(TARGET_OS_IPHONE) || !TARGET_OS_IPHONE)
-    if (test_macos_keychain_isolated_home_fallback() != 0) return 1;
+    if (test_macos_keychain_isolated_home_fail_closed() != 0) rc = 1;
 #endif
-    std::puts("e2ee_test: ok");
-    return 0;
+    if (rc == 0) std::puts("e2ee_test: ok");
+    return rc;
 }

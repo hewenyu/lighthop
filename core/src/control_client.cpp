@@ -55,11 +55,20 @@ std::int64_t extract_i64(const ipc_json::Value* obj, std::string_view key) {
 }
 
 ControlClient::ControlClient(
+    std::shared_ptr<crypto::IKeyStore> keystore,
+    std::unique_ptr<net::IHttpClient> http,
+    std::unique_ptr<net::IWsClient> ws
+)
+    : keystore_(std::move(keystore)), http_(std::move(http)), ws_(std::move(ws)) {}
+
+ControlClient::ControlClient(
     crypto::IKeyStore& keystore,
     std::unique_ptr<net::IHttpClient> http,
     std::unique_ptr<net::IWsClient> ws
 )
-    : keystore_(keystore), http_(std::move(http)), ws_(std::move(ws)) {}
+    : keystore_(std::shared_ptr<crypto::IKeyStore>(&keystore, [](crypto::IKeyStore*) {})),
+      http_(std::move(http)),
+      ws_(std::move(ws)) {}
 
 ControlClient::~ControlClient() {
     stop_presence_ws();
@@ -117,12 +126,13 @@ void ControlClient::set_on_reconnected(std::function<void()> cb) {
 }
 
 void ControlClient::persist_auth_locked() {
+    if (!keystore_) return;
     std::string json = "{\"server_url\":" + ipc_json::escape_string(server_url_)
         + ",\"user_id\":" + ipc_json::escape_string(auth_.user_id)
         + ",\"username\":" + ipc_json::escape_string(auth_.username)
         + ",\"refresh_token\":" + ipc_json::escape_string(auth_.refresh_token)
         + ",\"refresh_expires_at_ms\":" + std::to_string(auth_.refresh_expires_at_ms) + "}";
-    (void)keystore_.save_secret_blob(
+    (void)keystore_->save_secret_blob(
         kRefreshStorageKey,
         std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(json.data()), json.size()));
     crypto::secure_zero(json);
@@ -132,7 +142,8 @@ void ControlClient::clear_auth_locked() {
     crypto::secure_zero(auth_.access_token);
     crypto::secure_zero(auth_.refresh_token);
     auth_ = {};
-    (void)keystore_.delete_secret_blob(kRefreshStorageKey);
+    ++auth_epoch_;
+    if (keystore_) (void)keystore_->delete_secret_blob(kRefreshStorageKey);
 }
 
 void ControlClient::handle_revocation(const std::string& reason) {
@@ -166,17 +177,28 @@ lh_error_t ControlClient::login(std::string_view username, std::string_view pass
     const auto doc = ipc_json::parse(resp.body);
     if (!doc.has_value() || !doc->is_object()) return LH_ERR_IO;
     const auto* user_obj = doc->find("user");
-    std::lock_guard<std::mutex> lock(mu_);
-    auth_.user_id = extract_string(user_obj, "id");
-    auth_.username = extract_string(user_obj, "username");
-    auth_.access_token = extract_string(&(*doc), "access_token");
-    auth_.refresh_token = extract_string(&(*doc), "refresh_token");
-    auth_.access_expires_at_ms = extract_i64(&(*doc), "access_expires_at_ms");
-    auth_.refresh_expires_at_ms = extract_i64(&(*doc), "refresh_expires_at_ms");
-    if (auth_.access_token.empty() || auth_.refresh_token.empty()) {
-        clear_auth_locked();
+    std::string user_id = extract_string(user_obj, "id");
+    std::string uname = extract_string(user_obj, "username");
+    std::string access_token = extract_string(&(*doc), "access_token");
+    std::string refresh_token = extract_string(&(*doc), "refresh_token");
+    const std::int64_t access_exp = extract_i64(&(*doc), "access_expires_at_ms");
+    const std::int64_t refresh_exp = extract_i64(&(*doc), "refresh_expires_at_ms");
+    if (access_token.empty() || refresh_token.empty()) {
+        crypto::secure_zero(access_token);
+        crypto::secure_zero(refresh_token);
         return LH_ERR_IO;
     }
+
+    std::lock_guard<std::mutex> lock(mu_);
+    crypto::secure_zero(auth_.access_token);
+    crypto::secure_zero(auth_.refresh_token);
+    auth_.user_id = std::move(user_id);
+    auth_.username = std::move(uname);
+    auth_.access_token = std::move(access_token);
+    auth_.refresh_token = std::move(refresh_token);
+    auth_.access_expires_at_ms = access_exp;
+    auth_.refresh_expires_at_ms = refresh_exp;
+    ++auth_epoch_;
     persist_auth_locked();
     return LH_OK;
 }
@@ -190,6 +212,7 @@ lh_error_t ControlClient::refresh_tokens_dedup(std::string_view failed_access_to
     std::string url;
     std::string refresh_tok;
     net::TlsOptions tls;
+    std::uint64_t start_epoch = 0;
     {
         std::lock_guard<std::mutex> lock(mu_);
         if (!failed_access_token.empty() && !auth_.access_token.empty() && auth_.access_token != failed_access_token) {
@@ -199,6 +222,7 @@ lh_error_t ControlClient::refresh_tokens_dedup(std::string_view failed_access_to
         url = server_url_ + "/api/v1/auth/refresh";
         refresh_tok = auth_.refresh_token;
         tls = tls_;
+        start_epoch = auth_epoch_;
     }
     std::string body = "{\"refresh_token\":" + ipc_json::escape_string(refresh_tok) + "}";
     crypto::secure_zero(refresh_tok);
@@ -207,7 +231,14 @@ lh_error_t ControlClient::refresh_tokens_dedup(std::string_view failed_access_to
     crypto::secure_zero(body);
     if (rc != LH_OK) return rc;
     if (resp.status == 401 || resp.status == 403) {
-        handle_revocation("token_revoked");
+        std::function<void(const std::string&)> cb;
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            if (auth_epoch_ != start_epoch) return LH_ERR_AUTH_FAILED;
+            clear_auth_locked();
+            cb = on_revoked_;
+        }
+        if (cb) cb("token_revoked");
         return LH_ERR_AUTH_FAILED;
     }
     if (resp.status != 200) return LH_ERR_IO;
@@ -215,21 +246,47 @@ lh_error_t ControlClient::refresh_tokens_dedup(std::string_view failed_access_to
     const auto doc = ipc_json::parse(resp.body);
     if (!doc.has_value() || !doc->is_object()) return LH_ERR_IO;
     const auto* user_obj = doc->find("user");
+    std::string user_id = extract_string(user_obj, "id");
+    std::string uname = extract_string(user_obj, "username");
+    std::string access_token = extract_string(&(*doc), "access_token");
+    std::string refresh_token = extract_string(&(*doc), "refresh_token");
+    const std::int64_t access_exp = extract_i64(&(*doc), "access_expires_at_ms");
+    const std::int64_t refresh_exp = extract_i64(&(*doc), "refresh_expires_at_ms");
+    if (access_token.empty() || refresh_token.empty()) {
+        crypto::secure_zero(access_token);
+        crypto::secure_zero(refresh_token);
+        return LH_ERR_IO;
+    }
+
     std::lock_guard<std::mutex> lock(mu_);
-    auth_.user_id = extract_string(user_obj, "id");
-    auth_.username = extract_string(user_obj, "username");
-    auth_.access_token = extract_string(&(*doc), "access_token");
-    auth_.refresh_token = extract_string(&(*doc), "refresh_token");
-    auth_.access_expires_at_ms = extract_i64(&(*doc), "access_expires_at_ms");
-    auth_.refresh_expires_at_ms = extract_i64(&(*doc), "refresh_expires_at_ms");
+    // Reject late refresh completion if logout or a new login changed auth_epoch_.
+    if (auth_epoch_ != start_epoch) {
+        crypto::secure_zero(access_token);
+        crypto::secure_zero(refresh_token);
+        return LH_ERR_AUTH_FAILED;
+    }
+    if (user_id.empty() && auth_.user_id.empty()) {
+        crypto::secure_zero(access_token);
+        crypto::secure_zero(refresh_token);
+        return LH_ERR_IO;
+    }
+    crypto::secure_zero(auth_.access_token);
+    crypto::secure_zero(auth_.refresh_token);
+    if (!user_id.empty()) auth_.user_id = std::move(user_id);
+    if (!uname.empty()) auth_.username = std::move(uname);
+    auth_.access_token = std::move(access_token);
+    auth_.refresh_token = std::move(refresh_token);
+    auth_.access_expires_at_ms = access_exp;
+    auth_.refresh_expires_at_ms = refresh_exp;
     persist_auth_locked();
     return LH_OK;
 }
 
 lh_error_t ControlClient::restore_session() {
+    if (!keystore_) return LH_ERR_AUTH_FAILED;
     std::vector<std::uint8_t> raw;
     bool found = false;
-    const lh_error_t lrc = keystore_.load_secret_blob(kRefreshStorageKey, raw, found);
+    const lh_error_t lrc = keystore_->load_secret_blob(kRefreshStorageKey, raw, found);
     if (lrc != LH_OK || !found) return LH_ERR_AUTH_FAILED;
     std::string text(raw.begin(), raw.end());
     crypto::secure_zero(raw.data(), raw.size());
@@ -412,7 +469,8 @@ lh_error_t ControlClient::issue_relay_ticket(
 }
 
 lh_error_t ControlClient::start_presence_ws(std::string_view device_id, const crypto::Ed25519KeyPair& identity) {
-    stop_presence_ws();
+    std::lock_guard<std::mutex> lifecycle_lock(ws_lifecycle_mu_);
+    stop_presence_ws_locked();
     std::string ws_url;
     std::string token;
     std::string uid;
@@ -514,14 +572,16 @@ lh_error_t ControlClient::start_presence_ws(std::string_view device_id, const cr
                 if (ws_stop_.load(std::memory_order_acquire)) break;
                 lh_error_t crc = connect_ws();
                 if (crc == LH_ERR_AUTH_FAILED) {
-                    if (refresh_tokens() == LH_OK) {
+                    const lh_error_t rrc = refresh_tokens();
+                    if (rrc == LH_OK) {
                         crc = connect_ws();
-                    } else {
+                    } else if (rrc == LH_ERR_AUTH_FAILED) {
                         break;
+                    } else {
+                        continue;
                     }
                 }
                 if (crc != LH_OK) continue;
-                ws_connected_.store(true, std::memory_order_release);
             }
 
             auto last_rx = std::chrono::steady_clock::now();
@@ -573,6 +633,7 @@ lh_error_t ControlClient::start_presence_ws(std::string_view device_id, const cr
                         ws_connected_.store(true, std::memory_order_release);
                         registered.set_value(LH_OK);
                     } else if (!reconnected_notified) {
+                        ws_connected_.store(true, std::memory_order_release);
                         reconnected_notified = true;
                         std::function<void()> rec_cb;
                         {
@@ -597,11 +658,11 @@ lh_error_t ControlClient::start_presence_ws(std::string_view device_id, const cr
     });
     const auto timeout = std::chrono::milliseconds(tls.timeout_ms > 0 ? tls.timeout_ms : 5000);
     const auto result = ready.wait_for(timeout) == std::future_status::ready ? ready.get() : LH_ERR_TIMEOUT;
-    if (result != LH_OK) stop_presence_ws();
+    if (result != LH_OK) stop_presence_ws_locked();
     return result;
 }
 
-void ControlClient::stop_presence_ws() {
+void ControlClient::stop_presence_ws_locked() {
     ws_stop_.store(true, std::memory_order_release);
     if (ws_thread_.joinable()) ws_thread_.join();
     {
@@ -609,6 +670,11 @@ void ControlClient::stop_presence_ws() {
         if (ws_) ws_->close();
     }
     ws_connected_.store(false, std::memory_order_release);
+}
+
+void ControlClient::stop_presence_ws() {
+    std::lock_guard<std::mutex> lifecycle_lock(ws_lifecycle_mu_);
+    stop_presence_ws_locked();
 }
 
 lh_error_t ControlClient::send_signal_json(std::string_view json_text) {

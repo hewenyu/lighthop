@@ -228,6 +228,31 @@ func (s *Service) handleRegister(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_password", "password must be 8..128 bytes and contain no NUL byte")
 		return
 	}
+	now := s.clock().UTC()
+	clientKey := s.rateLimiter.ClientKey(r)
+	if allowed, retryAfter := s.rateLimiter.ReserveRegister(clientKey, now); !allowed {
+		w.Header().Set("Retry-After", strconv.Itoa(retryAfter))
+		writeError(w, http.StatusTooManyRequests, "rate_limited", "too many registration attempts")
+		return
+	}
+	settled := false
+	defer func() {
+		if !settled {
+			s.rateLimiter.ReleaseRegister(clientKey)
+		}
+	}()
+
+	if _, err := s.store.GetUserByUsername(r.Context(), username); err == nil {
+		settled = true
+		s.rateLimiter.CommitRegister(clientKey, s.clock().UTC())
+		writeError(w, http.StatusConflict, "username_taken", "username is already taken")
+		return
+	} else if !errors.Is(err, store.ErrNotFound) {
+		s.logger.Error("register username check failed", "err", err)
+		writeError(w, http.StatusInternalServerError, "internal_error", "internal server error")
+		return
+	}
+
 	phc, err := s.hasher.Hash(r.Context(), req.Password)
 	if err != nil {
 		if errors.Is(err, ErrHashOverloaded) {
@@ -246,6 +271,8 @@ func (s *Service) handleRegister(w http.ResponseWriter, r *http.Request) {
 	user, err := s.store.CreateUser(r.Context(), username, phc, nowMs)
 	if err != nil {
 		if errors.Is(err, store.ErrConflict) {
+			settled = true
+			s.rateLimiter.CommitRegister(clientKey, s.clock().UTC())
 			writeError(w, http.StatusConflict, "username_taken", "username is already taken")
 			return
 		}
@@ -253,6 +280,8 @@ func (s *Service) handleRegister(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "internal_error", "internal server error")
 		return
 	}
+	settled = true
+	s.rateLimiter.CommitRegister(clientKey, s.clock().UTC())
 	s.logger.Info("user registered", "user_id", user.ID, "username", user.Username)
 	writeJSON(w, http.StatusCreated, map[string]userView{
 		"user": {ID: user.ID, Username: user.Username},
@@ -410,6 +439,32 @@ func (s *Service) handleRefresh(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	now := s.clock().UTC()
+	clientKey := s.rateLimiter.ClientKey(r)
+	if allowed, retryAfter := s.rateLimiter.AllowRefreshIP(clientKey, now); !allowed {
+		w.Header().Set("Retry-After", strconv.Itoa(retryAfter))
+		writeError(w, http.StatusTooManyRequests, "rate_limited", "too many refresh attempts")
+		return
+	}
+	refreshHash := HashToken(req.RefreshToken)
+	if allowed, retryAfter := s.rateLimiter.CheckRefreshTokenFailure(refreshHash, now); !allowed {
+		w.Header().Set("Retry-After", strconv.Itoa(retryAfter))
+		writeError(w, http.StatusTooManyRequests, "rate_limited", "too many refresh attempts")
+		return
+	}
+	familyID, famErr := s.store.GetRefreshTokenFamily(r.Context(), refreshHash)
+	if famErr == nil {
+		if allowed, retryAfter := s.rateLimiter.CheckRefreshFamily(familyID, now); !allowed {
+			w.Header().Set("Retry-After", strconv.Itoa(retryAfter))
+			writeError(w, http.StatusTooManyRequests, "rate_limited", "too many token rotations")
+			return
+		}
+	} else if !errors.Is(famErr, store.ErrNotFound) {
+		s.logger.Error("refresh lookup family failed", "err", famErr)
+		writeError(w, http.StatusInternalServerError, "internal_error", "internal server error")
+		return
+	}
+
 	newAccess, newAccessHash, err := GenerateOpaqueToken()
 	if err != nil {
 		s.logger.Error("refresh generate access token failed", "err", err)
@@ -426,7 +481,7 @@ func (s *Service) handleRefresh(w http.ResponseWriter, r *http.Request) {
 	nowMs := s.clock().UTC().UnixMilli()
 	res, err := s.store.RotateRefreshToken(
 		r.Context(),
-		HashToken(req.RefreshToken),
+		refreshHash,
 		newAccessHash,
 		newRefreshHash,
 		nowMs,
@@ -445,6 +500,7 @@ func (s *Service) handleRefresh(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if errors.Is(err, store.ErrNotFound) {
+			s.rateLimiter.RecordRefreshFailure(clientKey, refreshHash, s.clock().UTC())
 			writeError(w, http.StatusUnauthorized, "invalid_token", "invalid or expired token")
 			return
 		}
@@ -452,6 +508,7 @@ func (s *Service) handleRefresh(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "internal_error", "internal server error")
 		return
 	}
+	s.rateLimiter.RecordRefreshFamily(res.FamilyID, s.clock().UTC())
 
 	writeJSON(w, http.StatusOK, tokenResponse{
 		User:               userView{ID: res.User.ID, Username: res.User.Username},

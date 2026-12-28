@@ -3,7 +3,25 @@ set -euo pipefail
 umask 077
 
 dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-runtime="$(mktemp -d "${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}}/lighthop.XXXXXXXX")"
+runtime_base="${XDG_RUNTIME_DIR:-}"
+if [[ -z "$runtime_base" ]]; then
+  if [[ -z "${HOME:-}" ]]; then
+    echo "Lighthop could not determine a runtime directory (XDG_RUNTIME_DIR and HOME are unset)." >&2
+    exit 1
+  fi
+  runtime_base="${HOME}/.cache/lighthop/runtime"
+  if [[ -L "$runtime_base" ]]; then
+    echo "Refusing symlink runtime directory: $runtime_base" >&2
+    exit 1
+  fi
+  mkdir -p -m 700 "$runtime_base"
+  if [[ -L "$runtime_base" || ! -d "$runtime_base" || ! -O "$runtime_base" ]]; then
+    echo "Runtime directory must be a non-symlink directory owned by the current user: $runtime_base" >&2
+    exit 1
+  fi
+  chmod 700 "$runtime_base"
+fi
+runtime="$(mktemp -d "$runtime_base/lighthop.XXXXXXXX")"
 endpoint="$runtime/endpoint.json"
 core_pid=
 ui_pid=

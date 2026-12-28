@@ -42,11 +42,27 @@ type Config struct {
 	PublicURL            string                `json:"public_url"`
 	TLSCertFile          string                `json:"tls_cert_file,omitempty"`
 	TLSKeyFile           string                `json:"tls_key_file,omitempty"`
+	AllowInsecureHTTP    bool                  `json:"allow_insecure_http,omitempty"`
 	Database             store.Config          `json:"database"`
 	Auth                 AuthConfig            `json:"auth"`
 	Admin                AdminConfig           `json:"admin,omitempty"`
 	TicketSigningSeedHex string                `json:"ticket_signing_seed_hex,omitempty"`
 	Relays               []RelayDirectoryEntry `json:"relays,omitempty"`
+}
+
+func isLoopbackHost(host string) bool {
+	trimmed := strings.TrimSpace(host)
+	if trimmed == "" {
+		return false
+	}
+	if strings.EqualFold(trimmed, "localhost") {
+		return true
+	}
+	addr, err := netip.ParseAddr(trimmed)
+	if err != nil {
+		return false
+	}
+	return addr.WithZone("").Unmap().IsLoopback()
 }
 
 func DefaultConfig() Config {
@@ -84,13 +100,14 @@ func (c Config) Validate() error {
 	if strings.TrimSpace(c.ListenAddr) == "" {
 		return errors.New("listen_addr is required")
 	}
-	_, port, err := net.SplitHostPort(c.ListenAddr)
+	listenHost, port, err := net.SplitHostPort(c.ListenAddr)
 	if err != nil {
 		return fmt.Errorf("listen_addr %q: %w", c.ListenAddr, err)
 	}
 	if err := parseListenPort(port); err != nil {
 		return fmt.Errorf("listen_addr %q: %w", c.ListenAddr, err)
 	}
+	publicScheme := ""
 	if c.PublicURL != "" {
 		parsed, err := url.Parse(c.PublicURL)
 		if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Hostname() == "" {
@@ -107,9 +124,13 @@ func (c Config) Validate() error {
 				return fmt.Errorf("public_url %q: %w", c.PublicURL, err)
 			}
 		}
+		publicScheme = parsed.Scheme
 	}
 	if (c.TLSCertFile == "") != (c.TLSKeyFile == "") {
 		return errors.New("tls_cert_file and tls_key_file must be set together")
+	}
+	if publicScheme == "https" && !isLoopbackHost(listenHost) && c.TLSCertFile == "" && len(c.Auth.TrustedProxies) == 0 && !c.AllowInsecureHTTP {
+		return fmt.Errorf("listen_addr %q with https public_url requires tls_cert_file/tls_key_file, auth.trusted_proxies, or allow_insecure_http=true", c.ListenAddr)
 	}
 	if err := c.Database.Validate(); err != nil {
 		return err

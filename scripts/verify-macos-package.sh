@@ -131,8 +131,30 @@ check_plist_eq LSMinimumSystemVersion "$min_macos"
 check_plist_nonempty CFBundleShortVersionString
 check_plist_nonempty CFBundleVersion
 check_plist_nonempty NSScreenCaptureUsageDescription
-check_plist_nonempty NSAudioCaptureUsageDescription
 check_plist_nonempty NSAccessibilityUsageDescription
+if /usr/libexec/PlistBuddy -c "Print :NSAudioCaptureUsageDescription" "$plist" >/dev/null 2>&1; then
+  echo "Unexpected NSAudioCaptureUsageDescription in Info.plist" >&2
+  exit 1
+fi
+short_version="$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$plist")"
+bundle_version="$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$plist")"
+semver_re='^([0-9]+\.[0-9]+\.[0-9]+)(-([0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*))?$'
+if [[ ! "$short_version" =~ $semver_re ]]; then
+  echo "Invalid CFBundleShortVersionString: $short_version" >&2
+  exit 1
+fi
+if [[ "$bundle_version" != "${BASH_REMATCH[1]}" ]]; then
+  echo "Info.plist CFBundleVersion='$bundle_version', expected '${BASH_REMATCH[1]}' from '$short_version'" >&2
+  exit 1
+fi
+if [[ -n "${APP_VERSION:-${RELEASE_TAG:-}}" ]]; then
+  expected_ver="${APP_VERSION:-${RELEASE_TAG:-}}"
+  expected_ver="${expected_ver#v}"
+  if [[ "$short_version" != "$expected_ver" ]]; then
+    echo "Info.plist CFBundleShortVersionString='$short_version', expected '$expected_ver'" >&2
+    exit 1
+  fi
+fi
 
 for res in AppIcon.icns LICENSE licenses/libsodium.txt licenses/opus.txt licenses/nsh.txt; do
   if [[ ! -s "$app/Contents/Resources/$res" ]]; then
@@ -242,6 +264,7 @@ const fs = require("node:fs");
 const http = require("node:http");
 const crypto = require("node:crypto");
 const ep = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+const expectedVersion = process.argv[2];
 const u = new URL(ep.url);
 const key = crypto.randomBytes(16).toString("base64");
 const req = http.request({
@@ -277,7 +300,7 @@ req.on("upgrade", (_res, sock) => {
     if (len === 126) { if (rx.length < 4) return; len = rx.readUInt16BE(2); off = 4; }
     if (rx.length < off + len) return;
     const msg = JSON.parse(rx.subarray(off, off + len).toString("utf8"));
-    if (!msg.result || msg.result.abiVersion !== 1 || msg.result.coreVersion !== "0.1.0" || msg.result.hostSupported !== true) {
+    if (!msg.result || msg.result.abiVersion !== 1 || msg.result.coreVersion !== expectedVersion || msg.result.hostSupported !== true) {
       console.error("Unexpected engine.status:", msg);
       process.exit(1);
     }
@@ -289,7 +312,7 @@ req.on("response", (res) => { console.error("HTTP", res.statusCode); process.exi
 req.on("error", (err) => { console.error(err); process.exit(1); });
 setTimeout(() => { console.error("IPC probe timed out"); process.exit(1); }, 5000);
 req.end();
-' "$endpoint_file"
+' "$endpoint_file" "$short_version"
 }
 
 probe_ipc

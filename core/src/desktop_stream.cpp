@@ -8,7 +8,6 @@
 #include <chrono>
 #include <cstring>
 #include <map>
-#include <set>
 #include <thread>
 #include <utility>
 
@@ -19,6 +18,7 @@ namespace {
 constexpr std::uint64_t kPliMinIntervalUs = 120000u;
 constexpr std::uint64_t kKeepaliveRequestUs = 500000u;
 constexpr std::size_t kMaxNackBatch = 64u;
+#if LH_HAS_DESKTOP_HOST
 constexpr std::size_t kMaxCachedFrameDims = 64u;
 constexpr std::size_t kBurstPaceInterval = 24u;
 constexpr auto kBurstPaceSleep = std::chrono::microseconds(150);
@@ -46,6 +46,7 @@ std::uint64_t hash_frame_strided(const platform::VideoFrameRaw& raw) noexcept {
     }
     return h;
 }
+#endif
 
 void write_u32_be(std::uint8_t* dst, std::uint32_t v) noexcept {
     dst[0] = static_cast<std::uint8_t>((v >> 24) & 0xFFu);
@@ -59,6 +60,7 @@ void write_u16_be(std::uint8_t* dst, std::uint16_t v) noexcept {
     dst[1] = static_cast<std::uint8_t>(v & 0xFFu);
 }
 
+#if LH_HAS_DESKTOP_HOST
 std::uint32_t read_u32_be(const std::uint8_t* src) noexcept {
     return (static_cast<std::uint32_t>(src[0]) << 24)
         | (static_cast<std::uint32_t>(src[1]) << 16)
@@ -69,6 +71,7 @@ std::uint32_t read_u32_be(const std::uint8_t* src) noexcept {
 std::uint16_t read_u16_be(const std::uint8_t* src) noexcept {
     return static_cast<std::uint16_t>((static_cast<std::uint16_t>(src[0]) << 8) | src[1]);
 }
+#endif
 
 }
 
@@ -110,8 +113,10 @@ void VideoSink::deliver(const av::VideoFrame& frame, std::uint32_t width, std::u
 struct DesktopStream::Sender {
     std::unique_ptr<platform::IScreenCapturer> screen = platform::create_platform_screen_capturer();
     std::unique_ptr<platform::IVideoEncoder> codec = platform::create_platform_video_encoder();
+    // Lock order: encode_mu_ is always released before acquiring fragment_mu or calling send_app_data.
+    std::mutex encode_mu_;
     std::mutex fragment_mu;
-    av::VideoFragmenter fragmenter{256};
+    av::VideoFragmenter fragmenter{2048};
     std::map<std::uint32_t, std::array<std::uint8_t, 4>> frame_dims;
     std::atomic<bool> keyframe{true};
     bool has_prev = false;
@@ -127,10 +132,13 @@ struct DesktopStream::Sender {
     void stop() {
         screen->stop();
         running = false;
-        width = height = 0;
-        has_prev = false;
-        prev_hash = 0;
-        prev_width = prev_height = 0;
+        {
+            std::lock_guard lock(encode_mu_);
+            width = height = 0;
+            has_prev = false;
+            prev_hash = 0;
+            prev_width = prev_height = 0;
+        }
         std::lock_guard lock(fragment_mu);
         frame_dims.clear();
     }
@@ -171,35 +179,38 @@ struct DesktopStream::Sender {
         const std::uint32_t bitrate_bps = fast ? 6000000u : 2500000u;
         keyframe.store(true);
         running = screen->start("", fps, [this, &stream, fps, bitrate_bps](const platform::VideoFrameRaw& raw) {
-            if (raw.width != width || raw.height != height) {
-                if (codec->configure(av::VideoCodec::H264_420, raw.width, raw.height, bitrate_bps, fps) != LH_OK) return;
-                width = raw.width;
-                height = raw.height;
-                has_prev = false;
-                keyframe.store(true);
-            }
-            const bool force = keyframe.exchange(false) || raw.pts_us - keyframe_at >= 2000000u;
-            const std::uint64_t frame_hash = hash_frame_strided(raw);
-            if (!force && has_prev && raw.pts_us - sent_at < 500000u &&
-                raw.width == prev_width && raw.height == prev_height && frame_hash == prev_hash) {
-                return;
-            }
             av::VideoFrame frame;
-            if (codec->encode(raw, force, frame) != LH_OK || frame.bitstream.empty()) {
-                if (force) keyframe.store(true);
-                return;
+            std::array<std::uint8_t, 4> dimensions{};
+            {
+                std::lock_guard enc_lock(encode_mu_);
+                if (raw.width != width || raw.height != height) {
+                    if (codec->configure(av::VideoCodec::H264_420, raw.width, raw.height, bitrate_bps, fps) != LH_OK) return;
+                    width = raw.width;
+                    height = raw.height;
+                    has_prev = false;
+                    keyframe.store(true);
+                }
+                const bool force = keyframe.exchange(false) || raw.pts_us - keyframe_at >= 2000000u;
+                const std::uint64_t frame_hash = hash_frame_strided(raw);
+                if (!force && has_prev && raw.pts_us - sent_at < 500000u &&
+                    raw.width == prev_width && raw.height == prev_height && frame_hash == prev_hash) {
+                    return;
+                }
+                if (codec->encode(raw, force, frame) != LH_OK || frame.bitstream.empty()) {
+                    if (force) keyframe.store(true);
+                    return;
+                }
+                has_prev = true;
+                prev_hash = frame_hash;
+                prev_width = raw.width;
+                prev_height = raw.height;
+                sent_at = raw.pts_us;
+                if (frame.keyframe) keyframe_at = sent_at;
+                dimensions = {
+                    static_cast<std::uint8_t>(width >> 8), static_cast<std::uint8_t>(width),
+                    static_cast<std::uint8_t>(height >> 8), static_cast<std::uint8_t>(height),
+                };
             }
-            has_prev = true;
-            prev_hash = frame_hash;
-            prev_width = raw.width;
-            prev_height = raw.height;
-            sent_at = raw.pts_us;
-            if (frame.keyframe) keyframe_at = sent_at;
-
-            const std::array<std::uint8_t, 4> dimensions{
-                static_cast<std::uint8_t>(width >> 8), static_cast<std::uint8_t>(width),
-                static_cast<std::uint8_t>(height >> 8), static_cast<std::uint8_t>(height),
-            };
             std::vector<std::vector<std::uint8_t>> packets;
             {
                 std::lock_guard lock(fragment_mu);
@@ -237,9 +248,6 @@ struct DesktopStream::Sender {
 
 #if LH_HAS_DESKTOP_VIEWER
 struct DesktopStream::Viewer {
-    std::set<std::uint16_t> held_keys;
-    std::uint8_t held_buttons = 0;
-    std::uint64_t last_hold = 0;
     std::unique_ptr<platform::IVideoDecoder> codec = platform::create_platform_video_decoder();
     std::unique_ptr<platform::ViewerWindow> window = platform::create_viewer_window();
     platform::VideoFrameRaw raw;
@@ -247,29 +255,17 @@ struct DesktopStream::Viewer {
     bool opened = false;
 
     explicit Viewer(DesktopStream& owner) {
-        input.pointer = [this, &owner](input::PointerEvent ev) {
+        input.pointer = [&owner](input::PointerEvent ev) {
             if (!ev.valid()) return;
-            if (ev.action == LH_POINTER_BUTTON_DOWN) held_buttons |= static_cast<std::uint8_t>(ev.x);
-            if (ev.action == LH_POINTER_BUTTON_UP) held_buttons &= static_cast<std::uint8_t>(~ev.x);
             (void)owner.send_control(e2ee::kInnerPointer, input::encode_pointer(ev));
         };
-        input.key = [this, &owner](input::KeyEvent ev) {
-            if (ev.pressed) held_keys.insert(ev.hid_usage);
-            else held_keys.erase(ev.hid_usage);
+        input.key = [&owner](input::KeyEvent ev) {
             (void)owner.send_control(e2ee::kInnerKeyEvent, input::encode_key_event(ev));
         };
-        input.reset = [this, &owner]() {
-            held_buttons = 0;
-            held_keys.clear();
+        input.reset = [&owner]() {
             (void)owner.send_control(e2ee::kInnerInputReset, {});
         };
         window->set_on_input_reset(input.reset);
-    }
-
-    void confirm_held(transport::TransportSession& session, std::uint64_t now_us) {
-        if ((!held_buttons && held_keys.empty()) || now_us - last_hold < 100000u) return;
-        last_hold = now_us;
-        (void)session.send_app_data(e2ee::kInnerInputHold, input::encode_input_hold(held_buttons, held_keys));
     }
 
     bool show(const av::VideoFrame& frame) {
@@ -311,7 +307,7 @@ lh_error_t DesktopStream::send_control(std::uint8_t inner_type, std::span<const 
 }
 
 void DesktopStream::request_keyframe() noexcept {
-    need_keyframe_.store(true, std::memory_order_release);
+    pli_requested_.store(true, std::memory_order_release);
     last_pli_request_us_.store(0u, std::memory_order_release);
 }
 
@@ -353,12 +349,17 @@ bool DesktopStream::receive(const e2ee::DecryptedFrame& frame, std::uint64_t now
     }
     if (status != av::ReassemblyStatus::Complete ||
         video.codec != av::VideoCodec::H264_420 || video.frame_id <= last_frame_) return true;
-    if (video.frame_id != last_frame_ + 1) need_keyframe_.store(true, std::memory_order_release);
+    if (video.frame_id != last_frame_ + 1) {
+        decoder_needs_keyframe_.store(true, std::memory_order_release);
+        pli_requested_.store(true, std::memory_order_release);
+    }
     last_frame_ = video.frame_id;
-    if (need_keyframe_.load(std::memory_order_acquire) && !video.keyframe) return true;
-    need_keyframe_.store(false, std::memory_order_release);
+    if (decoder_needs_keyframe_.load(std::memory_order_acquire) && !video.keyframe) return true;
+    decoder_needs_keyframe_.store(false, std::memory_order_release);
+    if (video.keyframe) pli_requested_.store(false, std::memory_order_release);
 #if LH_HAS_DESKTOP_VIEWER
     if (viewer_ && !viewer_->show(video)) {
+        decoder_needs_keyframe_.store(true, std::memory_order_release);
         request_keyframe();
         return true;
     }
@@ -384,7 +385,6 @@ bool DesktopStream::tick(std::uint64_t now_us, bool gaming, bool relative_mouse)
         if (viewer_->opened) {
             (void)viewer_->window->set_relative_mouse_lock(relative_mouse);
             if (!viewer_->window->process_events(viewer_->input)) return false;
-            viewer_->confirm_held(session_, now_us);
         }
     }
 #else
@@ -393,11 +393,13 @@ bool DesktopStream::tick(std::uint64_t now_us, bool gaming, bool relative_mouse)
     if (host_) return true;
     if (!rendering) {
         last_request_ = 0;
-        need_keyframe_.store(true, std::memory_order_release);
+        decoder_needs_keyframe_.store(true, std::memory_order_release);
+        pli_requested_.store(true, std::memory_order_release);
         return true;
     }
     if (receiver_.poll_timeout_pli(now_us)) request_keyframe();
-    const bool need_kf = need_keyframe_.load(std::memory_order_acquire);
+    const bool need_kf = pli_requested_.load(std::memory_order_acquire)
+        || decoder_needs_keyframe_.load(std::memory_order_acquire);
     const std::uint64_t last_pli = last_pli_request_us_.load(std::memory_order_acquire);
     const bool immediate_pli = need_kf && (last_pli == 0u || now_us >= last_pli + kPliMinIntervalUs);
     if (!last_request_ || immediate_pli || now_us - last_request_ >= kKeepaliveRequestUs || requested_gaming_ != gaming) {

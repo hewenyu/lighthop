@@ -405,3 +405,76 @@ func TestDevicePoPRegistrationSameUserACLAndTickets(t *testing.T) {
 		})
 	}
 }
+
+func TestRevokedDeviceKeyRulesAndHubCanHostRefresh(t *testing.T) {
+	for _, drv := range []string{store.DriverSQLite, store.DriverPostgres} {
+		drv := drv
+		t.Run(drv, func(t *testing.T) {
+			_, baseURL, _ := startControlTestServer(t, drv)
+			client := &http.Client{Timeout: 5 * time.Second}
+			alice := registerAndLogin(t, client, baseURL, "alice", "StrongPass!123")
+
+			key1 := newTestIdentity(t)
+			key2 := newTestIdentity(t)
+			nowMs := time.Now().UTC().UnixMilli()
+
+			register := func(id testIdentity, canHost bool, name string) (int, []byte) {
+				return httpJSON(t, client, http.MethodPost, baseURL+"/api/v1/devices/register",
+					fmt.Sprintf(`{"device_id":"alice-box","name":%q,"platform":"linux","can_host":%t,"identity_pubkey_hex":%q,"timestamp_ms":%d,"signature_hex":%q}`,
+						name, canHost, id.pubHex, nowMs, signDevicePop(id, alice.User.ID, "alice-box", "linux", canHost, nowMs)),
+					alice.AccessToken)
+			}
+
+			if code, raw := register(key1, true, "Box 1"); code != http.StatusCreated {
+				t.Fatalf("initial register = %d %s", code, raw)
+			}
+
+			// Connect host and controller WS, then downgrade alice-box can_host=false.
+			hostWS := dialPresenceWS(t, baseURL, alice.AccessToken, alice.User.ID, "alice-box", key1)
+			defer hostWS.Close()
+			ctrlID := newTestIdentity(t)
+			if code, raw := httpJSON(t, client, http.MethodPost, baseURL+"/api/v1/devices/register",
+				fmt.Sprintf(`{"device_id":"alice-ctrl","name":"Ctrl","platform":"macos","can_host":false,"identity_pubkey_hex":%q,"timestamp_ms":%d,"signature_hex":%q}`,
+					ctrlID.pubHex, nowMs, signDevicePop(ctrlID, alice.User.ID, "alice-ctrl", "macos", false, nowMs)),
+				alice.AccessToken); code != http.StatusCreated {
+				t.Fatalf("register ctrl = %d %s", code, raw)
+			}
+			ctrlWS := dialPresenceWS(t, baseURL, alice.AccessToken, alice.User.ID, "alice-ctrl", ctrlID)
+			defer ctrlWS.Close()
+
+			if code, raw := register(key1, false, "Box 1 NoHost"); code != http.StatusOK {
+				t.Fatalf("update can_host=false = %d %s", code, raw)
+			}
+			sid := "3102030405060708090a0b0c0d0e0f44"
+			b, _ := json.Marshal(presence.SignalMessage{Type: "signal.connect", SessionID: sid, TargetDeviceID: "alice-box"})
+			if err := ctrlWS.WriteMessage(ws.OpcodeText, b); err != nil {
+				t.Fatalf("write signal.connect: %v", err)
+			}
+			resp := readSignal(t, ctrlWS, 2*time.Second)
+			for resp.Type == "presence.update" {
+				resp = readSignal(t, ctrlWS, 2*time.Second)
+			}
+			if resp.Type != "signal.error" || resp.Code != presence.ErrCodeUnsupportedRole {
+				t.Fatalf("expected ERR_UNSUPPORTED_ROLE after can_host downgraded to false, got %+v", resp)
+			}
+
+			// Soft-delete device.
+			if code, raw := httpJSON(t, client, http.MethodDelete, baseURL+"/api/v1/devices/alice-box", "", alice.AccessToken); code != http.StatusNoContent {
+				t.Fatalf("delete device = %d %s", code, raw)
+			}
+
+			// Re-registering with the same revoked key MUST fail (409).
+			if code, raw := register(key1, true, "Revive Old Key"); code != http.StatusConflict {
+				t.Fatalf("re-register with revoked key = %d %s, want 409", code, raw)
+			}
+
+			// Same owner re-registering with a fresh different key MUST succeed (201).
+			if code, raw := register(key2, true, "Reinstalled Box"); code != http.StatusCreated {
+				t.Fatalf("re-register with fresh key = %d %s, want 201", code, raw)
+			}
+			reWS := dialPresenceWS(t, baseURL, alice.AccessToken, alice.User.ID, "alice-box", key2)
+			_ = reWS.Close()
+		})
+	}
+}
+

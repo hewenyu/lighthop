@@ -5,7 +5,7 @@ import UIKit
 final class LighthopViewController: UIViewController {
     private let bridge = LighthopCoreBridge()
     private let appView = NshAppView()
-    private var bgObserver: NSObjectProtocol?
+    private var bgTaskID: UIBackgroundTaskIdentifier = .invalid
 
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -27,7 +27,7 @@ final class LighthopViewController: UIViewController {
             "deviceName": UIDevice.current.name,
         ]
         appView.handle("input.reset") { [weak self] _, reply in
-            self?.bridge.onAppBackgrounded()
+            self?.bridge.resetInput()
             reply.resolve(["reset": true])
         }
         view.addSubview(appView)
@@ -38,16 +38,18 @@ final class LighthopViewController: UIViewController {
             appView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
         ])
 
-        bgObserver = NotificationCenter.default.addObserver(
-            forName: UIApplication.didEnterBackgroundNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            Task { @MainActor in
-                self?.bridge.onAppBackgrounded()
-                self?.appView.send("app.backgrounded", nil)
-            }
-        }
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleDidEnterBackground),
+            name: UIApplication.didEnterBackgroundNotification,
+            object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleDidBecomeActive),
+            name: UIApplication.didBecomeActiveNotification,
+            object: nil
+        )
 
         if let bundleURL = Bundle.main.url(forResource: "bundle", withExtension: "nshc", subdirectory: "nsh") {
             do {
@@ -60,9 +62,29 @@ final class LighthopViewController: UIViewController {
         }
     }
 
-    deinit {
-        if let observer = bgObserver {
-            NotificationCenter.default.removeObserver(observer)
+    @objc private func handleDidEnterBackground() {
+        endBackgroundTask()
+        bgTaskID = UIApplication.shared.beginBackgroundTask(withName: "LighthopInputReset") { [weak self] in
+            self?.endBackgroundTask()
         }
+        defer { endBackgroundTask() }
+        bridge.onAppBackgrounded()
+        appView.send("app.backgrounded", nil)
+    }
+
+    @objc private func handleDidBecomeActive() {
+        bridge.onAppForegrounded()
+    }
+
+    private func endBackgroundTask() {
+        guard bgTaskID != .invalid else { return }
+        let id = bgTaskID
+        bgTaskID = .invalid
+        UIApplication.shared.endBackgroundTask(id)
+    }
+
+    deinit {
+        NotificationCenter.default.removeObserver(self)
+        bridge.stop()
     }
 }

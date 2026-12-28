@@ -40,13 +40,14 @@ jobs:
             libgtk-4-1 libwebkitgtk-6.0-4 xvfb xauth xdotool x11-utils x11-xserver-utils \
             imagemagick postgresql openjdk-17-jdk-headless zip unzip
           if [ ! -x "$NSH_CACHE_DIR/nsh/bin/nsh" ]; then
-            NSH_INSTALL_DIR="$NSH_CACHE_DIR/nsh" NSH_VERSION=v0.6.1 sh -c 'curl -fsSL https://nsh.dev/install.sh | sh'
+            NSH_INSTALL_DIR="$NSH_CACHE_DIR/nsh" bash scripts/install-nsh.sh
           fi
           "$NSH_CACHE_DIR/nsh/bin/nsh" --version
           if [ ! -d "$ANDROID_HOME/ndk/27.2.12479018" ] || [ ! -d "$ANDROID_HOME/platforms/android-35" ] || [ ! -d "$ANDROID_HOME/build-tools/35.0.0" ]; then
             mkdir -p "$ANDROID_HOME/cmdline-tools"
             if [ ! -x "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" ]; then
               curl -fsSL -o /tmp/cmdline-tools.zip https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip
+              echo "2d2d50857e4eb553af5a6dc3ad507a17adf43d115264b1afc116f95c92e5e258  /tmp/cmdline-tools.zip" | sha256sum -c -
               rm -rf /tmp/cmdline-tools-extract "$ANDROID_HOME/cmdline-tools/latest"
               unzip -q /tmp/cmdline-tools.zip -d /tmp/cmdline-tools-extract
               mv /tmp/cmdline-tools-extract/cmdline-tools "$ANDROID_HOME/cmdline-tools/latest"
@@ -79,7 +80,7 @@ jobs:
           node scripts/verify-desktop-full-e2e.mjs --long-private-relay
           PG_BIN="$(ls -d /usr/lib/postgresql/*/bin | sort -V | tail -n 1)"
           d="$PWD"; while [ "$d" != "/" ]; do chmod a+rx "$d"; d="$(dirname "$d")"; done
-          chmod -R a+rX scripts protocol app build
+          chmod -R a+rX build
           su -s /bin/bash postgres -c "export TMPDIR=/tmp PATH='$PG_BIN:$PATH'; cd '$PWD'; bash scripts/verify-linux-desktop.sh --require-postgres"
           bash scripts/build-linux.sh
           bash scripts/verify-linux-package.sh
@@ -92,6 +93,24 @@ jobs:
             --lib build/mobile-android/cmake-arm64-v8a/liblighthop_jni.so \
             --lib build/mobile-android/x86_64/cmake-x86_64/core/liblighthop_core.a \
             --lib build/mobile-android/x86_64/cmake-x86_64/liblighthop_jni.so
+      - name: C++20 core ASan+UBSan and TSan tests
+        run: |
+          cmake -S core -B build/core-asan -G Ninja -DCMAKE_BUILD_TYPE=Debug \
+            -DLIGHTHOP_ENABLE_X11=ON \
+            -DCMAKE_C_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" \
+            -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" \
+            -DCMAKE_C_COMPILER_LAUNCHER=sccache -DCMAKE_CXX_COMPILER_LAUNCHER=sccache
+          cmake --build build/core-asan --parallel 3
+          ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
+            ctest --test-dir build/core-asan --output-on-failure --no-tests=error --timeout 180
+          cmake -S core -B build/core-tsan -G Ninja -DCMAKE_BUILD_TYPE=Debug \
+            -DLIGHTHOP_ENABLE_X11=ON \
+            -DCMAKE_C_FLAGS="-fsanitize=thread -fno-omit-frame-pointer" \
+            -DCMAKE_CXX_FLAGS="-fsanitize=thread -fno-omit-frame-pointer" \
+            -DCMAKE_C_COMPILER_LAUNCHER=sccache -DCMAKE_CXX_COMPILER_LAUNCHER=sccache
+          cmake --build build/core-tsan --parallel 3
+          TSAN_OPTIONS=halt_on_error=1 \
+            ctest --test-dir build/core-tsan --output-on-failure --no-tests=error --timeout 180
 
   windows:
     runs-on: windows/amd64
@@ -118,9 +137,8 @@ jobs:
           $nshDir = Join-Path $env:NSH_CACHE_DIR 'nsh'
           $nshExe = Join-Path $nshDir 'bin\nsh.exe'
           if (-not (Test-Path $nshExe)) {
-            $env:NSH_VERSION = 'v0.6.1'
             $env:NSH_INSTALL_DIR = $nshDir
-            irm https://nsh.dev/install.ps1 | iex
+            pwsh -NoProfile -File scripts/install-nsh.ps1
           }
           $env:Path = "$(Join-Path $nshDir 'bin');$env:Path"
           $pgBin = $null
@@ -133,8 +151,16 @@ jobs:
           }
           if (-not $pgBin) {
             $pgZip = Join-Path $env:PG_CACHE_DIR 'postgresql-16.8-1-windows-x64-binaries.zip'
-            if (-not (Test-Path $pgZip)) {
-              Invoke-WebRequest -UseBasicParsing -Uri 'https://get.enterprisedb.com/postgresql/postgresql-16.8-1-windows-x64-binaries.zip' -OutFile $pgZip
+            $expectedPgSha256 = '46903bb56bb0a40a81768703fa7420f0690095685da040bed2c584b900a1124c'
+            if (-not (Test-Path $pgZip) -or (Get-FileHash -Algorithm SHA256 -Path $pgZip).Hash.ToLowerInvariant() -ne $expectedPgSha256) {
+              $pgTmp = "$pgZip.tmp"
+              Invoke-WebRequest -UseBasicParsing -Uri 'https://get.enterprisedb.com/postgresql/postgresql-16.8-1-windows-x64-binaries.zip' -OutFile $pgTmp
+              $actualPgSha256 = (Get-FileHash -Algorithm SHA256 -Path $pgTmp).Hash.ToLowerInvariant()
+              if ($actualPgSha256 -ne $expectedPgSha256) {
+                Remove-Item -Force $pgTmp -ErrorAction SilentlyContinue
+                throw "SHA-256 mismatch for postgresql-16.8-1-windows-x64-binaries.zip: got $actualPgSha256, expected $expectedPgSha256"
+              }
+              Move-Item -Force $pgTmp $pgZip
             }
             Add-Type -AssemblyName System.IO.Compression.FileSystem
             [System.IO.Compression.ZipFile]::ExtractToDirectory($pgZip, $env:PG_CACHE_DIR, $true)
@@ -145,6 +171,7 @@ jobs:
           & initdb.exe --version
           $env:CGO_ENABLED = '0'
           go build ./...
+          # -race requires CGO_ENABLED=1 with a GCC toolchain; Linux/macOS jobs run go test -race.
           go test -count=1 -v ./...
           cmake -S core -B build/core -G Ninja -DCMAKE_BUILD_TYPE=Release `
             -DCMAKE_C_COMPILER_LAUNCHER=sccache -DCMAKE_CXX_COMPILER_LAUNCHER=sccache
@@ -196,7 +223,7 @@ jobs:
           fi
           initdb --version
           if [ ! -x "$NSH_CACHE_DIR/nsh/bin/nsh" ]; then
-            NSH_INSTALL_DIR="$NSH_CACHE_DIR/nsh" NSH_VERSION=v0.6.1 sh -c 'curl -fsSL https://nsh.dev/install.sh | sh'
+            NSH_INSTALL_DIR="$NSH_CACHE_DIR/nsh" bash scripts/install-nsh.sh
           fi
           export PATH="$NSH_CACHE_DIR/nsh/bin:$PATH"
           CGO_ENABLED=0 go build ./...
@@ -219,5 +246,9 @@ jobs:
             --self-test build/core/liblighthop_core.a \
             --lib build/mobile-ios/core/liblighthop_core.a \
             --lib build/mobile-ios/LighthopMobile.app/LighthopMobile
+          OUT_DIR="$PWD/build/mobile-ios-sim" IOS_SDK=iphonesimulator bash scripts/build-mobile-ios.sh
+          node scripts/verify-mobile-isolation.mjs \
+            --lib build/mobile-ios-sim/core/liblighthop_core.a \
+            --lib build/mobile-ios-sim/LighthopMobile.app/LighthopMobile
           bash scripts/build-macos.sh
           bash scripts/verify-macos-package.sh

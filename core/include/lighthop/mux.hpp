@@ -18,6 +18,7 @@ inline constexpr std::size_t kMaxUnreliableBytes = 1136;
 inline constexpr std::size_t kMaxInflightControl = 32;
 inline constexpr std::size_t kMaxInflightBulk = 16;
 inline constexpr std::size_t kMaxPendingPerLane = 256;
+inline constexpr std::size_t kMaxOooWindow = 256;
 
 enum class FrameKind : std::uint8_t {
     ReliableData = 1,
@@ -60,6 +61,8 @@ public:
     void queue_media(std::span<const std::uint8_t> payload);
 
     std::optional<OutgoingPacket> poll_tx(std::uint64_t now_ms);
+    // Returns ms to wait from now_ms (0 if sendable now, UINT64_MAX if idle).
+    std::uint64_t next_wakeup_ms(std::uint64_t now_ms) const noexcept;
 
     struct Delivery {
         Lane lane = Lane::ControlInput;

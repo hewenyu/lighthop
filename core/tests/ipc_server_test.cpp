@@ -1,14 +1,21 @@
+#include "control_runtime.hpp"
+#include "desktop_stream.hpp"
 #include "ipc_json.hpp"
 #include "json_lite.hpp"
+#include "lighthop/control_client.hpp"
 #include "lighthop/crypto.hpp"
 #include "lighthop_core.h"
+#include "rpc_dispatcher.hpp"
 
 #include <array>
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <mutex>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -576,6 +583,475 @@ void test_ipc_positive_and_security_matrix() {
     std::filesystem::remove_all(temp_dir, ec);
 }
 
+void test_ipc_json_and_rpc_regressions() {
+    CHECK(lighthop::ipc_json::parse("{\"s\":\"\xED\xA0\x80\"}") == std::nullopt);
+    CHECK(lighthop::ipc_json::parse("{\"s\":\"\xFF\"}") == std::nullopt);
+    CHECK(lighthop::ipc_json::parse("{\"s\":\"\xC3\"}") == std::nullopt);
+    CHECK(lighthop::ipc_json::parse("{\"s\":\"a\x01b\"}") == std::nullopt);
+
+    const auto dup = lighthop::ipc_json::parse(R"({"k":"first","k":"second"})");
+    CHECK(dup.has_value());
+    if (dup.has_value()) {
+        const auto* kv = dup->find("k");
+        CHECK(kv != nullptr && kv->is_string() && kv->as_string() == "second");
+    }
+
+    const auto big_id_doc = lighthop::ipc_json::parse(R"({"v":1,"id":99999999999999999999,"method":"engine.status"})");
+    CHECK(big_id_doc.has_value());
+    if (big_id_doc.has_value()) {
+        CHECK(lighthop::RpcDispatcher::serialize_id(big_id_doc->find("id")) == "99999999999999999999");
+    }
+
+    CHECK(lighthop::RpcDispatcher::is_async_control_method("auth.status"));
+    CHECK(!lighthop::RpcDispatcher::is_async_control_method("host.start"));
+    CHECK(!lighthop::RpcDispatcher::is_async_control_method("relays.get_policy"));
+}
+
+void test_ipc_disconnect_fastlane_and_close_deadline() {
+    const auto temp_dir = std::filesystem::temp_directory_path()
+        / ("lighthop-ipc-reg-" + lighthop::crypto::random_hex(8));
+    std::filesystem::create_directories(temp_dir);
+    const auto endpoint_file = temp_dir / "endpoint.json";
+
+    lh_engine_config_t cfg{};
+    cfg.struct_size = static_cast<std::uint32_t>(sizeof(cfg));
+    cfg.abi_version = LH_ABI_VERSION;
+    lh_engine_t* engine = nullptr;
+    CHECK(lh_engine_create(&cfg, &engine) == LH_OK);
+    std::uint16_t port = 0;
+    CHECK(lh_ipc_start(engine, path_to_utf8(endpoint_file).c_str(), &port) == LH_OK);
+    const auto ep_doc = json_lite::parse(read_file_text(endpoint_file));
+    const std::string token = ep_doc.at("token").as_string();
+
+    // Echo large numeric id > INT64_MAX over real IPC server.
+    {
+        TestSocket ws = kInvalidSock;
+        std::string carry;
+        CHECK(open_authenticated_ws(port, token, ws, carry));
+        CHECK(send_all(ws, make_client_ws_frame(0x1u, R"({"v":1,"id":18446744073709551615,"method":"engine.status"})")));
+        const auto resp = read_server_ws_frame(ws, carry);
+        CHECK(resp.ok && resp.opcode == 0x1u);
+        CHECK(resp.payload.find("\"id\":18446744073709551615,") != std::string::npos);
+
+        CHECK(send_all(ws, make_client_ws_frame(0x1u, R"({"v":1,"id":7,"method":"engine.status"})")));
+        const auto st_resp = read_server_ws_frame(ws, carry);
+        CHECK(st_resp.ok && st_resp.opcode == 0x1u);
+        const auto st_json = lighthop::ipc_json::parse(st_resp.payload);
+        CHECK(st_json.has_value());
+        const auto* st_res = st_json ? st_json->find("result") : nullptr;
+        const auto* hs = st_res ? st_res->find("hostSupported") : nullptr;
+#if LH_HAS_DESKTOP_HOST
+        CHECK(hs != nullptr && hs->is_bool() && hs->as_bool() == true);
+#else
+        CHECK(hs != nullptr && hs->is_bool() && hs->as_bool() == false);
+#endif
+        close_sock(ws);
+    }
+
+    // Fast-lane session.disconnect must bypass a saturated 64-slot async queue.
+    {
+        TestSocket blocker_listen = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        CHECK(blocker_listen != kInvalidSock);
+        sockaddr_in baddr{};
+        baddr.sin_family = AF_INET;
+        baddr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        baddr.sin_port = 0;
+        CHECK(::bind(blocker_listen, reinterpret_cast<const sockaddr*>(&baddr), sizeof(baddr)) == 0);
+        CHECK(::listen(blocker_listen, 4) == 0);
+#ifdef _WIN32
+        int blen = sizeof(baddr);
+#else
+        socklen_t blen = sizeof(baddr);
+#endif
+        CHECK(::getsockname(blocker_listen, reinterpret_cast<sockaddr*>(&baddr), &blen) == 0);
+        const std::uint16_t bport = ntohs(baddr.sin_port);
+
+        std::atomic<bool> release_blocker{false};
+        std::atomic<bool> accepted_blocker{false};
+        std::thread blocker_thread([&]() {
+            TestSocket c = ::accept(blocker_listen, nullptr, nullptr);
+            if (c != kInvalidSock) {
+                accepted_blocker.store(true, std::memory_order_release);
+                while (!release_blocker.load(std::memory_order_acquire)) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                }
+                close_sock(c);
+            }
+        });
+
+        TestSocket ws = kInvalidSock;
+        std::string carry;
+        CHECK(open_authenticated_ws(port, token, ws, carry));
+        const std::string state_dir = path_to_utf8(temp_dir / "state");
+        const std::string cfg_req = std::string(R"({"v":1,"id":1,"method":"server.configure","params":{"url":"http://127.0.0.1:)")
+            + std::to_string(bport) + R"(","allowInsecureHttp":true,"stateDir":)"
+            + lighthop::ipc_json::escape_string(state_dir) + "}}";
+        CHECK(send_all(ws, make_client_ws_frame(0x1u, cfg_req)));
+        const auto cfg_resp = read_server_ws_frame(ws, carry);
+        CHECK(cfg_resp.ok && cfg_resp.payload.find("\"result\"") != std::string::npos);
+
+        // Hold control_thread on auth.login waiting for our local TCP listener.
+        CHECK(send_all(ws, make_client_ws_frame(0x1u, R"({"v":1,"id":2,"method":"auth.login","params":{"username":"a","password":"b"}})")));
+        for (int i = 0; i < 100 && !accepted_blocker.load(std::memory_order_acquire); ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        CHECK(accepted_blocker.load(std::memory_order_acquire));
+
+        // Fill all 64 async queue slots.
+        std::string burst;
+        for (int id = 100; id < 164; ++id) {
+            burst += make_client_ws_frame(0x1u, R"({"v":1,"id":)" + std::to_string(id) + R"(,"method":"devices.list"})");
+        }
+        CHECK(send_all(ws, burst));
+        CHECK(send_all(ws, make_client_ws_frame(0x1u, R"({"v":1,"id":164,"method":"devices.list"})")));
+        const auto full_resp = read_server_ws_frame(ws, carry);
+        CHECK(full_resp.ok && full_resp.payload.find("control request queue full") != std::string::npos);
+
+        CHECK(send_all(ws, make_client_ws_frame(0x1u, R"({"v":1,"id":999,"method":"session.disconnect"})")));
+        const auto disc_resp = read_server_ws_frame(ws, carry);
+        CHECK(disc_resp.ok);
+        CHECK(disc_resp.payload.find("\"id\":999") != std::string::npos);
+        CHECK(disc_resp.payload.find("\"disconnected\":true") != std::string::npos);
+
+        release_blocker.store(true, std::memory_order_release);
+        close_sock(ws);
+        blocker_thread.join();
+        close_sock(blocker_listen);
+    }
+
+    // Half-closed / non-reading clients after queue_ws_close must be reaped within ~500ms.
+    {
+        std::vector<TestSocket> socks;
+        socks.reserve(64);
+        for (int i = 0; i < 64; ++i) {
+            TestSocket s = kInvalidSock;
+            std::string c;
+            if (!open_authenticated_ws(port, token, s, c)) break;
+            // Send unmasked frame to trigger queue_ws_close(conn, 1002); intentionally never read/close.
+            (void)send_all(s, make_client_ws_frame(0x1u, R"({"v":1,"id":1,"method":"engine.status"})", false));
+            socks.push_back(s);
+        }
+        CHECK(socks.size() == 64u);
+        std::this_thread::sleep_for(std::chrono::milliseconds(750));
+
+        TestSocket fresh = kInvalidSock;
+        std::string carry;
+        CHECK(open_authenticated_ws(port, token, fresh, carry));
+        if (fresh != kInvalidSock) {
+            CHECK(send_all(fresh, make_client_ws_frame(0x1u, R"({"v":1,"id":5,"method":"engine.status"})")));
+            const auto r = read_server_ws_frame(fresh, carry);
+            CHECK(r.ok && r.payload.find("\"id\":5") != std::string::npos);
+            close_sock(fresh);
+        }
+        for (TestSocket s : socks) close_sock(s);
+    }
+
+    CHECK(lh_ipc_stop(engine) == LH_OK);
+    CHECK(lh_engine_destroy(engine) == LH_OK);
+    std::error_code ec;
+    std::filesystem::remove_all(temp_dir, ec);
+}
+
+void test_control_and_stream_regressions() {
+    using namespace lighthop;
+
+    struct MockHttp final : net::IHttpClient {
+        std::function<lh_error_t(std::string_view, std::string_view, net::HttpResponse&)> handler;
+        lh_error_t request(
+            std::string_view method,
+            std::string_view url,
+            const std::map<std::string, std::string>&,
+            std::string_view,
+            const net::TlsOptions&,
+            net::HttpResponse& out
+        ) override {
+            return handler(method, url, out);
+        }
+    };
+
+    struct MockWs final : net::IWsClient {
+        std::mutex mu;
+        std::atomic<bool> open{false};
+        std::atomic<int> connect_calls{0};
+        std::vector<std::string> pending_rx;
+        std::function<lh_error_t(int)> on_connect;
+        lh_error_t connect(std::string_view, const std::map<std::string, std::string>&, const net::TlsOptions&) override {
+            const int n = ++connect_calls;
+            const lh_error_t rc = on_connect ? on_connect(n) : LH_OK;
+            open.store(rc == LH_OK, std::memory_order_release);
+            return rc;
+        }
+        lh_error_t send_text(std::string_view text) override {
+            if (!open.load(std::memory_order_acquire)) return LH_ERR_IO;
+            if (text.find("ping") != std::string_view::npos) {
+                std::lock_guard<std::mutex> lock(mu);
+                pending_rx.push_back(R"({"type":"pong"})");
+            }
+            return LH_OK;
+        }
+        lh_error_t send_binary(std::span<const std::uint8_t>) override { return LH_OK; }
+        lh_error_t recv(net::WsMessage& out, int timeout_ms) override {
+            if (!open.load(std::memory_order_acquire)) return LH_ERR_IO;
+            {
+                std::lock_guard<std::mutex> lock(mu);
+                if (!pending_rx.empty()) {
+                    const std::string msg = std::move(pending_rx.front());
+                    pending_rx.erase(pending_rx.begin());
+                    out.opcode = net::WsOpcode::Text;
+                    out.data.assign(msg.begin(), msg.end());
+                    return LH_OK;
+                }
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(timeout_ms > 0 ? std::min(timeout_ms, 20) : 1));
+            return LH_ERR_TIMEOUT;
+        }
+        void close() noexcept override { open.store(false, std::memory_order_release); }
+        bool is_open() const noexcept override { return open.load(std::memory_order_acquire); }
+    };
+
+    // P1-12: auth_epoch_ prevents in-flight refresh from resurrecting credentials after logout,
+    // and empty refresh tokens must be rejected without committing.
+    {
+        auto http = std::make_unique<MockHttp>();
+        auto* http_raw = http.get();
+        auto ws = std::make_unique<MockWs>();
+        crypto::InMemoryKeyStore ks;
+        std::mutex sync_mu;
+        std::condition_variable sync_cv;
+        bool in_refresh = false;
+        bool allow_refresh_finish = false;
+        std::atomic<int> mode{0};
+
+        http_raw->handler = [&](std::string_view, std::string_view url, net::HttpResponse& out) -> lh_error_t {
+            if (url.find("/auth/login") != std::string_view::npos) {
+                out.status = 200;
+                out.body = R"({"user":{"id":"u1","username":"alice"},"access_token":"a1","refresh_token":"r1","access_expires_at_ms":100,"refresh_expires_at_ms":200})";
+                return LH_OK;
+            }
+            if (url.find("/auth/refresh") != std::string_view::npos) {
+                if (mode.load() == 1) {
+                    out.status = 200;
+                    out.body = R"({"user":{"id":"u1","username":"alice"},"access_token":"","refresh_token":"r2"})";
+                    return LH_OK;
+                }
+                {
+                    std::lock_guard<std::mutex> lock(sync_mu);
+                    in_refresh = true;
+                }
+                sync_cv.notify_all();
+                std::unique_lock<std::mutex> lock(sync_mu);
+                sync_cv.wait(lock, [&]() { return allow_refresh_finish; });
+                out.status = 200;
+                out.body = R"({"user":{"id":"u1","username":"alice"},"access_token":"a2","refresh_token":"r2","access_expires_at_ms":300,"refresh_expires_at_ms":400})";
+                return LH_OK;
+            }
+            out.status = 200;
+            out.body = "{}";
+            return LH_OK;
+        };
+
+        control::ControlClient client(ks, std::move(http), std::move(ws));
+        net::TlsOptions tls{};
+        tls.allow_insecure_http = true;
+        CHECK(client.configure_server("http://127.0.0.1:9", tls) == LH_OK);
+        CHECK(client.login("alice", "pw") == LH_OK);
+
+        mode.store(1);
+        CHECK(client.refresh_tokens() == LH_ERR_IO);
+        CHECK(client.is_logged_in());
+
+        mode.store(2);
+        std::thread refresher([&]() { (void)client.refresh_tokens(); });
+        {
+            std::unique_lock<std::mutex> lock(sync_mu);
+            sync_cv.wait(lock, [&]() { return in_refresh; });
+        }
+        CHECK(client.logout() == LH_OK);
+        CHECK(!client.is_logged_in());
+        {
+            std::lock_guard<std::mutex> lock(sync_mu);
+            allow_refresh_finish = true;
+        }
+        sync_cv.notify_all();
+        refresher.join();
+        CHECK(!client.is_logged_in());
+    }
+
+    // P1-12: ws_thread_ must retry with backoff on transient refresh I/O error.
+    {
+        auto http = std::make_unique<MockHttp>();
+        auto* http_raw = http.get();
+        auto ws = std::make_unique<MockWs>();
+        auto* ws_raw = ws.get();
+        crypto::InMemoryKeyStore ks;
+        crypto::Ed25519KeyPair id;
+        CHECK(ks.load_or_create_device_identity("d", id) == LH_OK);
+        std::atomic<int> refresh_calls{0};
+        http_raw->handler = [&](std::string_view, std::string_view url, net::HttpResponse& out) -> lh_error_t {
+            if (url.find("/auth/login") != std::string_view::npos) {
+                out.status = 200;
+                out.body = R"({"user":{"id":"u1","username":"alice"},"access_token":"a1","refresh_token":"r1"})";
+                return LH_OK;
+            }
+            if (url.find("/auth/refresh") != std::string_view::npos) {
+                const int n = ++refresh_calls;
+                if (n == 1) return LH_ERR_IO;
+                out.status = 200;
+                out.body = R"({"user":{"id":"u1","username":"alice"},"access_token":"a2","refresh_token":"r2"})";
+                return LH_OK;
+            }
+            out.status = 200;
+            out.body = "{}";
+            return LH_OK;
+        };
+        ws_raw->on_connect = [&](int call) -> lh_error_t {
+            if (call == 2 || call == 3) return LH_ERR_AUTH_FAILED;
+            return LH_OK;
+        };
+
+        control::ControlClient client(ks, std::move(http), std::move(ws));
+        net::TlsOptions tls{};
+        tls.allow_insecure_http = true;
+        CHECK(client.configure_server("http://127.0.0.1:9", tls) == LH_OK);
+        CHECK(client.login("alice", "pw") == LH_OK);
+        CHECK(client.start_presence_ws("dev-1", id) == LH_OK);
+        CHECK(client.ws_connected());
+
+        // Force disconnect to trigger reconnect #2 (auth fail -> transient refresh IO -> retry #3 -> refresh OK -> #4 OK).
+        ws_raw->close();
+        for (int i = 0; i < 80 && refresh_calls.load() < 2; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+        CHECK(refresh_calls.load() >= 2);
+        for (int i = 0; i < 30 && !client.ws_connected(); ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+        CHECK(client.ws_connected());
+        client.stop_presence_ws();
+    }
+
+    // P1-14 & P2-08: resolve_tofu checks pending_tofu_device_id_, and default can_host follows cfg.desktop.
+    {
+        const auto rt_dir = std::filesystem::temp_directory_path()
+            / ("lighthop-rt-reg-" + crypto::random_hex(8));
+        ControlRuntime rt({});
+        ControlRuntimeConfig cfg{};
+        cfg.server_url = "https://example.invalid";
+        cfg.state_dir = path_to_utf8(rt_dir);
+        cfg.desktop = false;
+        RuntimeStatus st{};
+        CHECK(rt.configure_server(cfg, st) == LH_OK);
+        CHECK(!st.can_host);
+        const std::string valid_pk(64u, 'a');
+        CHECK(rt.resolve_tofu("other-device", true, valid_pk) == LH_ERR_INVALID_STATE);
+        std::error_code ec;
+        std::filesystem::remove_all(rt_dir, ec);
+    }
+
+    // P1-13: DesktopStream decouples pli_requested_ from decoder_needs_keyframe_.
+    {
+        crypto::Ed25519KeyPair id;
+        CHECK(crypto::Ed25519KeyPair::generate(id) == LH_OK);
+        std::array<std::uint8_t, 16> sid{};
+        sid[0] = 1;
+        e2ee::SessionContext ctx{sid, "u1", "c1", "h1", "https://example.invalid"};
+        transport::TransportConfig tcfg{};
+        tcfg.role = e2ee::Role::Controller;
+        transport::TransportSession ts(tcfg, std::make_unique<e2ee::E2eeSession>(e2ee::Role::Controller, ctx, id));
+        VideoSink sink;
+        int delivered = 0;
+        sink.set([&](const av::VideoFrame&, std::uint32_t, std::uint32_t) { ++delivered; });
+
+        DesktopStream stream(ts, sink, false, false);
+        CHECK(stream.tick(100000u, false, false));
+
+        auto wrap_frag = [](const std::vector<std::uint8_t>& frag) {
+            e2ee::DecryptedFrame df{};
+            df.inner_type = e2ee::kInnerVideoFragment;
+            df.payload.resize(4u + frag.size());
+            df.payload[0] = 0;
+            df.payload[1] = 64;
+            df.payload[2] = 0;
+            df.payload[3] = 64;
+            std::copy(frag.begin(), frag.end(), df.payload.begin() + 4);
+            return df;
+        };
+
+        av::VideoFragmenter frag{64};
+        av::VideoFrame kf{};
+        kf.frame_id = 1;
+        kf.pts_us = 100000u;
+        kf.codec = av::VideoCodec::H264_420;
+        kf.keyframe = true;
+        kf.bitstream = {0, 0, 0, 1, 0x67, 0x42};
+        for (const auto& p : frag.fragment(kf)) CHECK(stream.receive(wrap_frag(p), 100000u));
+        CHECK(delivered == 1);
+
+        // Requesting a PLI must NOT cause healthy P-frames to be dropped.
+        stream.request_keyframe();
+        av::VideoFrame pf{};
+        pf.frame_id = 2;
+        pf.pts_us = 150000u;
+        pf.codec = av::VideoCodec::H264_420;
+        pf.keyframe = false;
+        pf.bitstream = {0, 0, 0, 1, 0x41, 0x9A};
+        for (const auto& p : frag.fragment(pf)) CHECK(stream.receive(wrap_frag(p), 150000u));
+        CHECK(delivered == 2);
+    }
+
+    // P0-09: ControlClient retains shared_ptr<IKeyStore> after caller drops its reference.
+    {
+        auto http = std::make_unique<MockHttp>();
+        http->handler = [](std::string_view, std::string_view, net::HttpResponse& out) -> lh_error_t {
+            out.status = 200;
+            out.body = R"({"user":{"id":"u1","username":"alice"},"access_token":"a1","refresh_token":"r1"})";
+            return LH_OK;
+        };
+        auto ws = std::make_unique<MockWs>();
+        auto ks = std::make_shared<crypto::InMemoryKeyStore>();
+        control::ControlClient client(ks, std::move(http), std::move(ws));
+        ks.reset();
+        net::TlsOptions tls{};
+        tls.allow_insecure_http = true;
+        CHECK(client.configure_server("http://127.0.0.1:9", tls) == LH_OK);
+        CHECK(client.login("alice", "pw") == LH_OK);
+        CHECK(client.logout() == LH_OK);
+    }
+
+    // P2-06: state_dir_utf8 passed in lh_engine_config_t is honored by ControlRuntime without setenv.
+    {
+        const auto tmp = std::filesystem::temp_directory_path()
+            / ("lighthop-statedir-test-" + crypto::random_hex(8));
+        const auto state_dir = tmp / "custom-state";
+        const auto ep_file = tmp / "ep.json";
+        std::filesystem::create_directories(tmp);
+        const std::string state_utf8 = path_to_utf8(state_dir);
+
+        lh_engine_config_t cfg{};
+        cfg.struct_size = static_cast<std::uint32_t>(sizeof(cfg));
+        cfg.abi_version = LH_ABI_VERSION;
+        cfg.state_dir_utf8 = state_utf8.c_str();
+        lh_engine_t* engine = nullptr;
+        CHECK(lh_engine_create(&cfg, &engine) == LH_OK);
+        std::uint16_t port = 0;
+        CHECK(lh_ipc_start(engine, path_to_utf8(ep_file).c_str(), &port) == LH_OK);
+        const auto ep_doc = json_lite::parse(read_file_text(ep_file));
+        TestSocket ws = kInvalidSock;
+        std::string carry;
+        CHECK(open_authenticated_ws(port, ep_doc.at("token").as_string(), ws, carry));
+        CHECK(send_all(ws, make_client_ws_frame(0x1u, R"({"v":1,"id":1,"method":"auth.status"})")));
+        const auto resp = read_server_ws_frame(ws, carry);
+        CHECK(resp.ok && resp.payload.find("\"result\"") != std::string::npos);
+        close_sock(ws);
+        CHECK(lh_ipc_stop(engine) == LH_OK);
+        CHECK(lh_engine_destroy(engine) == LH_OK);
+        CHECK(std::filesystem::exists(state_dir));
+        CHECK(!std::filesystem::is_empty(state_dir));
+        std::error_code ec;
+        std::filesystem::remove_all(tmp, ec);
+    }
+}
+
 }
 
 int main() {
@@ -588,6 +1064,9 @@ int main() {
 #endif
 
     test_ipc_positive_and_security_matrix();
+    test_ipc_json_and_rpc_regressions();
+    test_ipc_disconnect_fastlane_and_close_deadline();
+    test_control_and_stream_regressions();
 
 #ifdef _WIN32
     ::WSACleanup();
