@@ -734,8 +734,8 @@ void test_ipc_disconnect_fastlane_and_close_deadline() {
 
         release_blocker.store(true, std::memory_order_release);
         close_sock(ws);
-        close_sock(blocker_listen);
         blocker_thread.join();
+        close_sock(blocker_listen);
     }
 
     // Half-closed / non-reading clients after queue_ws_close must be reaped within ~500ms.
@@ -1309,11 +1309,11 @@ void test_control_and_stream_regressions() {
             }
 
             stop_srv.store(true, std::memory_order_release);
-            close_sock(srv);
             accept_th.join();
             for (auto& th : handlers) {
                 if (th.joinable()) th.join();
             }
+            close_sock(srv);
             std::error_code ec;
             std::filesystem::remove_all(rt_dir, ec);
         };
