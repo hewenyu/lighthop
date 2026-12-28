@@ -10,6 +10,7 @@
 #include "lighthop_core.h"
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <functional>
@@ -147,7 +148,17 @@ private:
     void read_status_locked(RuntimeStatus& out_status);
     void setup_signal_handlers();
     void handle_signal_event(const control::SignalEvent& ev);
-    void handle_incoming_offer(const control::SignalEvent& ev);
+    void handle_incoming_offer(
+        const control::SignalEvent& ev,
+        std::shared_ptr<control::ControlClient>& bye_client,
+        std::string& bye_reason
+    );
+    void notify_session_bye(
+        control::ControlClient& client,
+        std::string_view session_id,
+        std::string_view peer_id,
+        std::string_view reason = {}
+    );
     void configure_private_ticket(transport::TransportConfig& cfg, const std::shared_ptr<control::ControlClient>& client,
         const std::string& relay_id, const e2ee::SessionContext& context, std::uint64_t generation);
     lh_error_t send_mux_control(
@@ -195,6 +206,8 @@ private:
     lh_error_t identity_error_ = LH_OK;
     std::shared_ptr<crypto::IKeyStore> keystore_;
     std::shared_ptr<control::ControlClient> client_;
+    std::string last_bye_peer_;
+    std::chrono::steady_clock::time_point last_bye_at_{};
 
     std::mutex sig_mu_;
     std::condition_variable sig_cv_;
